@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Connection overrides for `maps/utbm/utbm_2int.net.xml` (referenced by `configs/map_crop_2int.yaml`).
+
+    Root cause (P0-1 50-seed IDM audit):
+      In OSM-imported junctions with narrow flanking bicycle lanes (width=1.0m), SUMO's
+      auto-generated internal waiting points (`cont="1"`) place left-turning vehicles
+      physically inside the swept path of opposing straight traffic (e.g., on junction
+      401529235, internal link :401529235_4_0 ends 0.59m from the centerline of opposing
+      3.2m straight lane :401529235_6_0), causing false geometric collisions even under
+      collision-free SUMO IDM with collision.mingap-factor=0.
+
+    Fix:
+      Set `contPos="0"` on the 8 left-turn connections across the 5 affected junctions
+      so yielding vehicles wait behind the junction stop line rather than inside an
+      overlapping internal waiting pocket. Preserves exact Track_1 netOffset, all 86 edge
+      IDs, all 10 TLS controllers, and 0.0m node coordinate fidelity.
+-->
+<connections>
+    <!-- SW Techn'Hom north crossing (401529235): NB bike left-turn into Blvd Anatole France cycleway -->
+    <connection from="711422949#0" to="30746961#7" fromLane="0" toLane="0" contPos="0"/>
+
+    <!-- SW Techn'Hom south crossing (401529236): SB bike left-turn into south cycleway -->
+    <connection from="30765041#0" to="30747223#15" fromLane="0" toLane="0" contPos="0"/>
+
+    <!-- NW Thierry-Mieg center priority junction (322634672): NB & SB left turns -->
+    <connection from="-923147757#0" to="-572710286#3" fromLane="0" toLane="0" contPos="0"/>
+    <connection from="711422949#3" to="30694533#0" fromLane="0" toLane="0" contPos="0"/>
+
+    <!-- NW west bike crossing (9873830132): Rue Ribot left turns into north/south cycleways -->
+    <connection from="-30694533#1" to="-1076769602#0" fromLane="0" toLane="0" contPos="0"/>
+    <connection from="30694533#0" to="1076769602#1" fromLane="0" toLane="0" contPos="0"/>
+
+    <!-- NW east bike crossing (9873830134): Rue Ernest Thierry-Mieg left turns into cycleways -->
+    <connection from="-572710286#3" to="1076769603#1" fromLane="0" toLane="0" contPos="0"/>
+    <connection from="572710286#2" to="-1076769603#0" fromLane="0" toLane="0" contPos="0"/>
+</connections>

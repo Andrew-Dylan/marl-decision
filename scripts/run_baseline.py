@@ -137,6 +137,25 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, di
     ]
     finite_ttcs = [float(r["min_ttc"]) for r in episode_records if math.isfinite(float(r["min_ttc"]))]
     ttc_risk_rate = [100.0 * float(r["ttc_risk_rate"]) for r in episode_records]
+    finite_cyc_ttcs = [
+        float(r["av_cyclist_min_ttc"])
+        for r in episode_records
+        if "av_cyclist_min_ttc" in r and math.isfinite(float(r["av_cyclist_min_ttc"]))
+    ]
+    av_cyclist_ttc_risk_rate = [
+        100.0 * float(r.get("av_cyclist_ttc_risk_rate", 0.0)) for r in episode_records
+    ]
+    av_spawned = [float(r.get("av_spawned", 0)) for r in episode_records]
+    av_spawn_rate = [
+        100.0 * float(r["av_spawn_rate"])
+        if "av_spawn_rate" in r
+        else (
+            100.0 * float(r.get("av_spawned", 0)) / float(r["num_avs"])
+            if float(r.get("num_avs", 0)) > 0
+            else 0.0
+        )
+        for r in episode_records
+    ]
     av_passing_rate = [100.0 * float(r["av_passing_rate"]) for r in episode_records]
     cyclist_passing_rate = [100.0 * float(r["cyclist_passing_rate"]) for r in episode_records]
     av_mean_speed = [float(r["av_mean_speed"]) for r in episode_records]
@@ -147,12 +166,16 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, di
     mean_return = [float(r["mean_av_return"]) for r in episode_records]
 
     return {
+        "av_spawned": _stats(av_spawned),
+        "av_spawn_rate_pct": _stats(av_spawn_rate),
         "collision_rate_pct": _stats(collision_rate),
         "cyclist_collision_rate_pct": _stats(cyclist_collision_rate),
         "total_collisions": _stats(total_collisions),
         "cyclist_collisions": _stats(cyclist_collisions),
         "min_ttc_s": _stats(finite_ttcs),
         "ttc_risk_rate_pct": _stats(ttc_risk_rate),
+        "av_cyclist_min_ttc_s": _stats(finite_cyc_ttcs),
+        "av_cyclist_ttc_risk_rate_pct": _stats(av_cyclist_ttc_risk_rate),
         "av_passing_rate_pct": _stats(av_passing_rate),
         "cyclist_passing_rate_pct": _stats(cyclist_passing_rate),
         "av_mean_speed_mps": _stats(av_mean_speed),
@@ -209,6 +232,7 @@ def evaluate_baseline(
     policy.configure_env(env)
 
     scenario_cfg = cfg.get("scenario", {})
+    num_avs = len(env.possible_agents)
     if verbose:
         print(
             f"=== Baseline Evaluation: policy={policy_name} | scenario={scenario_cfg.get('name', 'unknown')} "
@@ -217,15 +241,16 @@ def evaluate_baseline(
             f"| drain_cyclists={bool(drain_cyclists)} ==="
         )
         print(
-            f"Traffic: AVs={scenario_cfg.get('num_avs', len(env.possible_agents))}, "
+            f"Traffic: AVs={scenario_cfg.get('num_avs', num_avs)}, "
             f"Cyclists={scenario_cfg.get('num_cyclists', '?')}, "
             f"HDVs={scenario_cfg.get('num_hdvs', '?')}, "
             f"depart_window_s={scenario_cfg.get('depart_window_s', 'default')}"
         )
         print()
         header = (
-            f"{'Ep':>3s} | {'Seed':>5s} | {'Steps':>5s} | {'Coll':>4s} | {'CycC':>4s} | "
-            f"{'MinTTC(s)':>9s} | {'TTC<3s(%)':>9s} | {'AVPass(%)':>9s} | {'CycPass(%)':>10s} | "
+            f"{'Ep':>3s} | {'Seed':>5s} | {'Steps':>5s} | {'AVSpwn':>6s} | {'Coll':>4s} | {'CycC':>4s} | "
+            f"{'MinTTC(s)':>9s} | {'TTC<3s(%)':>9s} | {'CycMinTTC(s)':>12s} | {'CycTTC<3s(%)':>12s} | "
+            f"{'AVPass(%)':>9s} | {'CycPass(%)':>10s} | "
             f"{'AVSpd(m/s)':>10s} | {'CycSpd(m/s)':>11s} | {'MaxConnQ':>8s} | {'MeanRet':>8s}"
         )
         print(header)
@@ -266,19 +291,28 @@ def evaluate_baseline(
             mean_av_ret = (
                 float(np.mean(list(ep_returns.values()))) if ep_returns else 0.0
             )
+            av_spawned_count = int(ep_metrics.get("av_spawned", 0))
+            av_spawn_rate = (
+                float(av_spawned_count) / float(num_avs) if num_avs > 0 else 0.0
+            )
             record: dict[str, Any] = dict(ep_metrics)
             record["episode"] = ep_idx + 1
             record["seed"] = ep_seed
             record["rl_steps"] = rl_steps
+            record["num_avs"] = num_avs
+            record["av_spawn_rate"] = av_spawn_rate
             record["mean_av_return"] = mean_av_ret
             episode_records.append(record)
 
             if verbose:
+                av_spwn_str = f"{av_spawned_count}/{num_avs}"
                 print(
-                    f"{ep_idx + 1:3d} | {ep_seed:5d} | {rl_steps:5d} | "
+                    f"{ep_idx + 1:3d} | {ep_seed:5d} | {rl_steps:5d} | {av_spwn_str:>6s} | "
                     f"{int(record['total_collisions']):4d} | {int(record['cyclist_collisions']):4d} | "
                     f"{_format_min_ttc(float(record['min_ttc'])):>9s} | "
                     f"{100.0 * float(record['ttc_risk_rate']):9.2f} | "
+                    f"{_format_min_ttc(float(record.get('av_cyclist_min_ttc', float('inf')))):>12s} | "
+                    f"{100.0 * float(record.get('av_cyclist_ttc_risk_rate', 0.0)):12.2f} | "
                     f"{100.0 * float(record['av_passing_rate']):9.2f} | "
                     f"{100.0 * float(record['cyclist_passing_rate']):10.2f} | "
                     f"{float(record['av_mean_speed']):10.2f} | "
@@ -315,10 +349,28 @@ def evaluate_baseline(
             if finite_ttcs
             else "inf (no finite TTC events within horizon)"
         )
+        finite_cyc_ttcs = [
+            float(r["av_cyclist_min_ttc"])
+            for r in episode_records
+            if "av_cyclist_min_ttc" in r and math.isfinite(float(r["av_cyclist_min_ttc"]))
+        ]
+        cyc_min_ttc_str = (
+            f"{_format_mean_std(finite_cyc_ttcs, precision=2, suffix=' s')} "
+            f"({len(finite_cyc_ttcs)}/{len(episode_records)} finite)"
+            if finite_cyc_ttcs
+            else "inf (no finite AV-cyclist TTC events within horizon)"
+        )
+        av_spwn_counts = [float(r.get("av_spawned", 0)) for r in episode_records]
+        av_spwn_pcts = [100.0 * float(r["av_spawn_rate"]) for r in episode_records]
         max_q_vals = [float(r["max_connector_queue"]) for r in episode_records]
         max_q_overall = int(max(max_q_vals)) if max_q_vals else 0
 
         rows = [
+            (
+                "AV Spawned (AVSpwn)",
+                f"{_format_mean_std(av_spwn_counts, precision=2)} / {num_avs} "
+                f"({_format_mean_std(av_spwn_pcts, precision=2, suffix='%')})",
+            ),
             (
                 "Collision Rate (%)",
                 _format_mean_std(
@@ -340,6 +392,15 @@ def evaluate_baseline(
                 "TTC<3s Risk Rate (%)",
                 _format_mean_std(
                     [100.0 * float(r["ttc_risk_rate"]) for r in episode_records],
+                    precision=2,
+                    suffix="%",
+                ),
+            ),
+            ("CycMinTTC (s)", cyc_min_ttc_str),
+            (
+                "CycTTC<3s (%)",
+                _format_mean_std(
+                    [100.0 * float(r.get("av_cyclist_ttc_risk_rate", 0.0)) for r in episode_records],
                     precision=2,
                     suffix="%",
                 ),

@@ -48,6 +48,7 @@ class AVCyclistParallelEnv(ParallelEnv):
     DEFAULT_ACTIONS: tuple[str, ...] = (
         "keep",
         "accel",
+        "strong_accel",
         "decel",
         "yield_stop",
         "lane_left",
@@ -89,6 +90,9 @@ class AVCyclistParallelEnv(ParallelEnv):
         self.collision_check_junctions: bool = bool(
             sim_cfg.get("collision_check_junctions", True)
         )
+        self.collision_mingap_factor: float = float(
+            sim_cfg.get("collision_mingap_factor", 0.0)
+        )
         self.collision_action: str = str(sim_cfg.get("collision_action", "warn"))
         self.time_to_teleport: int = int(sim_cfg.get("time_to_teleport", -1))
         self.randomize_tls_phase: bool = bool(sim_cfg.get("randomize_tls_phase", True))
@@ -108,9 +112,10 @@ class AVCyclistParallelEnv(ParallelEnv):
         self.baseline_lane_change_mode: int = int(
             act_cfg.get("baseline_lane_change_mode", self.BASELINE_LANE_CHANGE_MODE)
         )
-        self.accel_delta: float = float(act_cfg.get("accel_delta", 1.5))
-        self.decel_delta: float = float(act_cfg.get("decel_delta", -2.5))
-        self.yield_decel: float = float(act_cfg.get("yield_decel", -4.5))
+        self.accel_delta: float = float(act_cfg.get("accel_delta", 2.0))
+        self.strong_accel_delta: float = float(act_cfg.get("strong_accel_delta", 2.5))
+        self.decel_delta: float = float(act_cfg.get("decel_delta", -1.0))
+        self.yield_decel: float = float(act_cfg.get("yield_decel", -3.5))
         self.max_speed: float = float(act_cfg.get("max_speed", 13.89))
 
         resolved_mode = (
@@ -122,15 +127,9 @@ class AVCyclistParallelEnv(ParallelEnv):
         self.set_control_mode(resolved_mode)
 
         obs_cfg_dict = self.config.get("observation", {})
-        self.obs_config = ObservationConfig(
-            cyclist_vclass=str(obs_cfg_dict.get("cyclist_vclass", "bicycle")),
-            include_tls_features=bool(obs_cfg_dict.get("include_tls_features", True)),
-            max_cyclists=int(obs_cfg_dict.get("max_cyclists", 2)),
-            max_vehicles=int(obs_cfg_dict.get("max_vehicles", 5)),
-            perception_range=float(obs_cfg_dict.get("perception_range", 60.0)),
-            max_global_avs=int(obs_cfg_dict.get("max_global_avs", 12)),
-            max_global_cyclists=int(obs_cfg_dict.get("max_global_cyclists", 6)),
-            max_speed=float(obs_cfg_dict.get("max_speed", self.max_speed)),
+        self.obs_config = ObservationConfig.from_dict(
+            obs_cfg_dict,
+            max_speed=self.max_speed,
         )
         self.obs_builder = ObservationBuilder(self.obs_config)
 
@@ -144,6 +143,26 @@ class AVCyclistParallelEnv(ParallelEnv):
 
         scenario_cfg = self.config.get("scenario", {})
         num_avs = int(scenario_cfg.get("num_avs", 0))
+        num_cyclists = int(scenario_cfg.get("num_cyclists", 0))
+        num_hdvs = int(scenario_cfg.get("num_hdvs", 0))
+        if num_avs > self.obs_config.max_global_avs:
+            raise ValueError(
+                f"scenario.num_avs ({num_avs}) exceeds observation.max_global_avs "
+                f"({self.obs_config.max_global_avs}); increase max_global_avs to avoid "
+                f"silently truncating global CTDE state slots."
+            )
+        if num_cyclists > self.obs_config.max_global_cyclists:
+            raise ValueError(
+                f"scenario.num_cyclists ({num_cyclists}) exceeds observation.max_global_cyclists "
+                f"({self.obs_config.max_global_cyclists}); increase max_global_cyclists to avoid "
+                f"silently truncating global CTDE state slots."
+            )
+        if num_hdvs > self.obs_config.max_global_hdvs:
+            raise ValueError(
+                f"scenario.num_hdvs ({num_hdvs}) exceeds observation.max_global_hdvs "
+                f"({self.obs_config.max_global_hdvs}); increase max_global_hdvs to avoid "
+                f"silently truncating global CTDE state slots."
+            )
         self.max_steps: int = int(scenario_cfg.get("max_steps", 400))
         self.possible_agents: list[str] = [f"av_{i}" for i in range(num_avs)]
         self._av_id_set: set[str] = set(self.possible_agents)
@@ -174,6 +193,7 @@ class AVCyclistParallelEnv(ParallelEnv):
         self._sumocfg_path: Path | None = self._resolve_optional_path(sim_cfg.get("sumocfg_file"))
 
         backend_cfg_dict = dict(sim_cfg)
+        backend_cfg_dict["collision_mingap_factor"] = self.collision_mingap_factor
         backend_cfg_dict["net_file"] = str(self._net_path) if self._net_path is not None else None
         backend_cfg_dict["route_file"] = (
             str(self._route_path) if self._route_path is not None else None
@@ -187,11 +207,13 @@ class AVCyclistParallelEnv(ParallelEnv):
         self._net: sumolib.net.Net | None = None
         self._route_generator: RouteGenerator | None = None
         self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._last_tmp_rou_path: Path | None = None
         self._episode_counter: int = 0
 
         # Episode runtime state
         self._rng: np.random.Generator = np.random.default_rng(self._base_seed)
         self._step_count: int = 0
+        self._drained_substeps: int = 0
         self._current_plan: EpisodeRoutePlan | None = None
         self._zone_center_xy: tuple[float, float] = (0.0, 0.0)
         self._connector_edge_ids: list[str] = []
@@ -201,11 +223,13 @@ class AVCyclistParallelEnv(ParallelEnv):
         self._expected_cyclists: set[str] = set()
         self._spawned_cyclists: set[str] = set()
         self._finished_cyclists: set[str] = set()
+        self._removed_vehicles: set[str] = set()
         self._last_snapshot: SimSnapshot | None = None
         self._metrics_tracker = MetricsTracker(
             ttc_threshold=self.reward_config.ttc_threshold,
             cyclist_vclass=self.obs_config.cyclist_vclass,
             ttc_horizon=self.obs_config.ttc_horizon,
+            ttc_margin=self.obs_config.ttc_margin,
         )
         self._last_episode_metrics: EpisodeMetrics | None = None
 
@@ -329,6 +353,58 @@ class AVCyclistParallelEnv(ParallelEnv):
     def _idx(self, action_name: str, fallback: int) -> int:
         return self._action_to_idx.get(action_name, fallback)
 
+    def _opt_idx(self, action_name: str) -> int | None:
+        return self._action_to_idx.get(action_name)
+
+    def _adjacent_lane_id(self, veh: VehicleState, delta: int) -> str | None:
+        """Return SUMO lane ID for ``lane_index + delta`` on the current edge, or None."""
+        if veh.is_in_junction or not veh.road_id or veh.road_id.startswith(":"):
+            return None
+        target_idx = int(veh.lane_index) + int(delta)
+        if target_idx < 0:
+            return None
+        if self._net is not None:
+            try:
+                lanes = self._net.getEdge(veh.road_id).getLanes()
+                if 0 <= target_idx < len(lanes):
+                    return str(lanes[target_idx].getID())
+                return None
+            except Exception:
+                return None
+        return f"{veh.road_id}_{target_idx}"
+
+    def _get_best_lane_continuation_map(
+        self,
+        agent: str,
+        veh: VehicleState,
+        snapshot: SimSnapshot | None,
+    ) -> dict[str, bool] | None:
+        """Query SUMO ``getBestLanes`` continuation flags when running live in RL mode.
+
+        Returns ``None`` when no live SUMO state applies (e.g., unit tests with synthetic
+        snapshots or non-RL mode), so callers gracefully fall back to static ``sumolib``
+        passenger-permission checks.
+        """
+        if self.control_mode != "rl" or not self._backend.is_running:
+            return None
+        if agent in self._removed_vehicles:
+            return None
+        if veh.is_in_junction or not veh.road_id or veh.road_id.startswith(":"):
+            return None
+        if snapshot is not None and snapshot is not self._last_snapshot:
+            return None
+        try:
+            best_lanes = self._backend.conn.vehicle.getBestLanes(agent)
+        except Exception:
+            return None
+        if not best_lanes:
+            return None
+        continuation: dict[str, bool] = {}
+        for entry in best_lanes:
+            if len(entry) >= 5:
+                continuation[str(entry[0])] = bool(entry[4])
+        return continuation if continuation else None
+
     def _adjacent_lane_allows_passenger(self, veh: VehicleState, delta: int) -> bool:
         """Check via ``sumolib`` whether ``lane_index + delta`` exists and allows ``passenger``."""
         if veh.is_in_junction or not veh.road_id or veh.road_id.startswith(":"):
@@ -357,17 +433,35 @@ class AVCyclistParallelEnv(ParallelEnv):
         return target_idx < max(1, int(veh.num_lanes))
 
     def _needs_red_light_stop(self, veh: VehicleState) -> bool:
-        """Return True when approaching a red/yellow traffic light within braking distance."""
+        """Return True when approaching a red/yellow traffic light that requires stopping.
+
+        Distinguishes yellow (``"y"`` / ``"Y"``) from red (``"r"`` / ``"R"``):
+        - Yellow dilemma zone: if ``veh.tls_dist < d_min_stop`` where
+          ``d_min_stop = v^2 / (2 * |yield_decel|) + 1.5``, the AV cannot physically stop
+          before the stop line and is allowed to clear the intersection safely.
+        - Yellow outside dilemma zone: stop only when ``d_min_stop <= veh.tls_dist <= stop_trigger_dist``.
+        - Red (or other non-green states): stop when ``veh.tls_dist <= stop_trigger_dist``.
+        """
         if not self.enforce_red_light_stop:
             return False
         if veh.is_in_junction or veh.tls_is_green_or_none:
             return False
+
         speed = max(0.0, float(veh.speed))
-        braking_trigger = max(
+        tls_dist = float(veh.tls_dist)
+        stop_trigger_dist = max(
             8.0,
             (speed * speed) / (2.0 * self.RED_LIGHT_BRAKE_DECEL) + 4.0,
         )
-        return float(veh.tls_dist) < braking_trigger
+
+        if veh.tls_state in ("y", "Y"):
+            max_brake = max(0.5, abs(float(self.yield_decel)))
+            d_min_stop = (speed * speed) / (2.0 * max_brake) + self.RED_LIGHT_STOP_MARGIN_M
+            if tls_dist < d_min_stop:
+                return False
+            return d_min_stop <= tls_dist <= stop_trigger_dist
+
+        return tls_dist <= stop_trigger_dist
 
     def _red_light_safe_speed(self, veh: VehicleState) -> float:
         """Kinematic stopping speed envelope to halt before the stop line."""
@@ -382,26 +476,28 @@ class AVCyclistParallelEnv(ParallelEnv):
         """Return boolean mask of shape ``(num_actions,)`` for valid discrete AV actions.
 
         - Waiting-to-spawn (or inactive) AVs receive a valid ``keep``-only dummy mask.
-        - Active AVs always allow ``decel`` (2) and ``yield_stop`` (3) so the mask is
+        - Active AVs always allow ``decel`` (3) and ``yield_stop`` (4) so the mask is
           never all-False.
-        - ``lane_left`` (4) and ``lane_right`` (5) are enabled only when the adjacent lane
-          exists on the current edge AND permits ``vClass="passenger"``.
-        - When ``enforce_red_light_stop=True`` and approaching a red/yellow signal within
-          braking distance, ``keep`` (0) and ``accel`` (1) are masked out.
+        - ``lane_left`` (5) and ``lane_right`` (6) are enabled only when the adjacent lane
+          exists on the current edge, permits ``vClass="passenger"``, AND (when live SUMO
+          ``getBestLanes`` is available in RL mode) allows route continuation.
+        - When ``enforce_red_light_stop=True`` and stopping for a red/yellow signal is
+          required, ``keep`` (0), ``accel`` (1), and ``strong_accel`` (2) are masked out.
         """
         mask = np.zeros(self.num_actions, dtype=bool)
-        keep_idx = self._idx("keep", 0)
-        accel_idx = self._idx("accel", 1)
-        decel_idx = self._idx("decel", 2)
-        yield_idx = self._idx("yield_stop", 3)
-        left_idx = self._idx("lane_left", 4)
-        right_idx = self._idx("lane_right", 5)
+        keep_idx = self._opt_idx("keep")
+        accel_idx = self._opt_idx("accel")
+        strong_accel_idx = self._opt_idx("strong_accel")
+        decel_idx = self._opt_idx("decel")
+        yield_idx = self._opt_idx("yield_stop")
+        left_idx = self._opt_idx("lane_left")
+        right_idx = self._opt_idx("lane_right")
 
         snap = snapshot if snapshot is not None else self._last_snapshot
         veh = snap.vehicles.get(agent) if snap is not None else None
         if veh is None:
             # Waiting-to-spawn or finished dummy state: keep-only valid mask.
-            if keep_idx < self.num_actions:
+            if keep_idx is not None:
                 mask[keep_idx] = True
             elif self.num_actions > 0:
                 mask[0] = True
@@ -412,35 +508,40 @@ class AVCyclistParallelEnv(ParallelEnv):
             return mask
 
         # Base longitudinal actions
-        if keep_idx < self.num_actions:
-            mask[keep_idx] = True
-        if accel_idx < self.num_actions:
-            mask[accel_idx] = True
-        if decel_idx < self.num_actions:
-            mask[decel_idx] = True
-        if yield_idx < self.num_actions:
-            mask[yield_idx] = True
+        for idx in (keep_idx, accel_idx, strong_accel_idx, decel_idx, yield_idx):
+            if idx is not None:
+                mask[idx] = True
 
-        # Lane-change permissions via sumolib (left = lane_index + 1, right = lane_index - 1)
-        if left_idx < self.num_actions:
-            mask[left_idx] = self._adjacent_lane_allows_passenger(veh, +1)
-        if right_idx < self.num_actions:
-            mask[right_idx] = self._adjacent_lane_allows_passenger(veh, -1)
+        # Lane-change permissions via sumolib + live SUMO getBestLanes continuation check
+        best_lane_cont = self._get_best_lane_continuation_map(agent, veh, snapshot)
 
-        # Red-light guard: forbid keep/accel within braking distance of red/yellow TLS
+        def _can_change_lane(delta: int) -> bool:
+            if not self._adjacent_lane_allows_passenger(veh, delta):
+                return False
+            if best_lane_cont is not None:
+                target_lane_id = self._adjacent_lane_id(veh, delta)
+                if target_lane_id is not None and target_lane_id in best_lane_cont:
+                    if not best_lane_cont[target_lane_id]:
+                        return False
+            return True
+
+        if left_idx is not None:
+            mask[left_idx] = _can_change_lane(+1)
+        if right_idx is not None:
+            mask[right_idx] = _can_change_lane(-1)
+
+        # Red/yellow-light guard: forbid keep/accel/strong_accel when stop is required
         if self._needs_red_light_stop(veh):
-            if keep_idx < self.num_actions:
-                mask[keep_idx] = False
-            if accel_idx < self.num_actions:
-                mask[accel_idx] = False
-            if decel_idx < self.num_actions:
-                mask[decel_idx] = True
-            if yield_idx < self.num_actions:
-                mask[yield_idx] = True
+            for idx in (keep_idx, accel_idx, strong_accel_idx):
+                if idx is not None:
+                    mask[idx] = False
+            for idx in (decel_idx, yield_idx):
+                if idx is not None:
+                    mask[idx] = True
 
         # Defensive invariant: mask must never be all-False
         if not bool(mask.any()) and self.num_actions > 0:
-            mask[yield_idx if yield_idx < self.num_actions else 0] = True
+            mask[yield_idx if yield_idx is not None else 0] = True
 
         return mask
 
@@ -467,6 +568,11 @@ class AVCyclistParallelEnv(ParallelEnv):
                 continue
 
     def _edge_speed_limit(self, veh: VehicleState) -> float:
+        """Return effective speed limit respecting SUMO's per-lane & junction turning limit."""
+        allowed = float(veh.allowed_speed)
+        if math.isfinite(allowed) and allowed > 0.0:
+            return min(self.max_speed, max(0.0, allowed))
+
         max_v = min(self.max_speed, max(1.0, float(veh.max_speed)))
         if self._net is not None and veh.road_id and not veh.is_in_junction:
             try:
@@ -476,6 +582,26 @@ class AVCyclistParallelEnv(ParallelEnv):
             except Exception:
                 pass
         return max_v
+
+    def _remove_collided_vehicles(self, conn: Any, vehicle_ids: set[str]) -> None:
+        """Remove collided vehicles (AVs, HDVs, cyclists) from SUMO to prevent stuck cascades."""
+        if not vehicle_ids:
+            return
+        try:
+            active_now = set(conn.vehicle.getIDList())
+        except Exception:
+            active_now = set()
+        for vid in vehicle_ids:
+            if not vid:
+                continue
+            if vid in active_now:
+                try:
+                    conn.vehicle.remove(vid)
+                except Exception:
+                    pass
+            self._removed_vehicles.add(vid)
+            if vid in self._expected_cyclists or vid in self._spawned_cyclists:
+                self._finished_cyclists.add(vid)
 
     def _apply_rl_substep_actions(
         self,
@@ -487,12 +613,15 @@ class AVCyclistParallelEnv(ParallelEnv):
         substep_idx: int,
     ) -> None:
         """Apply discrete RL speed/lane commands for one 0.1s physics sub-step."""
-        keep_idx = self._idx("keep", 0)
-        accel_idx = self._idx("accel", 1)
-        decel_idx = self._idx("decel", 2)
-        yield_idx = self._idx("yield_stop", 3)
-        left_idx = self._idx("lane_left", 4)
-        right_idx = self._idx("lane_right", 5)
+        keep_idx = self._opt_idx("keep")
+        default_keep = keep_idx if keep_idx is not None else 0
+        accel_idx = self._opt_idx("accel")
+        strong_accel_idx = self._opt_idx("strong_accel")
+        decel_idx = self._opt_idx("decel")
+        yield_idx = self._opt_idx("yield_stop")
+        left_idx = self._opt_idx("lane_left")
+        right_idx = self._opt_idx("lane_right")
+        braking_actions = {i for i in (decel_idx, yield_idx) if i is not None}
 
         active_ids = set(conn.vehicle.getIDList())
         dt = float(self.sim_step_length)
@@ -504,9 +633,9 @@ class AVCyclistParallelEnv(ParallelEnv):
             if veh is None:
                 continue
 
-            raw_act = int(actions.get(agent, keep_idx))
+            raw_act = int(actions.get(agent, default_keep))
             if not (0 <= raw_act < self.num_actions):
-                raw_act = keep_idx
+                raw_act = default_keep
 
             mask = pre_step_masks.get(agent)
             v0 = max(0.0, float(veh.speed))
@@ -514,13 +643,17 @@ class AVCyclistParallelEnv(ParallelEnv):
             stop_for_red = self._needs_red_light_stop(veh)
 
             # Determine target speed for this 0.1s substep incrementally from current state
-            if raw_act == accel_idx:
+            if strong_accel_idx is not None and raw_act == strong_accel_idx:
+                target_speed = min(max_v, v0 + self.strong_accel_delta * dt)
+            elif accel_idx is not None and raw_act == accel_idx:
                 target_speed = min(max_v, v0 + self.accel_delta * dt)
-            elif raw_act == decel_idx:
+            elif decel_idx is not None and raw_act == decel_idx:
                 target_speed = max(0.0, v0 + self.decel_delta * dt)
-            elif raw_act == yield_idx:
+            elif yield_idx is not None and raw_act == yield_idx:
                 target_speed = max(0.0, v0 + self.yield_decel * dt)
-            elif raw_act in (left_idx, right_idx):
+            elif (left_idx is not None and raw_act == left_idx) or (
+                right_idx is not None and raw_act == right_idx
+            ):
                 target_speed = min(max_v, v0)
                 if substep_idx == 0 and not stop_for_red:
                     delta = +1 if raw_act == left_idx else -1
@@ -537,13 +670,13 @@ class AVCyclistParallelEnv(ParallelEnv):
                 # Default: keep current speed
                 target_speed = min(max_v, v0)
 
-            # Enforce red-light stop guard regardless of whether policy respected mask
+            # Enforce red/yellow-light stop guard regardless of whether policy respected mask
             if stop_for_red:
                 safe_stop_v = self._red_light_safe_speed(veh)
-                if raw_act in (decel_idx, yield_idx):
+                if raw_act in braking_actions:
                     target_speed = min(target_speed, safe_stop_v)
                 else:
-                    # Masked action (keep/accel/lane) overridden to safe stopping speed
+                    # Masked action (keep/accel/strong_accel/lane) overridden to safe stopping speed
                     braked_v = max(0.0, v0 + self.yield_decel * dt)
                     target_speed = min(braked_v, safe_stop_v)
 
@@ -607,11 +740,13 @@ class AVCyclistParallelEnv(ParallelEnv):
 
         conn = self._backend.conn
         if max_extra_steps is None:
-            budget = max(0, (self.max_steps - self._step_count) * self.action_repeat) + 150
+            target_total_substeps = self.max_steps * self.action_repeat + 150
+            current_substeps = self._step_count * self.action_repeat + self._drained_substeps
+            extra_budget = max(0, target_total_substeps - current_substeps)
         else:
-            budget = max(0, int(max_extra_steps))
+            extra_budget = max(0, int(max_extra_steps))
 
-        if budget <= 0 or not self._has_remaining_cyclists(conn, self._last_snapshot):
+        if extra_budget <= 0 or not self._has_remaining_cyclists(conn, self._last_snapshot):
             ep_metrics = self._metrics_tracker.compute()
             self._last_episode_metrics = ep_metrics
             return ep_metrics
@@ -631,11 +766,12 @@ class AVCyclistParallelEnv(ParallelEnv):
         cyc_vclass = self.obs_config.cyclist_vclass
         zero_connector_queues = {edge_id: 0 for edge_id in self._connector_edge_ids}
 
-        for _ in range(budget):
+        for _ in range(extra_budget):
             if not self._has_remaining_cyclists(conn, self._last_snapshot):
                 break
 
             self._backend.step()
+            self._drained_substeps += 1
             snap = collect_snapshot(
                 conn,
                 av_ids=self.possible_agents,
@@ -647,6 +783,15 @@ class AVCyclistParallelEnv(ParallelEnv):
             )
             self._last_snapshot = snap
             self._record_cyclist_lifecycle(snap)
+
+            if self.collision_action == "warn" and snap.collisions:
+                drain_collided: set[str] = set()
+                for col in snap.collisions:
+                    if col.collider:
+                        drain_collided.add(col.collider)
+                    if col.victim:
+                        drain_collided.add(col.victim)
+                self._remove_collided_vehicles(conn, drain_collided)
 
             cyc_vehicles = {
                 vid: veh
@@ -696,18 +841,27 @@ class AVCyclistParallelEnv(ParallelEnv):
         else:
             episode_seed = int(self._rng.integers(0, 2**31 - 1))
 
-        # Cleanly terminate any existing SUMO session before resetting
+        # Cleanly terminate any existing SUMO session and delete previous episode's temp route file
         self._backend.close()
+        if self._last_tmp_rou_path is not None:
+            try:
+                self._last_tmp_rou_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            self._last_tmp_rou_path = None
+
         self._ensure_network_loaded()
 
         self._episode_counter += 1
         self._step_count = 0
+        self._drained_substeps = 0
         self._vclass_cache = {}
         self._configured_avs = set()
         self._spawned_avs = set()
         self._expected_cyclists = set()
         self._spawned_cyclists = set()
         self._finished_cyclists = set()
+        self._removed_vehicles = set()
         self._last_episode_metrics = None
         self.reward_calculator.reset()
 
@@ -719,6 +873,7 @@ class AVCyclistParallelEnv(ParallelEnv):
                 self._tmp_dir = tempfile.TemporaryDirectory(prefix="marl_utbm_")
             rou_path = Path(self._tmp_dir.name) / f"episode_{self._episode_counter}.rou.xml"
             plan = self._route_generator.write_episode_routes(rou_path, seed=episode_seed)
+            self._last_tmp_rou_path = plan.route_file
             self._current_plan = plan
             self._zone_center_xy = plan.zone_center_xy
             self._connector_edge_ids = list(plan.connector_edge_ids)
@@ -762,6 +917,14 @@ class AVCyclistParallelEnv(ParallelEnv):
         )
         self._metrics_tracker.update(initial_snap)
         self._record_cyclist_lifecycle(initial_snap)
+        if self.collision_action == "warn" and initial_snap.collisions:
+            init_collided: set[str] = set()
+            for col in initial_snap.collisions:
+                if col.collider:
+                    init_collided.add(col.collider)
+                if col.victim:
+                    init_collided.add(col.victim)
+            self._remove_collided_vehicles(conn, init_collided)
         self._last_snapshot = initial_snap
 
         for aid in self.possible_agents:
@@ -850,11 +1013,22 @@ class AVCyclistParallelEnv(ParallelEnv):
                 if aid in snap.arrived_ids:
                     arrived_this_step.add(aid)
 
+            substep_collided_all: set[str] = set()
             for col in snap.collisions:
-                if col.collider in self._av_id_set:
-                    collided_this_step.add(col.collider)
-                if col.victim in self._av_id_set:
-                    collided_this_step.add(col.victim)
+                if col.collider:
+                    substep_collided_all.add(col.collider)
+                    if col.collider in self._av_id_set:
+                        collided_this_step.add(col.collider)
+                if col.victim:
+                    substep_collided_all.add(col.victim)
+                    if col.victim in self._av_id_set:
+                        collided_this_step.add(col.victim)
+
+            # P0-1: Under collision_action="warn", remove BOTH collider and victim
+            # (AVs, HDVs, AND cyclists) immediately so collided vehicles never remain
+            # frozen in junctions causing cascading false hits.
+            if self.collision_action == "warn" and substep_collided_all:
+                self._remove_collided_vehicles(conn, substep_collided_all)
 
         final_snap = substeps[-1]
         self._last_snapshot = final_snap
@@ -863,15 +1037,9 @@ class AVCyclistParallelEnv(ParallelEnv):
             step_agents, substeps
         )
 
-        # Remove newly collided AVs from SUMO after logging so terminated AVs never block lanes
+        # Remove any remaining collided AVs from SUMO after logging (e.g., non-warn modes)
         if collided_this_step:
-            active_now = set(conn.vehicle.getIDList())
-            for aid in collided_this_step:
-                if aid in active_now:
-                    try:
-                        conn.vehicle.remove(aid)
-                    except Exception:
-                        pass
+            self._remove_collided_vehicles(conn, collided_this_step)
 
         time_limit_reached = self._step_count >= self.max_steps
         try:
@@ -925,6 +1093,7 @@ class AVCyclistParallelEnv(ParallelEnv):
     def close(self) -> None:
         """Idempotently close the SUMO connection and clean up temporary route files."""
         self._backend.close()
+        self._last_tmp_rou_path = None
         if self._tmp_dir is not None:
             try:
                 self._tmp_dir.cleanup()

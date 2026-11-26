@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <routes xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/routes_file.xsd">
-    <vType id="av_car" vClass="passenger" color="0,120,255" accel="2.0" decel="4.5" emergencyDecel="6.0" sigma="0.0" tau="1.5" minGap="2.5" maxSpeed="13.89" speedFactor="1.0" />
-    <vType id="car" vClass="passenger" color="180,180,180" accel="2.2" decel="4.5" emergencyDecel="6.0" sigma="0.5" tau="1.2" minGap="2.5" maxSpeed="13.89" speedFactor="normc(0.95,0.1,0.75,1.15)" />
+    <vType id="av_car" vClass="passenger" carFollowModel="IDM" color="0,120,255" accel="2.5" decel="4.5" emergencyDecel="6.0" sigma="0.0" tau="1.5" minGap="2.5" maxSpeed="13.89" speedFactor="1.0" />
+    <vType id="car" vClass="passenger" carFollowModel="IDM" color="180,180,180" accel="2.2" decel="4.5" emergencyDecel="6.0" sigma="0.5" tau="1.2" minGap="2.5" maxSpeed="13.89" speedFactor="normc(0.95,0.1,0.75,1.15)" />
     <vType id="bike" vClass="bicycle" color="255,165,0" accel="1.2" decel="3.0" emergencyDecel="4.5" sigma="0.3" tau="1.2" minGap="1.5" maxSpeed="6.0" speedFactor="1.0" speedDev="0.05" />
     <vType id="bike_conservative" vClass="bicycle" color="50,200,100" accel="0.9" decel="3.5" emergencyDecel="5.0" sigma="0.2" tau="1.6" minGap="2.0" maxSpeed="4.8" speedFactor="0.80" speedDev="0.05" jmDriveAfterYellowTime="0.0" jmIgnoreFoeProb="0.0" />
     <vType id="bike_aggressive" vClass="bicycle" color="255,60,60" accel="1.6" decel="2.2" emergencyDecel="4.0" sigma="0.5" tau="0.9" minGap="1.0" maxSpeed="7.5" speedFactor="1.25" speedDev="0.08" />

@@ -73,8 +73,9 @@ CYCLIST_VTYPE_SPECS: dict[str, dict[str, str]] = {
 PASSENGER_VTYPE_SPECS: dict[str, dict[str, str]] = {
     "av_car": {
         "vClass": "passenger",
+        "carFollowModel": "IDM",
         "color": "0,120,255",
-        "accel": "2.0",
+        "accel": "2.5",
         "decel": "4.5",
         "emergencyDecel": "6.0",
         "sigma": "0.0",
@@ -85,6 +86,7 @@ PASSENGER_VTYPE_SPECS: dict[str, dict[str, str]] = {
     },
     "car": {
         "vClass": "passenger",
+        "carFollowModel": "IDM",
         "color": "180,180,180",
         "accel": "2.2",
         "decel": "4.5",
@@ -105,7 +107,7 @@ class RouteGeneratorConfig:
     num_avs: int = 4
     num_cyclists: int = 2
     num_hdvs: int = 6
-    depart_window_s: float = 12.0
+    depart_window_s: float = 24.0
     cyclist_behavior: str = "normal"  # conservative | normal | aggressive | mixed
     min_lane_headway_s: float = 2.5
     min_connector_headway_s: float = 5.0
@@ -258,7 +260,7 @@ class RouteGenerator:
             num_avs=int(scenario.get("num_avs", 4)),
             num_cyclists=int(scenario.get("num_cyclists", 2)),
             num_hdvs=int(scenario.get("num_hdvs", 6)),
-            depart_window_s=float(scenario.get("depart_window_s", 12.0)),
+            depart_window_s=float(scenario.get("depart_window_s", 24.0)),
             cyclist_behavior=str(scenario.get("cyclist_behavior", "normal")),
             min_lane_headway_s=float(scenario.get("min_lane_headway_s", 2.5)),
             min_connector_headway_s=float(scenario.get("min_connector_headway_s", 5.0)),

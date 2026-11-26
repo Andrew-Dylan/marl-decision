@@ -74,3 +74,8 @@ keep_components: 1
 
 # Preserve real UTBM traffic lights by default.
 discard_tls: false
+
+# Disable overlapping SUMO internal waiting pockets (`cont="1"`) on tight OSM bike/car junctions
+# so yielding left-turners wait cleanly at the stop line instead of overlapping opposing straight lanes.
+connection_files:
+  - configs/utbm_2int_con_fix.con.xml

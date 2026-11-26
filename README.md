@@ -42,6 +42,8 @@ marl-decision/
 │   └── utils/                # Config loading and helpers
 ├── scripts/                  # CLI entrypoints (map cropping, baseline eval, training)
 ├── tests/                    # Environment API & unit tests
-├── docs/ARCHITECTURE.md      # Detailed design specification
-└── docs/EXPERIMENT_GUIDE.md  # Setup, config reference, experiment design & CLI commands
+├── docs/
+│   ├── ARCHITECTURE.md       # Detailed design specification
+│   ├── EXPERIMENT_GUIDE.md   # Setup, config reference, experiment design & CLI commands
+│   └── research/             # Structured PhD research knowledge base (01-14)
 ```

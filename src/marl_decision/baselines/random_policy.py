@@ -18,7 +18,7 @@ class RandomPolicy:
     name: str = "random"
     control_mode: str = "rl"
 
-    def __init__(self, num_actions: int = 6, seed: int | None = None) -> None:
+    def __init__(self, num_actions: int = 7, seed: int | None = None) -> None:
         if num_actions <= 0:
             raise ValueError(f"num_actions must be positive, got {num_actions}")
         self.num_actions = int(num_actions)
@@ -26,11 +26,14 @@ class RandomPolicy:
         self.rng = np.random.default_rng(seed)
 
     def configure_env(self, env: Any) -> None:
-        """Ensure the environment runs in RL discrete action mode."""
+        """Ensure the environment runs in RL discrete action mode and sync action count."""
         if hasattr(env, "set_control_mode"):
             env.set_control_mode(self.control_mode)
         elif hasattr(env, "control_mode"):
             env.control_mode = self.control_mode
+        env_num_actions = getattr(env, "num_actions", None)
+        if env_num_actions is not None and int(env_num_actions) > 0:
+            self.num_actions = int(env_num_actions)
 
     def reset(self, seed: int | None = None) -> None:
         """Reset RNG state when an explicit episode seed is supplied."""

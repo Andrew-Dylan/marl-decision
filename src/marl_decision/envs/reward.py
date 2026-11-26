@@ -12,6 +12,7 @@ from marl_decision.envs.observation import (
     VehicleState,
     compute_obb_distance,
     compute_obb_ttc,
+    is_forward_or_crossing_conflict,
 )
 
 
@@ -37,6 +38,11 @@ class RewardConfig:
     ttc_decay_rate: float = 1.5
     ttc_horizon: float = 5.0
     ttc_margin: float = 0.30
+    leader_queue_gap_m: float = 8.0
+    yield_cyclist_min_long_m: float = -1.0
+    yield_cyclist_max_lat_m: float = 4.5
+    cyclist_conflict_min_long_m: float = -1.0
+    cyclist_conflict_max_lat_m: float = 6.0
 
     @classmethod
     def from_dict(cls, rew_cfg: Mapping[str, Any], *, max_speed: float = 13.89, cyclist_vclass: str = "bicycle") -> RewardConfig:
@@ -57,6 +63,7 @@ class RewardConfig:
             max_speed=float(rew_cfg.get("max_speed", max_speed)),
             ttc_horizon=float(rew_cfg.get("ttc_horizon", 5.0)),
             ttc_margin=float(rew_cfg.get("ttc_margin", 0.30)),
+            leader_queue_gap_m=float(rew_cfg.get("leader_queue_gap_m", 8.0)),
         )
 
 
@@ -78,6 +85,18 @@ class RewardBreakdown:
         return asdict(self)
 
 
+def _to_local_frame(ref: VehicleState, target: VehicleState) -> tuple[float, float]:
+    """Project ``(target - ref)`` into ``ref``'s heading frame ``(rel_long, rel_lat)``."""
+    rad = math.radians(float(ref.angle_deg))
+    fx = math.sin(rad)
+    fy = math.cos(rad)
+    lx = -fy
+    ly = fx
+    dx = float(target.x) - float(ref.x)
+    dy = float(target.y) - float(ref.y)
+    return (dx * fx + dy * fy, dx * lx + dy * ly)
+
+
 def _agent_min_ttc(
     ego: VehicleState,
     snapshot: SimSnapshot,
@@ -87,6 +106,8 @@ def _agent_min_ttc(
     min_ttc = float(horizon)
     for vid, other in snapshot.vehicles.items():
         if vid == ego.veh_id:
+            continue
+        if not is_forward_or_crossing_conflict(ego, other):
             continue
         ttc = compute_obb_ttc(ego, other, margin=margin, horizon=horizon)
         if ttc < min_ttc:
@@ -220,11 +241,35 @@ class RewardCalculator:
                     clearance_violation = min(1.0, (clearance_m - surface_dist) / clearance_m)
                     if clearance_violation > comfort_factor:
                         comfort_factor = clearance_violation
-                center_dist = math.hypot(other.x - ego_f.x, other.y - ego_f.y)
-                if center_dist <= yield_range and other.accel < harsh_decel:
-                    braking_violation = min(1.0, (-other.accel) / 4.5)
-                    if braking_violation > comfort_factor:
-                        comfort_factor = braking_violation
+
+                # Apply hard-braking comfort penalty ONLY when:
+                # (a) cyclist is NOT braking for its own red light, AND
+                # (b) ego AV is in cyclist's forward/conflict cone OR active OBB-TTC conflict.
+                if other.accel < harsh_decel:
+                    cyc_braking_for_own_red = (not other.tls_is_green_or_none) and (
+                        other.tls_dist <= float(cfg.red_light_stop_dist_m)
+                    )
+                    if not cyc_braking_for_own_red:
+                        ego_rel_long_from_cyc, ego_rel_lat_from_cyc = _to_local_frame(other, ego_f)
+                        center_dist = math.hypot(ego_rel_long_from_cyc, ego_rel_lat_from_cyc)
+                        in_cyc_conflict_cone = (
+                            ego_rel_long_from_cyc > float(cfg.cyclist_conflict_min_long_m)
+                            and abs(ego_rel_lat_from_cyc) <= float(cfg.cyclist_conflict_max_lat_m)
+                            and center_dist <= yield_range
+                        )
+                        ttc_conflict = (
+                            compute_obb_ttc(
+                                ego_f,
+                                other,
+                                margin=float(cfg.ttc_margin),
+                                horizon=horizon,
+                            )
+                            < float(cfg.ttc_threshold)
+                        )
+                        if in_cyc_conflict_cone or ttc_conflict:
+                            braking_violation = min(1.0, (-other.accel) / 4.5)
+                            if braking_violation > comfort_factor:
+                                comfort_factor = braking_violation
 
         ttc_term = self.ttc_penalty(min_ttc)
         cyclist_comfort_term = float(cfg.w_cyclist_comfort) * comfort_factor
@@ -246,21 +291,41 @@ class RewardCalculator:
             curr_d = None
             progress_term = 0.0
 
-        # 6. Idle penalty (ONLY when active, speed < 0.3, NOT red-light stopped, NOT yielding to cyclist within 15m)
+        # 6. Idle penalty: exempt ONLY when stopped for red light, queued behind a leader,
+        # or yielding to a cyclist inside ego's forward/conflict cone (or active TTC conflict).
         idle_term = 0.0
         if ego_final is not None and ego_final.speed < float(cfg.idle_speed_threshold):
             stopped_for_red_light = (not ego_final.tls_is_green_or_none) and (
                 ego_final.tls_dist <= float(cfg.red_light_stop_dist_m)
             )
+            queued_behind_leader = float(ego_final.leader_gap) <= float(cfg.leader_queue_gap_m)
             yielding_to_cyclist = False
-            for vid, other in snapshot.vehicles.items():
-                if vid == agent_id or other.vclass != cfg.cyclist_vclass:
-                    continue
-                if math.hypot(other.x - ego_final.x, other.y - ego_final.y) <= yield_range:
-                    yielding_to_cyclist = True
-                    break
+            if not stopped_for_red_light and not queued_behind_leader:
+                for vid, other in snapshot.vehicles.items():
+                    if vid == agent_id or other.vclass != cfg.cyclist_vclass:
+                        continue
+                    rel_long, rel_lat = _to_local_frame(ego_final, other)
+                    dist = math.hypot(rel_long, rel_lat)
+                    in_front_cone = (
+                        rel_long > float(cfg.yield_cyclist_min_long_m)
+                        and abs(rel_lat) <= float(cfg.yield_cyclist_max_lat_m)
+                        and dist <= yield_range
+                    )
+                    if in_front_cone:
+                        yielding_to_cyclist = True
+                        break
+                    if is_forward_or_crossing_conflict(ego_final, other):
+                        cyc_ttc = compute_obb_ttc(
+                            ego_final,
+                            other,
+                            margin=float(cfg.ttc_margin),
+                            horizon=horizon,
+                        )
+                        if cyc_ttc < float(cfg.ttc_threshold):
+                            yielding_to_cyclist = True
+                            break
 
-            if not stopped_for_red_light and not yielding_to_cyclist:
+            if not stopped_for_red_light and not queued_behind_leader and not yielding_to_cyclist:
                 idle_term = float(cfg.w_idle_penalty)
 
         if update_state:

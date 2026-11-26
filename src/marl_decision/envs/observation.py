@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import math
 from typing import Any
@@ -25,6 +25,36 @@ class ObservationConfig:
     global_state_scale: float = 200.0
     ttc_horizon: float = 5.0
     ttc_margin: float = 0.30
+    include_turn_intent: bool = True
+    max_remaining_dist_m: float = 200.0
+    max_global_hdvs: int = 20
+    max_global_tls: int = 10
+
+    @classmethod
+    def from_dict(
+        cls,
+        obs_cfg: Mapping[str, Any],
+        *,
+        max_speed: float = 13.89,
+    ) -> ObservationConfig:
+        """Build ``ObservationConfig`` from an ``observation:`` YAML dictionary."""
+        return cls(
+            cyclist_vclass=str(obs_cfg.get("cyclist_vclass", "bicycle")),
+            include_tls_features=bool(obs_cfg.get("include_tls_features", True)),
+            max_cyclists=int(obs_cfg.get("max_cyclists", 2)),
+            max_vehicles=int(obs_cfg.get("max_vehicles", 5)),
+            perception_range=float(obs_cfg.get("perception_range", 60.0)),
+            max_global_avs=int(obs_cfg.get("max_global_avs", 12)),
+            max_global_cyclists=int(obs_cfg.get("max_global_cyclists", 6)),
+            max_speed=float(obs_cfg.get("max_speed", max_speed)),
+            global_state_scale=float(obs_cfg.get("global_state_scale", 200.0)),
+            ttc_horizon=float(obs_cfg.get("ttc_horizon", 5.0)),
+            ttc_margin=float(obs_cfg.get("ttc_margin", 0.30)),
+            include_turn_intent=bool(obs_cfg.get("include_turn_intent", True)),
+            max_remaining_dist_m=float(obs_cfg.get("max_remaining_dist_m", 200.0)),
+            max_global_hdvs=int(obs_cfg.get("max_global_hdvs", 20)),
+            max_global_tls=int(obs_cfg.get("max_global_tls", 10)),
+        )
 
 
 @dataclass(frozen=True)
@@ -82,6 +112,10 @@ class VehicleState:
     length: float = 4.5
     width: float = 1.8
     max_speed: float = 13.89
+    remaining_distance: float = 0.0
+    next_turn_intent: tuple[float, float, float] = (0.0, 1.0, 0.0)
+    leader_gap: float = 60.0
+    allowed_speed: float = 13.89
 
     def __post_init__(self) -> None:
         rad = math.radians(float(self.angle_deg))
@@ -93,6 +127,14 @@ class VehicleState:
             self.vy = float(self.speed) * math.cos(rad)
         else:
             self.vy = float(self.vy)
+        if len(self.next_turn_intent) == 3:
+            self.next_turn_intent = (
+                float(self.next_turn_intent[0]),
+                float(self.next_turn_intent[1]),
+                float(self.next_turn_intent[2]),
+            )
+        else:
+            self.next_turn_intent = (0.0, 1.0, 0.0)
 
 
 @dataclass
@@ -107,6 +149,7 @@ class SimSnapshot:
     departed_ids: tuple[str, ...] = ()
     arrived_ids: tuple[str, ...] = ()
     edge_vehicle_counts: dict[str, int] = field(default_factory=dict)
+    tls_states: dict[str, tuple[float, float]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.av_ids = tuple(self.av_ids)
@@ -348,6 +391,87 @@ def compute_obb_ttc(
     return float(t_enter)
 
 
+def is_forward_or_crossing_conflict(ego: VehicleState, other: VehicleState) -> bool:
+    """Return True if ``other`` represents an active forward, oncoming, or crossing conflict.
+
+    Filters out two non-conflict regimes that otherwise pollute AV TTC metrics & rewards:
+    1. Nearly stationary queues: both ``ego.speed < 0.25`` and ``other.speed < 0.25`` m/s.
+    2. Rear parallel followers / passed vehicles: ``other`` is strictly behind ``ego``
+       (``rel_long < -0.5 * ego.length`` in ego heading frame) and aligned in heading
+       (``cos_hdg > 0.7``).
+
+    Invariant to translation and rigid rotation.
+    """
+    if float(ego.speed) < 0.25 and float(other.speed) < 0.25:
+        return False
+
+    rad_ego = math.radians(float(ego.angle_deg))
+    hx_ego = math.sin(rad_ego)
+    hy_ego = math.cos(rad_ego)
+
+    rad_other = math.radians(float(other.angle_deg))
+    hx_other = math.sin(rad_other)
+    hy_other = math.cos(rad_other)
+
+    dx = float(other.x) - float(ego.x)
+    dy = float(other.y) - float(ego.y)
+    rel_long = dx * hx_ego + dy * hy_ego
+    cos_hdg = hx_ego * hx_other + hy_ego * hy_other
+
+    if rel_long < -0.5 * max(0.0, float(ego.length)) and cos_hdg > 0.7:
+        return False
+
+    return True
+
+
+def _direction_to_turn_intent(direction: str) -> tuple[float, float, float]:
+    """Map SUMO link direction code to ``(turn_left, turn_straight, turn_right)`` one-hot."""
+    d = str(direction).strip()
+    if d in ("l", "L", "t"):
+        return (1.0, 0.0, 0.0)
+    if d in ("r", "R"):
+        return (0.0, 0.0, 1.0)
+    return (0.0, 1.0, 0.0)
+
+
+def _extract_next_turn_intent(
+    conn: Any,
+    vid: str,
+    net: Any = None,
+) -> tuple[float, float, float]:
+    """Query ``conn.vehicle.getNextLinks(vid)`` and map upcoming turn direction to one-hot."""
+    try:
+        next_links = conn.vehicle.getNextLinks(vid)
+    except Exception:
+        return (0.0, 1.0, 0.0)
+    if not next_links:
+        return (0.0, 1.0, 0.0)
+
+    # Prefer the first link at a branching junction (multi-in or multi-out) so
+    # OSM split-edge continuation nodes do not mask the approaching intersection turn,
+    # while never looking past the immediate upcoming intersection.
+    if net is not None:
+        for link in next_links:
+            if len(link) <= 6:
+                continue
+            to_lane = str(link[0])
+            direction = str(link[6])
+            to_edge_id = to_lane.rsplit("_", 1)[0] if "_" in to_lane else to_lane
+            try:
+                from_node = net.getEdge(to_edge_id).getFromNode()
+            except Exception:
+                from_node = None
+            if from_node is not None and (
+                len(from_node.getIncoming()) > 1 or len(from_node.getOutgoing()) > 1
+            ):
+                return _direction_to_turn_intent(direction)
+
+    first = next_links[0]
+    if len(first) > 6:
+        return _direction_to_turn_intent(str(first[6]))
+    return (0.0, 1.0, 0.0)
+
+
 def _infer_vclass_from_type(vtype: str, cyclist_vclass: str) -> str:
     lower = vtype.lower()
     if any(token in lower for token in ("bike", "bicycle", "cyclist")):
@@ -457,7 +581,12 @@ def collect_snapshot(
         hy = math.cos(rad)
         vx = speed * hx
         vy = speed * hy
-        accel = float(conn.vehicle.getAcceleration(vid))
+        raw_accel = float(conn.vehicle.getAcceleration(vid))
+        if not math.isfinite(raw_accel):
+            accel = 0.0
+        else:
+            # Clamp to physical bounds to protect against Unity MoveToXY teleport spikes.
+            accel = max(-6.0, min(4.0, raw_accel))
         vclass = str(conn.vehicle.getVehicleClass(vid))
         if vclass_cache is not None:
             vclass_cache[vid] = vclass
@@ -470,6 +599,13 @@ def collect_snapshot(
         length = float(conn.vehicle.getLength(vid))
         width = float(conn.vehicle.getWidth(vid))
         max_speed = float(conn.vehicle.getMaxSpeed(vid))
+        allowed_speed = max_speed
+        try:
+            raw_allowed = float(conn.vehicle.getAllowedSpeed(vid))
+            if math.isfinite(raw_allowed) and raw_allowed > 0.0:
+                allowed_speed = raw_allowed
+        except Exception:
+            allowed_speed = max_speed
         is_in_junction = road_id.startswith(":")
 
         # SUMO getPosition() returns the front bumper center; shift backward along the
@@ -509,6 +645,7 @@ def collect_snapshot(
             route = ()
             route_idx = 0
 
+        rem_on_lane = max(0.0, lane_length - lane_pos)
         if route:
             total_route_len = sum(_edge_length(conn, net, e, edge_len_cache) for e in route)
             if total_route_len > 1e-3:
@@ -521,8 +658,29 @@ def collect_snapshot(
                     route_progress = min(max(completed / total_route_len, 0.0), 1.0)
             else:
                 route_progress = 0.0
+
+            if 0 <= route_idx < len(route):
+                remaining_distance = rem_on_lane + sum(
+                    _edge_length(conn, net, e, edge_len_cache) for e in route[route_idx + 1 :]
+                )
+            else:
+                remaining_distance = max(0.0, total_route_len - dist_traveled)
         else:
             route_progress = 0.0
+            remaining_distance = rem_on_lane
+
+        next_turn_intent = _extract_next_turn_intent(conn, vid, net=net)
+
+        leader_gap = float(perception_range)
+        try:
+            leader_info = conn.vehicle.getLeader(vid, float(perception_range))
+        except Exception:
+            leader_info = None
+        if leader_info is not None and len(leader_info) >= 2:
+            leader_id = str(leader_info[0]) if leader_info[0] is not None else ""
+            raw_gap = float(leader_info[1])
+            if leader_id and math.isfinite(raw_gap) and raw_gap >= 0.0:
+                leader_gap = raw_gap
 
         dist_to_junction = _dist_to_upcoming_junction(
             road_id=road_id,
@@ -583,7 +741,29 @@ def collect_snapshot(
             length=length,
             width=width,
             max_speed=max_speed,
+            remaining_distance=remaining_distance,
+            next_turn_intent=next_turn_intent,
+            leader_gap=leader_gap,
+            allowed_speed=allowed_speed,
         )
+
+    tls_states: dict[str, tuple[float, float]] = {}
+    tls_api = getattr(conn, "trafficlight", None)
+    if tls_api is not None:
+        try:
+            tls_ids = sorted(str(tid) for tid in tls_api.getIDList())
+        except Exception:
+            tls_ids = []
+        for tls_id in tls_ids:
+            try:
+                ryg_state = str(tls_api.getRedYellowGreenState(tls_id))
+                green_count = sum(1 for ch in ryg_state if ch in ("G", "g"))
+                green_ratio = float(green_count) / float(max(1, len(ryg_state)))
+                next_switch = float(tls_api.getNextSwitch(tls_id))
+                norm_rem_phase = max(0.0, min(1.0, (next_switch - sim_time) / 45.0))
+                tls_states[tls_id] = (green_ratio, norm_rem_phase)
+            except Exception:
+                continue
 
     collisions: list[CollisionRecord] = []
     try:
@@ -634,41 +814,48 @@ def collect_snapshot(
         departed_ids=departed_ids,
         arrived_ids=arrived_ids,
         edge_vehicle_counts=edge_counts,
+        tls_states=tls_states,
     )
 
 
 class ObservationBuilder:
     """Builds fixed-size ego-centric local observations and zone-relative global CTDE states.
 
-    - Local ``obs`` (50 dims with defaults) is 100% ego-centric relative with ZERO
+    - Local ``obs`` (53 dims with defaults) is 100% ego-centric relative with ZERO
       absolute map ``(x, y)`` coordinates, guaranteeing translation & rotation invariance
       for zero-shot cross-intersection transfer.
-    - Global ``state`` (108 dims with defaults) encodes fixed-capacity AV and cyclist slots
-      strictly relative to ``zone_center_xy``.
+    - Global ``state`` (228 dims with defaults) encodes fixed-capacity AV (12x6),
+      cyclist (6x6), HDV (20x5), and TLS phase (10x2) slots strictly relative to
+      ``zone_center_xy``.
     - Cyclists are identified uniformly by ``vClass == config.cyclist_vclass`` (``"bicycle"``),
       ensuring zero-change compatibility between offline proxy ``bike`` flows and online
       Unity VR ``Playerbike`` (``player_bike`` driven via ``MoveToXY``).
     """
 
     BASE_EGO_FEATURES: int = 6
-    TLS_FEATURES: int = 2  # [min(tls_dist / R, 1.0), tls_is_green_or_none]
+    TURN_INTENT_FEATURES: int = 3  # [turn_left, turn_straight, turn_right]
+    TLS_FEATURES: int = 2          # [min(tls_dist / R, 1.0), tls_is_green_or_none]
     CYCLIST_FEATURES: int = 6
     VEHICLE_FEATURES: int = 6
     GLOBAL_AV_FEATURES: int = 6
     GLOBAL_CYCLIST_FEATURES: int = 6
+    GLOBAL_HDV_FEATURES: int = 5   # [exists, (x - cx)/scale, (y - cy)/scale, vx/15.0, vy/15.0]
+    GLOBAL_TLS_FEATURES: int = 2   # [green_ratio, norm_remaining_phase]
 
     def __init__(self, config: ObservationConfig) -> None:
         self.config = config
 
     @property
     def ego_dim(self) -> int:
-        return self.BASE_EGO_FEATURES + (
-            self.TLS_FEATURES if self.config.include_tls_features else 0
+        return (
+            self.BASE_EGO_FEATURES
+            + (self.TURN_INTENT_FEATURES if self.config.include_turn_intent else 0)
+            + (self.TLS_FEATURES if self.config.include_tls_features else 0)
         )
 
     @property
     def obs_dim(self) -> int:
-        """Local per-AV observation dimension: ego(6 or 8) + Top-Kc(6) + Top-Kv(6)."""
+        """Local per-AV observation dimension: ego(11 default) + Top-Kc(6) + Top-Kv(6) = 53."""
         return (
             self.ego_dim
             + self.config.max_cyclists * self.CYCLIST_FEATURES
@@ -677,10 +864,12 @@ class ObservationBuilder:
 
     @property
     def state_dim(self) -> int:
-        """Fixed-capacity global CTDE state dimension invariant across easy/medium/hard."""
+        """Fixed-capacity global CTDE state dimension invariant across easy/medium/hard (228 default)."""
         return (
             self.config.max_global_avs * self.GLOBAL_AV_FEATURES
             + self.config.max_global_cyclists * self.GLOBAL_CYCLIST_FEATURES
+            + self.config.max_global_hdvs * self.GLOBAL_HDV_FEATURES
+            + self.config.max_global_tls * self.GLOBAL_TLS_FEATURES
         )
 
     def build_obs(self, snapshot: SimSnapshot, agent_id: str) -> np.ndarray:
@@ -696,21 +885,28 @@ class ObservationBuilder:
 
         r_range = max(float(self.config.perception_range), 1e-6)
         max_spd = max(float(self.config.max_speed), 1e-6)
+        max_rem_dist = max(float(self.config.max_remaining_dist_m), 1e-6)
         ttc_h = max(float(self.config.ttc_horizon), 1e-6)
 
         norm_lane_idx = (
             float(ego.lane_index) / float(ego.num_lanes - 1) if ego.num_lanes > 1 else 0.0
         )
 
-        # Ego features (6 base + 2 optional TLS) — strictly ego-relative / scalar!
+        # Ego features (6 base + 3 optional turn intent + 2 optional TLS) — strictly ego-relative!
         obs[0] = np.clip(ego.speed / max_spd, 0.0, 1.5)
         obs[1] = np.clip(ego.accel / 5.0, -1.0, 1.0)
-        obs[2] = np.clip(ego.route_progress, 0.0, 1.0)
+        obs[2] = np.clip(float(ego.remaining_distance) / max_rem_dist, 0.0, 1.0)
         obs[3] = np.clip(norm_lane_idx, 0.0, 1.0)
         obs[4] = np.clip(ego.dist_to_junction / r_range, 0.0, 1.0)
         obs[5] = 1.0 if ego.is_in_junction else 0.0
 
         offset = self.BASE_EGO_FEATURES
+        if self.config.include_turn_intent:
+            tl, ts, tr = ego.next_turn_intent
+            obs[offset + 0] = float(tl)
+            obs[offset + 1] = float(ts)
+            obs[offset + 2] = float(tr)
+            offset += self.TURN_INTENT_FEATURES
         if self.config.include_tls_features:
             obs[offset] = np.clip(ego.tls_dist / r_range, 0.0, 1.0)
             obs[offset + 1] = 1.0 if ego.tls_is_green_or_none else 0.0
@@ -814,13 +1010,20 @@ class ObservationBuilder:
         *,
         av_ids: Sequence[str] | None = None,
         cyclist_ids: Sequence[str] | None = None,
+        hdv_ids: Sequence[str] | None = None,
         scale: float | None = None,
     ) -> np.ndarray:
         """Build zone-center-relative global CTDE state vector of shape ``(state_dim,)``.
 
-        Encodes up to ``max_global_avs`` AV slots followed by ``max_global_cyclists``
-        cyclist slots, each 6 dims:
-        ``[exists, (x - cx) / scale, (y - cy) / scale, vx / 15.0, vy / 15.0, speed / 15.0]``.
+        Encodes fixed-capacity slots (228 dims default):
+        - ``max_global_avs`` (12) AV slots x 6:
+          ``[exists, (x - cx)/scale, (y - cy)/scale, vx/15.0, vy/15.0, speed/15.0]``
+        - ``max_global_cyclists`` (6) cyclist slots x 6:
+          ``[exists, (x - cx)/scale, (y - cy)/scale, vx/15.0, vy/15.0, speed/15.0]``
+        - ``max_global_hdvs`` (20) HDV slots x 5 (sorted by distance to ``zone_center_xy``):
+          ``[exists, (x - cx)/scale, (y - cy)/scale, vx/15.0, vy/15.0]``
+        - ``max_global_tls`` (10) TLS phase slots x 2 (sorted by TLS ID):
+          ``[green_ratio, norm_remaining_phase]``
         """
         state = np.zeros(self.state_dim, dtype=np.float32)
         cx, cy = float(zone_center_xy[0]), float(zone_center_xy[1])
@@ -879,5 +1082,45 @@ class ObservationBuilder:
             state[base + 3] = vx / 15.0
             state[base + 4] = vy / 15.0
             state[base + 5] = cyc.speed / 15.0
+
+        hdv_offset = cyc_offset + self.config.max_global_cyclists * self.GLOBAL_CYCLIST_FEATURES
+        if hdv_ids is not None:
+            ordered_hdvs: list[str] = list(hdv_ids)
+        else:
+            av_id_set = set(ordered_avs) | {
+                vid for vid, v in snapshot.vehicles.items() if v.is_av
+            }
+            cyclist_id_set = set(ordered_cyclists) | {
+                vid
+                for vid, v in snapshot.vehicles.items()
+                if v.vclass == self.config.cyclist_vclass
+            }
+            hdv_candidates = [
+                (math.hypot(veh.x - cx, veh.y - cy), vid)
+                for vid, veh in snapshot.vehicles.items()
+                if vid not in av_id_set and vid not in cyclist_id_set
+            ]
+            hdv_candidates.sort(key=lambda item: (item[0], item[1]))
+            ordered_hdvs = [vid for _, vid in hdv_candidates]
+
+        for slot_idx, hid in enumerate(ordered_hdvs[: self.config.max_global_hdvs]):
+            hdv = snapshot.vehicles.get(hid)
+            if hdv is None:
+                continue
+            vx = float(hdv.vx) if hdv.vx is not None else 0.0
+            vy = float(hdv.vy) if hdv.vy is not None else 0.0
+            base = hdv_offset + slot_idx * self.GLOBAL_HDV_FEATURES
+            state[base + 0] = 1.0
+            state[base + 1] = (hdv.x - cx) / pos_scale
+            state[base + 2] = (hdv.y - cy) / pos_scale
+            state[base + 3] = vx / 15.0
+            state[base + 4] = vy / 15.0
+
+        tls_offset = hdv_offset + self.config.max_global_hdvs * self.GLOBAL_HDV_FEATURES
+        for slot_idx, tls_id in enumerate(sorted(snapshot.tls_states)[: self.config.max_global_tls]):
+            green_ratio, norm_rem_phase = snapshot.tls_states[tls_id]
+            base = tls_offset + slot_idx * self.GLOBAL_TLS_FEATURES
+            state[base + 0] = np.clip(float(green_ratio), 0.0, 1.0)
+            state[base + 1] = np.clip(float(norm_rem_phase), 0.0, 1.0)
 
         return state

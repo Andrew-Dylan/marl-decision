@@ -18,6 +18,9 @@ BackendName = Literal["traci", "libsumo"]
 SimMode = Literal["offline", "online_vr"]
 CollisionAction = Literal["warn", "remove", "teleport", "none"]
 
+# Process-wide singleton ownership guard for ``libsumo`` (holds ``id(SumoBackend)``).
+_LIBSUMO_OWNER: int | None = None
+
 
 @dataclass
 class SumoBackendConfig:
@@ -27,6 +30,7 @@ class SumoBackendConfig:
     sim_step_length: float = 0.1
     action_repeat: int = 2
     collision_check_junctions: bool = True
+    collision_mingap_factor: float = 0.0
     collision_action: CollisionAction = "warn"
     time_to_teleport: int = -1
     randomize_tls_phase: bool = True
@@ -58,6 +62,7 @@ class SumoBackendConfig:
             sim_step_length=float(sim_cfg.get("sim_step_length", 0.1)),
             action_repeat=int(sim_cfg.get("action_repeat", 2)),
             collision_check_junctions=bool(sim_cfg.get("collision_check_junctions", True)),
+            collision_mingap_factor=float(sim_cfg.get("collision_mingap_factor", 0.0)),
             collision_action=sim_cfg.get("collision_action", "warn"),
             time_to_teleport=int(sim_cfg.get("time_to_teleport", -1)),
             randomize_tls_phase=bool(sim_cfg.get("randomize_tls_phase", True)),
@@ -111,6 +116,8 @@ class SumoBackend:
         if not self._running or self._conn is None:
             return False
         if self.config.backend == "libsumo":
+            if _LIBSUMO_OWNER not in (None, id(self)):
+                return False
             try:
                 return bool(self._conn.isLoaded())
             except Exception:
@@ -177,6 +184,8 @@ class SumoBackend:
                 str(self.config.sim_step_length),
                 "--collision.check-junctions",
                 "true" if self.config.collision_check_junctions else "false",
+                "--collision.mingap-factor",
+                str(self.config.collision_mingap_factor),
                 "--collision.action",
                 str(self.config.collision_action),
                 "--time-to-teleport",
@@ -224,6 +233,8 @@ class SumoBackend:
         net_file: str | None = None,
     ) -> Any:
         """Launch a fresh SUMO episode and return the active connection."""
+        global _LIBSUMO_OWNER
+
         if self._running or self._conn is not None:
             self.close()
 
@@ -232,12 +243,25 @@ class SumoBackend:
         if self.config.backend == "libsumo":
             import libsumo
 
+            if (
+                _LIBSUMO_OWNER is not None
+                and _LIBSUMO_OWNER != id(self)
+                and libsumo.isLoaded()
+            ):
+                raise RuntimeError(
+                    "libsumo is a process-wide singleton currently held by another active "
+                    "SumoBackend instance. Close the active SumoBackend before starting a new "
+                    "libsumo session, or use backend='traci' for concurrent environments "
+                    "(e.g., training + evaluation)."
+                )
+
             if libsumo.isLoaded():
                 try:
                     libsumo.close()
                 except Exception:
                     pass
             libsumo.start(cmd)
+            _LIBSUMO_OWNER = id(self)
             self._conn = libsumo
             self._label = "libsumo"
             self._running = True
@@ -340,6 +364,7 @@ class SumoBackend:
 
     def close(self) -> None:
         """Idempotently close the active SUMO connection."""
+        global _LIBSUMO_OWNER
         conn = self._conn
         self._conn = None
         self._label = None
@@ -351,12 +376,15 @@ class SumoBackend:
 
         try:
             if self.config.backend == "libsumo":
-                if conn.isLoaded():
-                    conn.close()
+                if _LIBSUMO_OWNER in (None, id(self)):
+                    if conn.isLoaded():
+                        conn.close()
+                    _LIBSUMO_OWNER = None
             else:
                 conn.close()
         except Exception:
-            pass
+            if self.config.backend == "libsumo" and _LIBSUMO_OWNER == id(self):
+                _LIBSUMO_OWNER = None
 
     def __enter__(self) -> SumoBackend:
         self.start()

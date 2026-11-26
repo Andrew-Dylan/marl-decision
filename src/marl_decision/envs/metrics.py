@@ -6,7 +6,11 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from marl_decision.envs.observation import SimSnapshot, compute_obb_ttc
+from marl_decision.envs.observation import (
+    SimSnapshot,
+    compute_obb_ttc,
+    is_forward_or_crossing_conflict,
+)
 
 
 @dataclass
@@ -22,6 +26,10 @@ class EpisodeMetrics:
     total_substeps: int = 0
     av_active_substeps: int = 0
     ttc_risk_rate: float = 0.0
+    av_cyclist_min_ttc: float = float("inf")
+    av_cyclist_ttc_risk_steps: int = 0
+    av_cyclist_coactive_substeps: int = 0
+    av_cyclist_ttc_risk_rate: float = 0.0
     collision_occurred: bool = False
     cyclist_collision_occurred: bool = False
     av_spawned: int = 0
@@ -37,7 +45,16 @@ class EpisodeMetrics:
 
 
 class MetricsTracker:
-    """Accumulates per-0.1s-substep safety, efficiency, and connector-spillback metrics."""
+    """Accumulates per-0.1s-substep safety, efficiency, and connector-spillback metrics.
+
+    Notes on TTC metrics:
+    - All AV pairwise TTC evaluations filter out non-conflict rear-following vehicles
+      and stopped queues via :func:`is_forward_or_crossing_conflict`.
+    - ``ttc_risk_rate`` is ``ttc_risk_steps / av_active_substeps``.
+    - ``av_cyclist_ttc_risk_rate`` is ``av_cyclist_ttc_risk_steps / av_cyclist_coactive_substeps``
+      (fraction of substeps with at least one active AV AND one active cyclist where
+      the minimum AV–cyclist forward/crossing OBB-TTC drops below ``ttc_threshold``).
+    """
 
     def __init__(
         self,
@@ -84,6 +101,9 @@ class MetricsTracker:
         self._ttc_risk_steps: int = 0
         self._total_substeps: int = 0
         self._av_active_substeps: int = 0
+        self._av_cyclist_min_ttc: float = float("inf")
+        self._av_cyclist_ttc_risk_steps: int = 0
+        self._av_cyclist_coactive_substeps: int = 0
 
         self._av_speed_sum: float = 0.0
         self._av_speed_samples: int = 0
@@ -117,7 +137,9 @@ class MetricsTracker:
             if vid in self._known_cyclist_ids:
                 self._spawned_cyclist_ids.add(vid)
 
-        # Collision accumulation with pair deduplication across consecutive warn substeps
+        # Collision accumulation with per-vehicle incident deduplication so one
+        # stuck/multi-hit vehicle never inflates total_collisions or cyclist_collisions.
+        unique_cols: list[tuple[frozenset[str], bool, Any]] = []
         current_pairs: set[frozenset[str]] = set()
         for col in snapshot.collisions:
             if not col.collider and not col.victim:
@@ -126,15 +148,6 @@ class MetricsTracker:
             if pair in current_pairs:
                 continue
             current_pairs.add(pair)
-
-            self._collided_vehicles.add(col.collider)
-            self._collided_vehicles.add(col.victim)
-
-            if pair in self._active_collision_pairs:
-                # Same ongoing overlap from previous 0.1s substep under collision.action=warn
-                continue
-
-            self._total_collisions += 1
 
             collider_is_av = col.collider in self._known_av_ids
             victim_is_av = col.victim in self._known_av_ids
@@ -146,7 +159,30 @@ class MetricsTracker:
                 col.victim in self._known_cyclist_ids
                 or col.victim_vclass == self.cyclist_vclass
             )
-            if (collider_is_av and victim_is_cyc) or (victim_is_av and collider_is_cyc):
+            is_av_cyc = (collider_is_av and victim_is_cyc) or (victim_is_av and collider_is_cyc)
+            unique_cols.append((pair, is_av_cyc, col))
+
+        # Prioritize AV-cyclist records first within the same substep so a simultaneous
+        # multi-vehicle crash involving an AV and a cyclist is attributed cleanly once.
+        unique_cols.sort(key=lambda item: not item[1])
+
+        for pair, is_av_cyc, col in unique_cols:
+            collider_seen = bool(col.collider) and (col.collider in self._collided_vehicles)
+            victim_seen = bool(col.victim) and (col.victim in self._collided_vehicles)
+            already_counted_incident = (
+                pair in self._active_collision_pairs or collider_seen or victim_seen
+            )
+
+            if col.collider:
+                self._collided_vehicles.add(col.collider)
+            if col.victim:
+                self._collided_vehicles.add(col.victim)
+
+            if already_counted_incident:
+                continue
+
+            self._total_collisions += 1
+            if is_av_cyc:
                 self._cyclist_collisions += 1
 
         self._active_collision_pairs = current_pairs
@@ -162,7 +198,7 @@ class MetricsTracker:
                 if vid not in self._collided_vehicles:
                     self._arrived_cyclist_ids.add(vid)
 
-        # Pairwise 2D swept OBB/SAT TTC for every active AV vs all other active vehicles
+        # Pairwise 2D swept OBB/SAT TTC for every active AV vs forward/crossing conflict vehicles
         active_avs = [
             veh
             for vid, veh in snapshot.vehicles.items()
@@ -170,10 +206,21 @@ class MetricsTracker:
         ]
         if active_avs:
             self._av_active_substeps += 1
+            has_active_cyclist = any(
+                (veh.vclass == self.cyclist_vclass or vid in self._known_cyclist_ids)
+                and not (veh.is_av or vid in self._known_av_ids)
+                for vid, veh in snapshot.vehicles.items()
+            )
+            if has_active_cyclist:
+                self._av_cyclist_coactive_substeps += 1
+
             step_min_ttc = self.ttc_horizon
+            step_av_cyc_min_ttc = self.ttc_horizon
             for av in active_avs:
                 for other_id, other in snapshot.vehicles.items():
                     if other_id == av.veh_id:
+                        continue
+                    if not is_forward_or_crossing_conflict(av, other):
                         continue
                     ttc = compute_obb_ttc(
                         av,
@@ -183,11 +230,22 @@ class MetricsTracker:
                     )
                     if ttc < step_min_ttc:
                         step_min_ttc = ttc
+                    is_other_cyc = (
+                        other.vclass == self.cyclist_vclass
+                        or other_id in self._known_cyclist_ids
+                    )
+                    if is_other_cyc and ttc < step_av_cyc_min_ttc:
+                        step_av_cyc_min_ttc = ttc
 
             if step_min_ttc < self.ttc_horizon:
                 self._min_ttc = min(self._min_ttc, step_min_ttc)
             if step_min_ttc < self.ttc_threshold:
                 self._ttc_risk_steps += 1
+
+            if step_av_cyc_min_ttc < self.ttc_horizon:
+                self._av_cyclist_min_ttc = min(self._av_cyclist_min_ttc, step_av_cyc_min_ttc)
+            if step_av_cyc_min_ttc < self.ttc_threshold:
+                self._av_cyclist_ttc_risk_steps += 1
 
         # Connector queue spillback monitoring
         if self.connector_edge_ids:
@@ -226,6 +284,11 @@ class MetricsTracker:
             if self._av_active_substeps > 0
             else 0.0
         )
+        av_cyclist_ttc_risk_rate = (
+            self._av_cyclist_ttc_risk_steps / self._av_cyclist_coactive_substeps
+            if self._av_cyclist_coactive_substeps > 0
+            else 0.0
+        )
 
         return EpisodeMetrics(
             total_collisions=self._total_collisions,
@@ -239,6 +302,10 @@ class MetricsTracker:
             total_substeps=self._total_substeps,
             av_active_substeps=self._av_active_substeps,
             ttc_risk_rate=ttc_risk_rate,
+            av_cyclist_min_ttc=self._av_cyclist_min_ttc,
+            av_cyclist_ttc_risk_steps=self._av_cyclist_ttc_risk_steps,
+            av_cyclist_coactive_substeps=self._av_cyclist_coactive_substeps,
+            av_cyclist_ttc_risk_rate=av_cyclist_ttc_risk_rate,
             collision_occurred=self._total_collisions > 0,
             cyclist_collision_occurred=self._cyclist_collisions > 0,
             av_spawned=len(self._spawned_av_ids),

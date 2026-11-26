@@ -118,6 +118,16 @@ def build_netconvert_cmd(
     if discard_tls:
         cmd.extend(["--tls.discard-loaded", "true"])
 
+    connection_files = cfg.get("connection_files")
+    if connection_files:
+        resolved_con_files: list[str] = []
+        for raw_con in connection_files:
+            con_path = (repo_root / raw_con).resolve()
+            if not con_path.exists():
+                raise FileNotFoundError(f"Connection override file not found: {con_path}")
+            resolved_con_files.append(str(con_path))
+        cmd.extend(["--connection-files", ",".join(resolved_con_files)])
+
     return cmd, source_net, output_net
 
 
