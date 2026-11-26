@@ -1,0 +1,439 @@
+"""Phase 1 entrypoint: evaluate Random / IDM baselines and report safety metrics."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+import copy
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from marl_decision.baselines.idm_policy import IDMPolicy
+from marl_decision.baselines.random_policy import RandomPolicy
+from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
+from marl_decision.utils.config import load_config
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Evaluate Random or SUMO/IDM baseline policies on AVCyclistParallelEnv."
+    )
+    parser.add_argument(
+        "--env-config",
+        type=str,
+        default="configs/env/utbm_easy.yaml",
+        help="Path to environment YAML configuration file.",
+    )
+    parser.add_argument(
+        "--policy",
+        type=str,
+        choices=("random", "idm"),
+        default="idm",
+        help="Baseline policy to evaluate ('random' or 'idm').",
+    )
+    parser.add_argument(
+        "--backend",
+        type=str,
+        choices=("traci", "libsumo"),
+        default=None,
+        help="Override SUMO backend ('traci' or 'libsumo').",
+    )
+    parser.add_argument(
+        "--episodes",
+        type=int,
+        default=5,
+        help="Number of evaluation episodes.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Base random seed (episode i uses seed + i).",
+    )
+    parser.add_argument(
+        "--gui",
+        action="store_true",
+        help="Launch SUMO GUI (requires traci backend).",
+    )
+    parser.add_argument(
+        "--delay",
+        type=int,
+        default=80,
+        help="Delay in ms per simulation step when --gui is enabled (0 = max speed).",
+    )
+    parser.add_argument(
+        "--wait-start",
+        action="store_true",
+        help="Open SUMO-GUI paused until you click Play (requires --gui).",
+    )
+    parser.add_argument(
+        "--keep-open",
+        action="store_true",
+        help="Keep SUMO-GUI open after episode ends and wait for Enter before closing.",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Optional override for scenario.max_steps.",
+    )
+    parser.add_argument(
+        "--drain-cyclists",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Advance SUMO after AVs finish so remaining cyclists can complete their routes "
+            "for unbiased cyclist passing rate & speed (default: True; pass --no-drain-cyclists to disable)."
+        ),
+    )
+    parser.add_argument(
+        "--output-json",
+        type=str,
+        default=None,
+        help="Optional path to save per-episode and aggregated metrics as JSON.",
+    )
+    return parser.parse_args(argv)
+
+
+def _format_mean_std(values: Sequence[float], precision: int = 2, suffix: str = "") -> str:
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0:
+        return "N/A"
+    mean = float(np.mean(arr))
+    std = float(np.std(arr))
+    return f"{mean:.{precision}f} ± {std:.{precision}f}{suffix}"
+
+
+def _format_min_ttc(val: float) -> str:
+    if not math.isfinite(val):
+        return "inf"
+    return f"{val:.2f}"
+
+
+def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, dict[str, float | int | None]]:
+    """Compute mean/std summary statistics across episodes."""
+    if not episode_records:
+        return {}
+
+    def _stats(vals: Sequence[float]) -> dict[str, float | int | None]:
+        arr = np.asarray(vals, dtype=np.float64)
+        if arr.size == 0:
+            return {"mean": None, "std": None, "min": None, "max": None, "count": 0}
+        return {
+            "mean": float(np.mean(arr)),
+            "std": float(np.std(arr)),
+            "min": float(np.min(arr)),
+            "max": float(np.max(arr)),
+            "count": int(arr.size),
+        }
+
+    collision_rate = [100.0 if r["collision_occurred"] else 0.0 for r in episode_records]
+    cyclist_collision_rate = [
+        100.0 if r["cyclist_collision_occurred"] else 0.0 for r in episode_records
+    ]
+    finite_ttcs = [float(r["min_ttc"]) for r in episode_records if math.isfinite(float(r["min_ttc"]))]
+    ttc_risk_rate = [100.0 * float(r["ttc_risk_rate"]) for r in episode_records]
+    av_passing_rate = [100.0 * float(r["av_passing_rate"]) for r in episode_records]
+    cyclist_passing_rate = [100.0 * float(r["cyclist_passing_rate"]) for r in episode_records]
+    av_mean_speed = [float(r["av_mean_speed"]) for r in episode_records]
+    cyclist_mean_speed = [float(r["cyclist_mean_speed"]) for r in episode_records]
+    max_connector_queue = [float(r["max_connector_queue"]) for r in episode_records]
+    total_collisions = [float(r["total_collisions"]) for r in episode_records]
+    cyclist_collisions = [float(r["cyclist_collisions"]) for r in episode_records]
+    mean_return = [float(r["mean_av_return"]) for r in episode_records]
+
+    return {
+        "collision_rate_pct": _stats(collision_rate),
+        "cyclist_collision_rate_pct": _stats(cyclist_collision_rate),
+        "total_collisions": _stats(total_collisions),
+        "cyclist_collisions": _stats(cyclist_collisions),
+        "min_ttc_s": _stats(finite_ttcs),
+        "ttc_risk_rate_pct": _stats(ttc_risk_rate),
+        "av_passing_rate_pct": _stats(av_passing_rate),
+        "cyclist_passing_rate_pct": _stats(cyclist_passing_rate),
+        "av_mean_speed_mps": _stats(av_mean_speed),
+        "cyclist_mean_speed_mps": _stats(cyclist_mean_speed),
+        "max_connector_queue": _stats(max_connector_queue),
+        "mean_av_return": _stats(mean_return),
+    }
+
+
+def evaluate_baseline(
+    env_config: dict[str, Any],
+    policy_name: str,
+    episodes: int,
+    seed: int = 0,
+    backend: str | None = None,
+    gui: bool = False,
+    delay_ms: int = 80,
+    wait_start: bool = False,
+    keep_open: bool = False,
+    max_steps: int | None = None,
+    drain_cyclists: bool = True,
+    verbose: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, float | int | None]]]:
+    """Run ``episodes`` evaluation rollouts and return per-episode and aggregated metrics."""
+    if episodes <= 0:
+        raise ValueError(f"episodes must be positive, got {episodes}")
+
+    cfg = copy.deepcopy(env_config)
+    sim_cfg = cfg.setdefault("sim", {})
+    if gui:
+        sim_cfg["gui"] = True
+        if backend is None:
+            sim_cfg["backend"] = "traci"
+    if sim_cfg.get("gui", False):
+        sim_cfg["gui_delay_ms"] = max(0, int(delay_ms))
+        sim_cfg["gui_start"] = not bool(wait_start)
+        sim_cfg["gui_quit_on_end"] = not bool(keep_open)
+    if backend is not None:
+        sim_cfg["backend"] = backend
+    if max_steps is not None:
+        cfg.setdefault("scenario", {})["max_steps"] = int(max_steps)
+
+    control_mode = "idm" if policy_name == "idm" else "rl"
+    env = AVCyclistParallelEnv(cfg, backend=sim_cfg.get("backend"), control_mode=control_mode)
+
+    if policy_name == "random":
+        policy: RandomPolicy | IDMPolicy = RandomPolicy(num_actions=env.num_actions, seed=seed)
+    elif policy_name == "idm":
+        policy = IDMPolicy(env=env, num_actions=env.num_actions, seed=seed)
+    else:
+        env.close()
+        raise ValueError(f"Unsupported policy '{policy_name}'. Expected 'random' or 'idm'.")
+
+    policy.configure_env(env)
+
+    scenario_cfg = cfg.get("scenario", {})
+    if verbose:
+        print(
+            f"=== Baseline Evaluation: policy={policy_name} | scenario={scenario_cfg.get('name', 'unknown')} "
+            f"| backend={env.backend_name} | gui={bool(sim_cfg.get('gui', False))} "
+            f"| episodes={episodes} | seed={seed} | max_steps={env.max_steps} "
+            f"| drain_cyclists={bool(drain_cyclists)} ==="
+        )
+        print(
+            f"Traffic: AVs={scenario_cfg.get('num_avs', len(env.possible_agents))}, "
+            f"Cyclists={scenario_cfg.get('num_cyclists', '?')}, "
+            f"HDVs={scenario_cfg.get('num_hdvs', '?')}, "
+            f"depart_window_s={scenario_cfg.get('depart_window_s', 'default')}"
+        )
+        print()
+        header = (
+            f"{'Ep':>3s} | {'Seed':>5s} | {'Steps':>5s} | {'Coll':>4s} | {'CycC':>4s} | "
+            f"{'MinTTC(s)':>9s} | {'TTC<3s(%)':>9s} | {'AVPass(%)':>9s} | {'CycPass(%)':>10s} | "
+            f"{'AVSpd(m/s)':>10s} | {'CycSpd(m/s)':>11s} | {'MaxConnQ':>8s} | {'MeanRet':>8s}"
+        )
+        print(header)
+        print("-" * len(header))
+
+    episode_records: list[dict[str, Any]] = []
+    interactive_gui = bool(env.gui and env.backend_name == "traci")
+    try:
+        if verbose and interactive_gui and wait_start:
+            print("[GUI] Opened paused (--wait-start): zoom/pan in SUMO-GUI, then click Play to start.")
+        for ep_idx in range(episodes):
+            ep_seed = int(seed + ep_idx)
+            policy.reset(seed=ep_seed)
+            obs, infos = env.reset(seed=ep_seed)
+
+            ep_returns: dict[str, float] = {a: 0.0 for a in env.possible_agents}
+            rl_steps = 0
+            ep_metrics: dict[str, Any] | None = None
+
+            while env.agents:
+                actions = policy.select_actions(obs, infos)
+                obs, rewards, terminations, truncations, infos = env.step(actions)
+                rl_steps += 1
+                for aid, r in rewards.items():
+                    ep_returns[aid] = ep_returns.get(aid, 0.0) + float(r)
+                for agent_info in infos.values():
+                    if "episode_metrics" in agent_info:
+                        ep_metrics = dict(agent_info["episode_metrics"])
+                        break
+                if all(terminations.get(a, False) or truncations.get(a, False) for a in rewards):
+                    break
+
+            if drain_cyclists:
+                ep_metrics = env.drain_remaining_cyclists().to_dict()
+            elif ep_metrics is None:
+                ep_metrics = env.get_episode_metrics().to_dict()
+
+            mean_av_ret = (
+                float(np.mean(list(ep_returns.values()))) if ep_returns else 0.0
+            )
+            record: dict[str, Any] = dict(ep_metrics)
+            record["episode"] = ep_idx + 1
+            record["seed"] = ep_seed
+            record["rl_steps"] = rl_steps
+            record["mean_av_return"] = mean_av_ret
+            episode_records.append(record)
+
+            if verbose:
+                print(
+                    f"{ep_idx + 1:3d} | {ep_seed:5d} | {rl_steps:5d} | "
+                    f"{int(record['total_collisions']):4d} | {int(record['cyclist_collisions']):4d} | "
+                    f"{_format_min_ttc(float(record['min_ttc'])):>9s} | "
+                    f"{100.0 * float(record['ttc_risk_rate']):9.2f} | "
+                    f"{100.0 * float(record['av_passing_rate']):9.2f} | "
+                    f"{100.0 * float(record['cyclist_passing_rate']):10.2f} | "
+                    f"{float(record['av_mean_speed']):10.2f} | "
+                    f"{float(record['cyclist_mean_speed']):11.2f} | "
+                    f"{int(record['max_connector_queue']):8d} | "
+                    f"{mean_av_ret:8.2f}"
+                )
+
+            if keep_open and interactive_gui and ep_idx < episodes - 1:
+                try:
+                    input(f"Episode {ep_idx + 1} finished. Press Enter to start episode {ep_idx + 2}...")
+                except (EOFError, KeyboardInterrupt):
+                    break
+
+        if keep_open and interactive_gui:
+            try:
+                input("\nPress Enter to close SUMO-GUI...")
+            except (EOFError, KeyboardInterrupt):
+                pass
+    finally:
+        env.close()
+
+    summary = aggregate_metrics(episode_records)
+
+    if verbose and episode_records:
+        print()
+        print("=== Aggregated Metrics (mean ± std) ===")
+        finite_ttcs = [
+            float(r["min_ttc"]) for r in episode_records if math.isfinite(float(r["min_ttc"]))
+        ]
+        min_ttc_str = (
+            f"{_format_mean_std(finite_ttcs, precision=2, suffix=' s')} "
+            f"({len(finite_ttcs)}/{len(episode_records)} finite)"
+            if finite_ttcs
+            else "inf (no finite TTC events within horizon)"
+        )
+        max_q_vals = [float(r["max_connector_queue"]) for r in episode_records]
+        max_q_overall = int(max(max_q_vals)) if max_q_vals else 0
+
+        rows = [
+            (
+                "Collision Rate (%)",
+                _format_mean_std(
+                    [100.0 if r["collision_occurred"] else 0.0 for r in episode_records],
+                    precision=2,
+                    suffix="%",
+                ),
+            ),
+            (
+                "Cyclist Collision Rate (%)",
+                _format_mean_std(
+                    [100.0 if r["cyclist_collision_occurred"] else 0.0 for r in episode_records],
+                    precision=2,
+                    suffix="%",
+                ),
+            ),
+            ("Min TTC (s)", min_ttc_str),
+            (
+                "TTC<3s Risk Rate (%)",
+                _format_mean_std(
+                    [100.0 * float(r["ttc_risk_rate"]) for r in episode_records],
+                    precision=2,
+                    suffix="%",
+                ),
+            ),
+            (
+                "AV Passing Rate (%)",
+                _format_mean_std(
+                    [100.0 * float(r["av_passing_rate"]) for r in episode_records],
+                    precision=2,
+                    suffix="%",
+                ),
+            ),
+            (
+                "Cyclist Passing Rate (%)",
+                _format_mean_std(
+                    [100.0 * float(r["cyclist_passing_rate"]) for r in episode_records],
+                    precision=2,
+                    suffix="%",
+                ),
+            ),
+            (
+                "AV Mean Speed (m/s)",
+                _format_mean_std(
+                    [float(r["av_mean_speed"]) for r in episode_records],
+                    precision=2,
+                    suffix=" m/s",
+                ),
+            ),
+            (
+                "Cyclist Mean Speed (m/s)",
+                _format_mean_std(
+                    [float(r["cyclist_mean_speed"]) for r in episode_records],
+                    precision=2,
+                    suffix=" m/s",
+                ),
+            ),
+            (
+                "Max Connector Queue",
+                f"{_format_mean_std(max_q_vals, precision=2)} (overall max={max_q_overall})",
+            ),
+            (
+                "Mean AV Episode Return",
+                _format_mean_std(
+                    [float(r["mean_av_return"]) for r in episode_records],
+                    precision=2,
+                ),
+            ),
+        ]
+        label_width = max(len(label) for label, _ in rows)
+        for label, value in rows:
+            print(f"  {label:<{label_width}s} : {value}")
+
+    return episode_records, summary
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args(argv)
+    cfg_path = Path(args.env_config)
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Environment config not found: {cfg_path}")
+
+    env_cfg = load_config(cfg_path)
+    episode_records, summary = evaluate_baseline(
+        env_config=env_cfg,
+        policy_name=args.policy,
+        episodes=args.episodes,
+        seed=args.seed,
+        backend=args.backend,
+        gui=args.gui,
+        delay_ms=args.delay,
+        wait_start=args.wait_start,
+        keep_open=args.keep_open,
+        max_steps=args.max_steps,
+        drain_cyclists=args.drain_cyclists,
+        verbose=True,
+    )
+
+    if args.output_json:
+        out_path = Path(args.output_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "env_config": str(cfg_path),
+            "policy": args.policy,
+            "backend": args.backend or env_cfg.get("sim", {}).get("backend", "traci"),
+            "episodes": args.episodes,
+            "seed": args.seed,
+            "drain_cyclists": bool(args.drain_cyclists),
+            "summary": summary,
+            "episode_records": episode_records,
+        }
+        with out_path.open("w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, default=str)
+        print(f"\nSaved JSON report to {out_path}")
+
+
+if __name__ == "__main__":
+    main()

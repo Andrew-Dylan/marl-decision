@@ -1,0 +1,11 @@
+# Hard mode (adapted from Feng et al., ESWA 2026)
+inherits: base.yaml
+
+scenario:
+  name: utbm_hard
+  num_avs: 11
+  num_cyclists: 6
+  num_hdvs: 19
+  depart_window_s: 36.0     # Staggered departure window (seconds) to prevent connector spillback
+  max_steps: 500            # 100s max at 5 Hz (absorbs 36s depart window + 42s TLS red phase)
+  cyclist_behavior: mixed

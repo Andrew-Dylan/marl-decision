@@ -1,0 +1,76 @@
+# UTBM West 2-intersection training sub-network crop configuration
+# Covers ONLY the West 2 signalized intersections:
+#   1. SW: Boulevard Anatole France (D83) x Avenue du Maréchal Juin (Techn'Hom 1)
+#   2. NW: Rue Ernest Thierry-Mieg / Rue Ribot x Avenue du Maréchal Juin
+# Connected by the 57.8m vertical connector (`711422949#2` / `-711422949#2`) + flanking cycleways,
+# retaining clean ~125-230m approach/exit arms on all 6 external entrances while removing all
+# non-approach residential clutter and the east side past ~x=1250.
+# Does NOT overwrite `maps/utbm/utbm.net.xml` or `maps/utbm/utbm_trimmed.net.xml`.
+
+source_net: Track_1/map.net.xml
+output_dir: maps/utbm
+output_net: maps/utbm/utbm_2int.net.xml
+
+# SUMO metric XY bounding box [xmin, ymin, xmax, ymax] in Track_1 coordinates.
+# Keeps all 6 external approach/exit arms around SW (~1058, 5035) and NW (~1043, 5120):
+#   - West Blvd Anatole France (~135m), East Blvd Anatole France (~205-235m, single OSM edge),
+#   - South Av. du Maréchal Juin (~128m), North Av. du Maréchal Juin (~156m),
+#   - West Rue Ribot (~129m), East Rue Ernest Thierry-Mieg (~147m).
+boundary_xy: [950.0, 4930.0, 1190.0, 5250.0]
+
+# CRITICAL: Preserve exact Track_1 netOffset (-336852.11,-5273565.19) and edge IDs so
+# offline-trained policies align 100% with full Track_1 and Unity VR MoveToXY coordinates.
+disable_normalization: true
+
+# Keep edges allowing at least one of passenger, bicycle, or bus.
+keep_vclasses:
+  - passenger
+  - bicycle
+  - bus
+
+# Remove parking-lot aisles, building driveways, and campus footpaths to keep the road graph clean.
+remove_types:
+  - highway.service
+  - highway.path
+
+# utbm_2int does NOT include Rue Suzanne Noël (east campus loop), so no service edges are whitelisted.
+force_keep_edges: []
+
+# Remove non-approach side spurs/clutter touching the 2-intersection boundary box.
+remove_edges:
+  # 1. NW non-approach residential triangle (Rue Paul Giroud / Av. du Château d'Eau) + 0.2m stub
+  - "30506568#0"
+  - "30506568#1"
+  - "-30694530#0"
+  - "30694530#0"
+  - "-30694530#1"
+  - "30694530#1"
+  - "-35015182#1"
+  - "35015182#1"
+  - "-1073561986#0"
+  - "1073561986#0"
+  - "-1073561986#1"
+  - "1073561986#1"
+  # 2. North-middle dead-end spur (Rue Édouard Branly)
+  - "-93042910#3"
+  - "93042910#3"
+  - "-93042910#4"
+  - "93042910#4"
+  # 3. SW minor side connector west of main Techn'Hom intersection
+  - "-85334307"
+  - "85334307"
+  - "85334308#0"
+  - "85334308#1"
+  - "85334308#2"
+  - "85334308#3"
+  - "85334308#4"
+  - "-79817860#0"
+  - "79817860#0"
+  - "-79817860#1"
+  - "79817860#1"
+
+# Keep largest weakly connected component to remove any disconnected boundary stubs.
+keep_components: 1
+
+# Preserve real UTBM traffic lights by default.
+discard_tls: false

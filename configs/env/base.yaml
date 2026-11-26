@@ -1,0 +1,63 @@
+# Base environment configuration shared by all difficulty presets
+sim:
+  mode: offline             # "offline" (MARL training/eval) or "online_vr" (Unity HITL bridge)
+  backend: traci            # "traci" (GUI/Unity compatible) or "libsumo" (fast headless training)
+  gui: false
+  sim_step_length: 0.1      # 10 Hz physics, TTC, and collision detection step (seconds)
+  action_repeat: 2          # 5 Hz RL decision interval (effective decision_dt = 0.2 s)
+  collision_check_junctions: true  # Crucial: detect AV-cyclist collisions inside intersections
+  collision_action: warn    # "warn" or "remove"; handled explicitly in env termination/metrics
+  time_to_teleport: -1      # Disable SUMO auto-teleporting so passing rates stay uncorrupted
+  randomize_tls_phase: true # Randomize/offset TLS phase on reset to avoid wasted red-light idling
+  net_file: maps/utbm/utbm_2int.net.xml
+  route_file: maps/utbm/utbm_2int.rou.xml
+  sumocfg_file: maps/utbm/utbm_2int.sumocfg
+  seed: 42
+
+episode:
+  mode: multi_zone          # "multi_zone" (2-intersection training) or "full_loop" (1.3km eval / Unity VR)
+  active_zones:
+    - sw_technhom           # Techn'Hom 1 / Boulevard Anatole France gateway intersection
+    - nw_thierry_mieg       # Rue Ernest Thierry-Mieg / Rue Ribot mixed-traffic intersection
+
+observation:
+  cyclist_vclass: bicycle   # Unified filter matching offline `bike` and Unity `Playerbike` (`player_bike`)
+  include_tls_features: true # Include upcoming TLS distance + green indicator in ego features
+  max_cyclists: 2           # Local obs: Top-K nearest cyclists encoded with observed mask
+  max_vehicles: 5           # Local obs: Top-K nearest conflict vehicles encoded with observed mask
+  perception_range: 60.0    # meters
+  max_global_avs: 12        # Global state(): fixed AV slots + mask (scales easy -> medium -> hard)
+  max_global_cyclists: 6    # Global state(): fixed cyclist slots + mask
+
+action:
+  type: discrete
+  use_action_mask: true     # Mask invalid lane changes (non-existent or non-passenger/bicycle lanes)
+  enforce_red_light_stop: true # Rule/mask guard for red-light stopping so RL focuses on AV-cyclist interaction
+  av_speed_mode: 6          # RL mode: keep max accel/decel (bits 1+2), disable Krauss & intersection auto-yield
+  baseline_speed_mode: 31   # IDM baseline mode: full SUMO car-following & intersection safety enabled
+  av_lane_change_mode: 256  # Disable SUMO autonomous lane changes; execute TraCI lane commands only
+  actions:
+    - keep
+    - accel
+    - decel
+    - yield_stop
+    - lane_left
+    - lane_right
+  accel_delta: 1.5          # m/s^2 for accel
+  decel_delta: -2.5         # m/s^2 for decel
+  yield_decel: -4.5         # m/s^2 for yield_stop
+  max_speed: 13.89          # 50 km/h urban speed limit
+
+reward:
+  # Balanced reward scale + progress/goal/idle terms to prevent the Freezing Robot Problem
+  reward_scale: 0.1
+  w_collision: -100.0
+  w_cyclist_collision: -200.0
+  w_ttc: -10.0
+  ttc_threshold: 3.0        # seconds
+  w_efficiency: 1.0
+  w_progress: 0.5           # longitudinal route progress reward per meter
+  w_goal_bonus: 20.0        # completion bonus when reaching destination safely
+  w_idle_penalty: -0.2      # mild penalty for unnecessary standing still (when not red light / yielding)
+  w_cyclist_comfort: -3.0
+  safe_clearance_m: 2.5

@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "marl-decision"
+version = "0.1.0"
+description = "MARL decision-making platform for AV-cyclist interaction in SUMO"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "gymnasium>=1.0.0",
+    "pettingzoo>=1.24.0",
+    "numpy>=1.26.0",
+    "pyyaml>=6.0",
+    "torch>=2.1.0",
+    "tensorboard>=2.15.0",
+    "traci>=1.20.0",
+    "sumolib>=1.20.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

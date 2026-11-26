@@ -1,0 +1,250 @@
+"""Episode-level safety and traffic efficiency metrics (collision, TTC, passing rate, speed)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+from marl_decision.envs.observation import SimSnapshot, compute_obb_ttc
+
+
+@dataclass
+class EpisodeMetrics:
+    total_collisions: int = 0
+    cyclist_collisions: int = 0
+    min_ttc: float = float("inf")
+    ttc_risk_steps: int = 0
+    av_passing_rate: float = 0.0
+    cyclist_passing_rate: float = 0.0
+    av_mean_speed: float = 0.0
+    cyclist_mean_speed: float = 0.0
+    total_substeps: int = 0
+    av_active_substeps: int = 0
+    ttc_risk_rate: float = 0.0
+    collision_occurred: bool = False
+    cyclist_collision_occurred: bool = False
+    av_spawned: int = 0
+    av_arrived_safely: int = 0
+    cyclist_spawned: int = 0
+    cyclist_arrived_safely: int = 0
+    max_connector_queue: int = 0
+    connector_edge_queues: dict[str, int] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize metrics to a plain Python dictionary."""
+        return asdict(self)
+
+
+class MetricsTracker:
+    """Accumulates per-0.1s-substep safety, efficiency, and connector-spillback metrics."""
+
+    def __init__(
+        self,
+        ttc_threshold: float = 3.0,
+        cyclist_vclass: str = "bicycle",
+        connector_edge_ids: Sequence[str] | None = None,
+        ttc_horizon: float = 5.0,
+        ttc_margin: float = 0.30,
+    ) -> None:
+        self.ttc_threshold = float(ttc_threshold)
+        self.cyclist_vclass = str(cyclist_vclass)
+        self.ttc_horizon = max(float(ttc_horizon), self.ttc_threshold)
+        self.ttc_margin = max(0.0, float(ttc_margin))
+        self.connector_edge_ids: tuple[str, ...] = tuple(str(e) for e in (connector_edge_ids or ()))
+        self.reset()
+
+    def reset(
+        self,
+        *,
+        expected_av_ids: Sequence[str] | None = None,
+        expected_cyclist_ids: Sequence[str] | None = None,
+        connector_edge_ids: Sequence[str] | None = None,
+    ) -> None:
+        """Reset all accumulators for a new episode."""
+        if connector_edge_ids is not None:
+            self.connector_edge_ids = tuple(str(e) for e in connector_edge_ids)
+
+        self._expected_av_ids: set[str] = set(str(a) for a in (expected_av_ids or ()))
+        self._expected_cyclist_ids: set[str] = set(str(c) for c in (expected_cyclist_ids or ()))
+
+        self._known_av_ids: set[str] = set(self._expected_av_ids)
+        self._known_cyclist_ids: set[str] = set(self._expected_cyclist_ids)
+        self._spawned_av_ids: set[str] = set()
+        self._spawned_cyclist_ids: set[str] = set()
+        self._arrived_av_ids: set[str] = set()
+        self._arrived_cyclist_ids: set[str] = set()
+        self._collided_vehicles: set[str] = set()
+
+        self._active_collision_pairs: set[frozenset[str]] = set()
+        self._total_collisions: int = 0
+        self._cyclist_collisions: int = 0
+
+        self._min_ttc: float = float("inf")
+        self._ttc_risk_steps: int = 0
+        self._total_substeps: int = 0
+        self._av_active_substeps: int = 0
+
+        self._av_speed_sum: float = 0.0
+        self._av_speed_samples: int = 0
+        self._cyclist_speed_sum: float = 0.0
+        self._cyclist_speed_samples: int = 0
+
+        self._max_connector_queue: int = 0
+        self._connector_edge_max: dict[str, int] = {e: 0 for e in self.connector_edge_ids}
+
+    def update(self, snapshot: SimSnapshot) -> None:
+        """Ingest one 0.1s physics sub-step snapshot."""
+        self._total_substeps += 1
+
+        # Update known identities from snapshot metadata and active vehicles
+        self._known_av_ids.update(snapshot.av_ids)
+        for vid, veh in snapshot.vehicles.items():
+            if veh.is_av or vid in self._known_av_ids:
+                self._known_av_ids.add(vid)
+                self._spawned_av_ids.add(vid)
+                self._av_speed_sum += float(veh.speed)
+                self._av_speed_samples += 1
+            if veh.vclass == self.cyclist_vclass:
+                self._known_cyclist_ids.add(vid)
+                self._spawned_cyclist_ids.add(vid)
+                self._cyclist_speed_sum += float(veh.speed)
+                self._cyclist_speed_samples += 1
+
+        for vid in snapshot.departed_ids:
+            if vid in self._known_av_ids:
+                self._spawned_av_ids.add(vid)
+            if vid in self._known_cyclist_ids:
+                self._spawned_cyclist_ids.add(vid)
+
+        # Collision accumulation with pair deduplication across consecutive warn substeps
+        current_pairs: set[frozenset[str]] = set()
+        for col in snapshot.collisions:
+            if not col.collider and not col.victim:
+                continue
+            pair = frozenset((col.collider, col.victim))
+            if pair in current_pairs:
+                continue
+            current_pairs.add(pair)
+
+            self._collided_vehicles.add(col.collider)
+            self._collided_vehicles.add(col.victim)
+
+            if pair in self._active_collision_pairs:
+                # Same ongoing overlap from previous 0.1s substep under collision.action=warn
+                continue
+
+            self._total_collisions += 1
+
+            collider_is_av = col.collider in self._known_av_ids
+            victim_is_av = col.victim in self._known_av_ids
+            collider_is_cyc = (
+                col.collider in self._known_cyclist_ids
+                or col.collider_vclass == self.cyclist_vclass
+            )
+            victim_is_cyc = (
+                col.victim in self._known_cyclist_ids
+                or col.victim_vclass == self.cyclist_vclass
+            )
+            if (collider_is_av and victim_is_cyc) or (victim_is_av and collider_is_cyc):
+                self._cyclist_collisions += 1
+
+        self._active_collision_pairs = current_pairs
+
+        # Arrivals (safe arrivals exclude any vehicle that collided earlier or on this step)
+        for vid in snapshot.arrived_ids:
+            if vid in self._known_av_ids:
+                self._spawned_av_ids.add(vid)
+                if vid not in self._collided_vehicles:
+                    self._arrived_av_ids.add(vid)
+            if vid in self._known_cyclist_ids:
+                self._spawned_cyclist_ids.add(vid)
+                if vid not in self._collided_vehicles:
+                    self._arrived_cyclist_ids.add(vid)
+
+        # Pairwise 2D swept OBB/SAT TTC for every active AV vs all other active vehicles
+        active_avs = [
+            veh
+            for vid, veh in snapshot.vehicles.items()
+            if veh.is_av or vid in self._known_av_ids
+        ]
+        if active_avs:
+            self._av_active_substeps += 1
+            step_min_ttc = self.ttc_horizon
+            for av in active_avs:
+                for other_id, other in snapshot.vehicles.items():
+                    if other_id == av.veh_id:
+                        continue
+                    ttc = compute_obb_ttc(
+                        av,
+                        other,
+                        margin=self.ttc_margin,
+                        horizon=self.ttc_horizon,
+                    )
+                    if ttc < step_min_ttc:
+                        step_min_ttc = ttc
+
+            if step_min_ttc < self.ttc_horizon:
+                self._min_ttc = min(self._min_ttc, step_min_ttc)
+            if step_min_ttc < self.ttc_threshold:
+                self._ttc_risk_steps += 1
+
+        # Connector queue spillback monitoring
+        if self.connector_edge_ids:
+            for edge_id in self.connector_edge_ids:
+                if edge_id in snapshot.edge_vehicle_counts:
+                    count = int(snapshot.edge_vehicle_counts[edge_id])
+                else:
+                    count = sum(1 for v in snapshot.vehicles.values() if v.road_id == edge_id)
+                if count > self._connector_edge_max.get(edge_id, 0):
+                    self._connector_edge_max[edge_id] = count
+                if count > self._max_connector_queue:
+                    self._max_connector_queue = count
+
+    def compute(self) -> EpisodeMetrics:
+        """Compute summary ``EpisodeMetrics`` from accumulated sub-steps."""
+        av_denom = max(len(self._spawned_av_ids), len(self._expected_av_ids))
+        cyc_denom = max(len(self._spawned_cyclist_ids), len(self._expected_cyclist_ids))
+
+        # Re-check safe arrivals against all vehicles that ever collided
+        safe_av_arrivals = self._arrived_av_ids - self._collided_vehicles
+        safe_cyc_arrivals = self._arrived_cyclist_ids - self._collided_vehicles
+
+        av_passing_rate = len(safe_av_arrivals) / av_denom if av_denom > 0 else 0.0
+        cyclist_passing_rate = len(safe_cyc_arrivals) / cyc_denom if cyc_denom > 0 else 0.0
+
+        av_mean_speed = (
+            self._av_speed_sum / self._av_speed_samples if self._av_speed_samples > 0 else 0.0
+        )
+        cyclist_mean_speed = (
+            self._cyclist_speed_sum / self._cyclist_speed_samples
+            if self._cyclist_speed_samples > 0
+            else 0.0
+        )
+        ttc_risk_rate = (
+            self._ttc_risk_steps / self._av_active_substeps
+            if self._av_active_substeps > 0
+            else 0.0
+        )
+
+        return EpisodeMetrics(
+            total_collisions=self._total_collisions,
+            cyclist_collisions=self._cyclist_collisions,
+            min_ttc=self._min_ttc,
+            ttc_risk_steps=self._ttc_risk_steps,
+            av_passing_rate=av_passing_rate,
+            cyclist_passing_rate=cyclist_passing_rate,
+            av_mean_speed=av_mean_speed,
+            cyclist_mean_speed=cyclist_mean_speed,
+            total_substeps=self._total_substeps,
+            av_active_substeps=self._av_active_substeps,
+            ttc_risk_rate=ttc_risk_rate,
+            collision_occurred=self._total_collisions > 0,
+            cyclist_collision_occurred=self._cyclist_collisions > 0,
+            av_spawned=len(self._spawned_av_ids),
+            av_arrived_safely=len(safe_av_arrivals),
+            cyclist_spawned=len(self._spawned_cyclist_ids),
+            cyclist_arrived_safely=len(safe_cyc_arrivals),
+            max_connector_queue=self._max_connector_queue,
+            connector_edge_queues=dict(self._connector_edge_max),
+        )

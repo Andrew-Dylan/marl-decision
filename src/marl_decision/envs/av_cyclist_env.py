@@ -1,0 +1,933 @@
+"""PettingZoo ParallelEnv for multi-AV and cyclist interaction in SUMO."""
+
+from __future__ import annotations
+
+import copy
+import math
+from pathlib import Path
+import tempfile
+from typing import Any
+import xml.etree.ElementTree as ET
+
+import gymnasium as gym
+from gymnasium import spaces
+import numpy as np
+from pettingzoo import ParallelEnv
+import sumolib
+
+from marl_decision.envs.metrics import EpisodeMetrics, MetricsTracker
+from marl_decision.envs.observation import (
+    ObservationBuilder,
+    ObservationConfig,
+    SimSnapshot,
+    VehicleState,
+    collect_snapshot,
+)
+from marl_decision.envs.reward import RewardCalculator, RewardConfig
+from marl_decision.envs.route_generator import EpisodeRoutePlan, RouteGenerator
+from marl_decision.envs.sumo_backend import SumoBackend, SumoBackendConfig
+
+
+class AVCyclistParallelEnv(ParallelEnv):
+    """Multi-agent SUMO environment with discrete high-level AV actions.
+
+    Exposes:
+    - ``observation_space(agent)`` and ``action_space(agent)`` required by PettingZoo's
+      ``parallel_api_test``.
+    - Fixed-capacity masked ``state()`` / ``state_space`` so CTDE critics (MAPPO / QMIX)
+      handle mid-episode vehicle arrivals and transfer seamlessly across
+      ``utbm_easy`` -> ``utbm_medium`` -> ``utbm_hard``.
+    - Per-agent ``infos[agent]["action_mask"]`` (bool array of shape ``(num_actions,)``)
+      masking invalid lane changes into non-existent or dedicated ``bicycle`` lanes
+      (and enforcing red-light stopping when ``enforce_red_light_stop`` is enabled).
+    - Switchable ``traci`` / ``libsumo`` SUMO backend and ``rl`` / ``idm`` control modes.
+    """
+
+    metadata = {"name": "av_cyclist_sumo_v0", "render_modes": ["human"]}
+
+    DEFAULT_ACTIONS: tuple[str, ...] = (
+        "keep",
+        "accel",
+        "decel",
+        "yield_stop",
+        "lane_left",
+        "lane_right",
+    )
+    BASELINE_LANE_CHANGE_MODE: int = 1621
+    RED_LIGHT_BRAKE_DECEL: float = 3.0
+    RED_LIGHT_STOP_MARGIN_M: float = 1.5
+    LANE_CHANGE_DURATION_S: float = 2.0
+
+    def __init__(
+        self,
+        config: dict[str, Any],
+        *,
+        backend: str | None = None,
+        control_mode: str | None = None,
+        gui: bool | None = None,
+        repo_root: str | Path | None = None,
+    ) -> None:
+        self.config: dict[str, Any] = copy.deepcopy(config)
+        self._repo_root: Path = (
+            Path(repo_root).resolve()
+            if repo_root is not None
+            else Path(__file__).resolve().parents[3]
+        )
+
+        sim_cfg = self.config.setdefault("sim", {})
+        if backend is not None:
+            sim_cfg["backend"] = str(backend)
+        if gui is not None:
+            sim_cfg["gui"] = bool(gui)
+
+        self.mode: str = str(sim_cfg.get("mode", "offline"))
+        self.backend_name: str = str(sim_cfg.get("backend", "traci"))
+        self.gui: bool = bool(sim_cfg.get("gui", False))
+        self.render_mode: str | None = "human" if self.gui else None
+        self.sim_step_length: float = float(sim_cfg.get("sim_step_length", 0.1))
+        self.action_repeat: int = int(sim_cfg.get("action_repeat", 2))
+        self.collision_check_junctions: bool = bool(
+            sim_cfg.get("collision_check_junctions", True)
+        )
+        self.collision_action: str = str(sim_cfg.get("collision_action", "warn"))
+        self.time_to_teleport: int = int(sim_cfg.get("time_to_teleport", -1))
+        self.randomize_tls_phase: bool = bool(sim_cfg.get("randomize_tls_phase", True))
+        self._base_seed: int = int(sim_cfg.get("seed", 42))
+
+        act_cfg = self.config.get("action", {})
+        self.action_names: list[str] = list(act_cfg.get("actions", self.DEFAULT_ACTIONS))
+        self.num_actions: int = len(self.action_names)
+        self._action_to_idx: dict[str, int] = {
+            name: idx for idx, name in enumerate(self.action_names)
+        }
+        self.use_action_mask: bool = bool(act_cfg.get("use_action_mask", True))
+        self.enforce_red_light_stop: bool = bool(act_cfg.get("enforce_red_light_stop", True))
+        self.av_speed_mode: int = int(act_cfg.get("av_speed_mode", 6))
+        self.baseline_speed_mode: int = int(act_cfg.get("baseline_speed_mode", 31))
+        self.av_lane_change_mode: int = int(act_cfg.get("av_lane_change_mode", 256))
+        self.baseline_lane_change_mode: int = int(
+            act_cfg.get("baseline_lane_change_mode", self.BASELINE_LANE_CHANGE_MODE)
+        )
+        self.accel_delta: float = float(act_cfg.get("accel_delta", 1.5))
+        self.decel_delta: float = float(act_cfg.get("decel_delta", -2.5))
+        self.yield_decel: float = float(act_cfg.get("yield_decel", -4.5))
+        self.max_speed: float = float(act_cfg.get("max_speed", 13.89))
+
+        resolved_mode = (
+            str(control_mode)
+            if control_mode is not None
+            else str(act_cfg.get("control_mode", "rl"))
+        )
+        self.control_mode: str = "rl"
+        self.set_control_mode(resolved_mode)
+
+        obs_cfg_dict = self.config.get("observation", {})
+        self.obs_config = ObservationConfig(
+            cyclist_vclass=str(obs_cfg_dict.get("cyclist_vclass", "bicycle")),
+            include_tls_features=bool(obs_cfg_dict.get("include_tls_features", True)),
+            max_cyclists=int(obs_cfg_dict.get("max_cyclists", 2)),
+            max_vehicles=int(obs_cfg_dict.get("max_vehicles", 5)),
+            perception_range=float(obs_cfg_dict.get("perception_range", 60.0)),
+            max_global_avs=int(obs_cfg_dict.get("max_global_avs", 12)),
+            max_global_cyclists=int(obs_cfg_dict.get("max_global_cyclists", 6)),
+            max_speed=float(obs_cfg_dict.get("max_speed", self.max_speed)),
+        )
+        self.obs_builder = ObservationBuilder(self.obs_config)
+
+        rew_cfg_dict = self.config.get("reward", {})
+        self.reward_config = RewardConfig.from_dict(
+            rew_cfg_dict,
+            max_speed=self.max_speed,
+            cyclist_vclass=self.obs_config.cyclist_vclass,
+        )
+        self.reward_calculator = RewardCalculator(self.reward_config)
+
+        scenario_cfg = self.config.get("scenario", {})
+        num_avs = int(scenario_cfg.get("num_avs", 0))
+        self.max_steps: int = int(scenario_cfg.get("max_steps", 400))
+        self.possible_agents: list[str] = [f"av_{i}" for i in range(num_avs)]
+        self._av_id_set: set[str] = set(self.possible_agents)
+        self.agents: list[str] = []
+
+        self._observation_spaces: dict[str, spaces.Box] = {
+            agent: spaces.Box(
+                low=-np.inf,
+                high=np.inf,
+                shape=(self.obs_builder.obs_dim,),
+                dtype=np.float32,
+            )
+            for agent in self.possible_agents
+        }
+        self._action_spaces: dict[str, spaces.Discrete] = {
+            agent: spaces.Discrete(self.num_actions) for agent in self.possible_agents
+        }
+        self._state_space = spaces.Box(
+            low=-np.inf,
+            high=np.inf,
+            shape=(self.obs_builder.state_dim,),
+            dtype=np.float32,
+        )
+
+        # Resolve SUMO file paths and prepare backend adapter
+        self._net_path: Path | None = self._resolve_optional_path(sim_cfg.get("net_file"))
+        self._route_path: Path | None = self._resolve_optional_path(sim_cfg.get("route_file"))
+        self._sumocfg_path: Path | None = self._resolve_optional_path(sim_cfg.get("sumocfg_file"))
+
+        backend_cfg_dict = dict(sim_cfg)
+        backend_cfg_dict["net_file"] = str(self._net_path) if self._net_path is not None else None
+        backend_cfg_dict["route_file"] = (
+            str(self._route_path) if self._route_path is not None else None
+        )
+        if self._sumocfg_path is not None:
+            backend_cfg_dict["sumocfg_file"] = str(self._sumocfg_path)
+        self._backend_config = SumoBackendConfig.from_dict(backend_cfg_dict)
+        self._backend = SumoBackend(self._backend_config)
+
+        # Lazily initialized network & route generator (fast __init__ for unit tests)
+        self._net: sumolib.net.Net | None = None
+        self._route_generator: RouteGenerator | None = None
+        self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._episode_counter: int = 0
+
+        # Episode runtime state
+        self._rng: np.random.Generator = np.random.default_rng(self._base_seed)
+        self._step_count: int = 0
+        self._current_plan: EpisodeRoutePlan | None = None
+        self._zone_center_xy: tuple[float, float] = (0.0, 0.0)
+        self._connector_edge_ids: list[str] = []
+        self._vclass_cache: dict[str, str] = {}
+        self._configured_avs: set[str] = set()
+        self._spawned_avs: set[str] = set()
+        self._expected_cyclists: set[str] = set()
+        self._spawned_cyclists: set[str] = set()
+        self._finished_cyclists: set[str] = set()
+        self._last_snapshot: SimSnapshot | None = None
+        self._metrics_tracker = MetricsTracker(
+            ttc_threshold=self.reward_config.ttc_threshold,
+            cyclist_vclass=self.obs_config.cyclist_vclass,
+            ttc_horizon=self.obs_config.ttc_horizon,
+        )
+        self._last_episode_metrics: EpisodeMetrics | None = None
+
+    def _resolve_optional_path(self, raw_path: str | Path | None) -> Path | None:
+        if not raw_path:
+            return None
+        path = Path(raw_path)
+        if path.is_absolute():
+            return path
+        if path.exists():
+            return path.resolve()
+        candidate = (self._repo_root / path).resolve()
+        return candidate
+
+    def _resolve_net_path_from_sumocfg(self) -> Path | None:
+        """Extract and resolve ``<net-file value="..."/>`` from ``self._sumocfg_path``."""
+        if self._sumocfg_path is None or not self._sumocfg_path.exists():
+            return None
+        try:
+            root = ET.parse(self._sumocfg_path).getroot()
+        except Exception:
+            return None
+        net_elem = root.find(".//net-file")
+        if net_elem is None:
+            return None
+        raw_val = (net_elem.attrib.get("value") or "").strip()
+        if not raw_val:
+            return None
+        net_path = Path(raw_val)
+        if not net_path.is_absolute():
+            net_path = (self._sumocfg_path.parent / net_path).resolve()
+        return net_path
+
+    def _resolve_sumolib_net_path(self) -> Path | None:
+        """Return network XML path for ``sumolib`` (explicit ``sim.net_file`` or ``sumocfg`` fallback)."""
+        if self._net_path is not None:
+            return self._net_path
+        return self._resolve_net_path_from_sumocfg()
+
+    def _ensure_network_loaded(self) -> None:
+        """Lazily load ``sumolib`` network and ``RouteGenerator`` once per env instance."""
+        if self._net is None:
+            sumolib_net_path = self._resolve_sumolib_net_path()
+            if sumolib_net_path is None or not sumolib_net_path.exists():
+                raise FileNotFoundError(
+                    f"SUMO network file not found: {sumolib_net_path}"
+                )
+            self._net = sumolib.net.readNet(str(sumolib_net_path))
+
+        if self._route_generator is None and self.mode == "offline":
+            self._route_generator = RouteGenerator.from_env_config(
+                self.config,
+                repo_root=self._repo_root,
+                net=self._net,
+            )
+            self._zone_center_xy = self._route_generator.zone_center_xy
+            self._connector_edge_ids = list(self._route_generator.connector_edge_ids)
+        elif self._zone_center_xy == (0.0, 0.0) and self._net is not None:
+            bbox = self._net.getBoundary()
+            self._zone_center_xy = (
+                0.5 * (float(bbox[0]) + float(bbox[2])),
+                0.5 * (float(bbox[1]) + float(bbox[3])),
+            )
+
+    def set_control_mode(self, mode: str) -> None:
+        """Switch AV control mode between ``"rl"`` and ``"idm"``."""
+        normalized = str(mode).strip().lower()
+        if normalized not in ("rl", "idm"):
+            raise ValueError(
+                f"Unsupported control_mode '{mode}'. Expected 'rl' or 'idm'."
+            )
+        self.control_mode = normalized
+
+    @property
+    def zone_center_xy(self) -> tuple[float, float]:
+        return self._zone_center_xy
+
+    @property
+    def connector_edge_ids(self) -> list[str]:
+        return list(self._connector_edge_ids)
+
+    @property
+    def state_space(self) -> gym.spaces.Space:
+        return self._state_space
+
+    def observation_space(self, agent: str) -> gym.spaces.Space:
+        if agent not in self._observation_spaces:
+            self._observation_spaces[agent] = spaces.Box(
+                low=-np.inf,
+                high=np.inf,
+                shape=(self.obs_builder.obs_dim,),
+                dtype=np.float32,
+            )
+        return self._observation_spaces[agent]
+
+    def action_space(self, agent: str) -> gym.spaces.Discrete:
+        if agent not in self._action_spaces:
+            self._action_spaces[agent] = spaces.Discrete(self.num_actions)
+        return self._action_spaces[agent]
+
+    def state(self, snapshot: SimSnapshot | None = None) -> np.ndarray:
+        """Return fixed-capacity zone-relative global CTDE state vector of shape ``(state_dim,)``."""
+        snap = snapshot if snapshot is not None else self._last_snapshot
+        if snap is None:
+            return np.zeros(self.obs_builder.state_dim, dtype=np.float32)
+        return self.obs_builder.build_state(
+            snap,
+            self._zone_center_xy,
+            av_ids=self.possible_agents,
+        )
+
+    def get_episode_metrics(self) -> EpisodeMetrics:
+        """Return completed episode metrics (or current accumulated metrics mid-episode)."""
+        if self._last_episode_metrics is not None:
+            return self._last_episode_metrics
+        return self._metrics_tracker.compute()
+
+    # ------------------------------------------------------------------
+    # Action masking & red-light safety helpers
+    # ------------------------------------------------------------------
+    def _idx(self, action_name: str, fallback: int) -> int:
+        return self._action_to_idx.get(action_name, fallback)
+
+    def _adjacent_lane_allows_passenger(self, veh: VehicleState, delta: int) -> bool:
+        """Check via ``sumolib`` whether ``lane_index + delta`` exists and allows ``passenger``."""
+        if veh.is_in_junction or not veh.road_id or veh.road_id.startswith(":"):
+            return False
+
+        target_idx = int(veh.lane_index) + int(delta)
+        if target_idx < 0:
+            return False
+
+        if self._net is None:
+            sumolib_net_path = self._resolve_sumolib_net_path()
+            if sumolib_net_path is not None and sumolib_net_path.exists():
+                self._net = sumolib.net.readNet(str(sumolib_net_path))
+
+        if self._net is not None:
+            try:
+                edge = self._net.getEdge(veh.road_id)
+                lanes = edge.getLanes()
+                if 0 <= target_idx < len(lanes):
+                    return bool(lanes[target_idx].allows("passenger"))
+                return False
+            except Exception:
+                return False
+
+        # Fallback when no sumolib net is loaded (e.g., pure synthetic test without net file)
+        return target_idx < max(1, int(veh.num_lanes))
+
+    def _needs_red_light_stop(self, veh: VehicleState) -> bool:
+        """Return True when approaching a red/yellow traffic light within braking distance."""
+        if not self.enforce_red_light_stop:
+            return False
+        if veh.is_in_junction or veh.tls_is_green_or_none:
+            return False
+        speed = max(0.0, float(veh.speed))
+        braking_trigger = max(
+            8.0,
+            (speed * speed) / (2.0 * self.RED_LIGHT_BRAKE_DECEL) + 4.0,
+        )
+        return float(veh.tls_dist) < braking_trigger
+
+    def _red_light_safe_speed(self, veh: VehicleState) -> float:
+        """Kinematic stopping speed envelope to halt before the stop line."""
+        rem_dist = max(0.0, float(veh.tls_dist) - self.RED_LIGHT_STOP_MARGIN_M)
+        return math.sqrt(2.0 * self.RED_LIGHT_BRAKE_DECEL * rem_dist)
+
+    def get_action_mask(
+        self,
+        agent: str,
+        snapshot: SimSnapshot | None = None,
+    ) -> np.ndarray:
+        """Return boolean mask of shape ``(num_actions,)`` for valid discrete AV actions.
+
+        - Waiting-to-spawn (or inactive) AVs receive a valid ``keep``-only dummy mask.
+        - Active AVs always allow ``decel`` (2) and ``yield_stop`` (3) so the mask is
+          never all-False.
+        - ``lane_left`` (4) and ``lane_right`` (5) are enabled only when the adjacent lane
+          exists on the current edge AND permits ``vClass="passenger"``.
+        - When ``enforce_red_light_stop=True`` and approaching a red/yellow signal within
+          braking distance, ``keep`` (0) and ``accel`` (1) are masked out.
+        """
+        mask = np.zeros(self.num_actions, dtype=bool)
+        keep_idx = self._idx("keep", 0)
+        accel_idx = self._idx("accel", 1)
+        decel_idx = self._idx("decel", 2)
+        yield_idx = self._idx("yield_stop", 3)
+        left_idx = self._idx("lane_left", 4)
+        right_idx = self._idx("lane_right", 5)
+
+        snap = snapshot if snapshot is not None else self._last_snapshot
+        veh = snap.vehicles.get(agent) if snap is not None else None
+        if veh is None:
+            # Waiting-to-spawn or finished dummy state: keep-only valid mask.
+            if keep_idx < self.num_actions:
+                mask[keep_idx] = True
+            elif self.num_actions > 0:
+                mask[0] = True
+            return mask
+
+        if not self.use_action_mask:
+            mask[:] = True
+            return mask
+
+        # Base longitudinal actions
+        if keep_idx < self.num_actions:
+            mask[keep_idx] = True
+        if accel_idx < self.num_actions:
+            mask[accel_idx] = True
+        if decel_idx < self.num_actions:
+            mask[decel_idx] = True
+        if yield_idx < self.num_actions:
+            mask[yield_idx] = True
+
+        # Lane-change permissions via sumolib (left = lane_index + 1, right = lane_index - 1)
+        if left_idx < self.num_actions:
+            mask[left_idx] = self._adjacent_lane_allows_passenger(veh, +1)
+        if right_idx < self.num_actions:
+            mask[right_idx] = self._adjacent_lane_allows_passenger(veh, -1)
+
+        # Red-light guard: forbid keep/accel within braking distance of red/yellow TLS
+        if self._needs_red_light_stop(veh):
+            if keep_idx < self.num_actions:
+                mask[keep_idx] = False
+            if accel_idx < self.num_actions:
+                mask[accel_idx] = False
+            if decel_idx < self.num_actions:
+                mask[decel_idx] = True
+            if yield_idx < self.num_actions:
+                mask[yield_idx] = True
+
+        # Defensive invariant: mask must never be all-False
+        if not bool(mask.any()) and self.num_actions > 0:
+            mask[yield_idx if yield_idx < self.num_actions else 0] = True
+
+        return mask
+
+    # ------------------------------------------------------------------
+    # SUMO vehicle control helpers
+    # ------------------------------------------------------------------
+    def _configure_newly_departed_avs(self, conn: Any, departed_ids: tuple[str, ...] | list[str]) -> None:
+        """Apply speedMode and laneChangeMode as soon as each AV enters SUMO."""
+        active_set = set(conn.vehicle.getIDList())
+        candidates = (set(departed_ids) | active_set) & self._av_id_set
+        for vid in candidates:
+            if vid in self._configured_avs or vid not in active_set:
+                continue
+            try:
+                if self.control_mode == "idm":
+                    conn.vehicle.setSpeedMode(vid, self.baseline_speed_mode)
+                    conn.vehicle.setLaneChangeMode(vid, self.baseline_lane_change_mode)
+                    conn.vehicle.setSpeed(vid, -1.0)
+                else:
+                    conn.vehicle.setSpeedMode(vid, self.av_speed_mode)
+                    conn.vehicle.setLaneChangeMode(vid, self.av_lane_change_mode)
+                self._configured_avs.add(vid)
+            except Exception:
+                continue
+
+    def _edge_speed_limit(self, veh: VehicleState) -> float:
+        max_v = min(self.max_speed, max(1.0, float(veh.max_speed)))
+        if self._net is not None and veh.road_id and not veh.is_in_junction:
+            try:
+                edge_spd = float(self._net.getEdge(veh.road_id).getSpeed())
+                if edge_spd > 0.0:
+                    max_v = min(max_v, edge_spd)
+            except Exception:
+                pass
+        return max_v
+
+    def _apply_rl_substep_actions(
+        self,
+        conn: Any,
+        step_agents: list[str],
+        actions: dict[str, int],
+        current_vehicles: dict[str, VehicleState],
+        pre_step_masks: dict[str, np.ndarray],
+        substep_idx: int,
+    ) -> None:
+        """Apply discrete RL speed/lane commands for one 0.1s physics sub-step."""
+        keep_idx = self._idx("keep", 0)
+        accel_idx = self._idx("accel", 1)
+        decel_idx = self._idx("decel", 2)
+        yield_idx = self._idx("yield_stop", 3)
+        left_idx = self._idx("lane_left", 4)
+        right_idx = self._idx("lane_right", 5)
+
+        active_ids = set(conn.vehicle.getIDList())
+        dt = float(self.sim_step_length)
+
+        for agent in step_agents:
+            if agent not in active_ids:
+                continue
+            veh = current_vehicles.get(agent)
+            if veh is None:
+                continue
+
+            raw_act = int(actions.get(agent, keep_idx))
+            if not (0 <= raw_act < self.num_actions):
+                raw_act = keep_idx
+
+            mask = pre_step_masks.get(agent)
+            v0 = max(0.0, float(veh.speed))
+            max_v = self._edge_speed_limit(veh)
+            stop_for_red = self._needs_red_light_stop(veh)
+
+            # Determine target speed for this 0.1s substep incrementally from current state
+            if raw_act == accel_idx:
+                target_speed = min(max_v, v0 + self.accel_delta * dt)
+            elif raw_act == decel_idx:
+                target_speed = max(0.0, v0 + self.decel_delta * dt)
+            elif raw_act == yield_idx:
+                target_speed = max(0.0, v0 + self.yield_decel * dt)
+            elif raw_act in (left_idx, right_idx):
+                target_speed = min(max_v, v0)
+                if substep_idx == 0 and not stop_for_red:
+                    delta = +1 if raw_act == left_idx else -1
+                    allowed_by_mask = mask is None or bool(mask[raw_act])
+                    if allowed_by_mask and self._adjacent_lane_allows_passenger(veh, delta):
+                        target_lane = int(veh.lane_index) + delta
+                        try:
+                            conn.vehicle.changeLane(
+                                agent, target_lane, self.LANE_CHANGE_DURATION_S
+                            )
+                        except Exception:
+                            pass
+            else:
+                # Default: keep current speed
+                target_speed = min(max_v, v0)
+
+            # Enforce red-light stop guard regardless of whether policy respected mask
+            if stop_for_red:
+                safe_stop_v = self._red_light_safe_speed(veh)
+                if raw_act in (decel_idx, yield_idx):
+                    target_speed = min(target_speed, safe_stop_v)
+                else:
+                    # Masked action (keep/accel/lane) overridden to safe stopping speed
+                    braked_v = max(0.0, v0 + self.yield_decel * dt)
+                    target_speed = min(braked_v, safe_stop_v)
+
+            try:
+                conn.vehicle.setSpeed(agent, max(0.0, float(target_speed)))
+            except Exception:
+                continue
+
+    def _record_cyclist_lifecycle(self, snap: SimSnapshot) -> None:
+        """Track spawned and finished cyclists across substeps for unbiased post-episode drain."""
+        cyc_vclass = self.obs_config.cyclist_vclass
+        for vid, veh in snap.vehicles.items():
+            if veh.vclass == cyc_vclass:
+                self._spawned_cyclists.add(vid)
+        for vid in snap.departed_ids:
+            if vid in self._expected_cyclists:
+                self._spawned_cyclists.add(vid)
+        for vid in snap.arrived_ids:
+            if vid in self._expected_cyclists or vid in self._spawned_cyclists:
+                self._spawned_cyclists.add(vid)
+                self._finished_cyclists.add(vid)
+        for vid in list(self._spawned_cyclists - self._finished_cyclists):
+            if vid not in snap.vehicles:
+                self._finished_cyclists.add(vid)
+
+    def _has_remaining_cyclists(self, conn: Any, snap: SimSnapshot | None) -> bool:
+        """Return True if any cyclist is currently active in SUMO or still pending departure."""
+        try:
+            min_expected = int(conn.simulation.getMinExpectedNumber())
+        except Exception:
+            min_expected = 0
+        if min_expected <= 0:
+            return False
+
+        cyc_vclass = self.obs_config.cyclist_vclass
+        active_cyclists = (
+            {vid for vid, veh in snap.vehicles.items() if veh.vclass == cyc_vclass}
+            if snap is not None
+            else set()
+        )
+        if active_cyclists:
+            return True
+        if self._expected_cyclists:
+            return bool(self._expected_cyclists - self._finished_cyclists)
+        return True
+
+    def drain_remaining_cyclists(
+        self, max_extra_steps: int | None = None
+    ) -> EpisodeMetrics:
+        """Advance SUMO in 0.1s substeps after episode end so remaining cyclists finish.
+
+        Designed for unbiased evaluation reporting (e.g. ``scripts/run_baseline.py``) without
+        altering PettingZoo RL training termination semantics. Updates ONLY cyclist arrival
+        and cyclist speed statistics on ``self._metrics_tracker`` so AV safety/efficiency
+        metrics (``av_active_substeps``, ``ttc_risk_rate``, ``min_ttc``, ``total_collisions``,
+        ``cyclist_collisions``, ``av_passing_rate``, ``av_mean_speed``, ``max_connector_queue``)
+        remain completely unaffected.
+        """
+        if not self._backend.is_running:
+            return self.get_episode_metrics()
+
+        conn = self._backend.conn
+        if max_extra_steps is None:
+            budget = max(0, (self.max_steps - self._step_count) * self.action_repeat) + 150
+        else:
+            budget = max(0, int(max_extra_steps))
+
+        if budget <= 0 or not self._has_remaining_cyclists(conn, self._last_snapshot):
+            ep_metrics = self._metrics_tracker.compute()
+            self._last_episode_metrics = ep_metrics
+            return ep_metrics
+
+        # If the episode ended by max_steps truncation while any RL AV is still active,
+        # hand control back to SUMO's safe IDM so it does not stall or block cyclists.
+        if self.control_mode == "rl":
+            active_now = set(conn.vehicle.getIDList())
+            for aid in active_now & self._av_id_set:
+                try:
+                    conn.vehicle.setSpeedMode(aid, self.baseline_speed_mode)
+                    conn.vehicle.setLaneChangeMode(aid, self.baseline_lane_change_mode)
+                    conn.vehicle.setSpeed(aid, -1.0)
+                except Exception:
+                    continue
+
+        cyc_vclass = self.obs_config.cyclist_vclass
+        zero_connector_queues = {edge_id: 0 for edge_id in self._connector_edge_ids}
+
+        for _ in range(budget):
+            if not self._has_remaining_cyclists(conn, self._last_snapshot):
+                break
+
+            self._backend.step()
+            snap = collect_snapshot(
+                conn,
+                av_ids=self.possible_agents,
+                cyclist_vclass=cyc_vclass,
+                net=self._net,
+                perception_range=self.obs_config.perception_range,
+                monitored_edges=self._connector_edge_ids,
+                vclass_cache=self._vclass_cache,
+            )
+            self._last_snapshot = snap
+            self._record_cyclist_lifecycle(snap)
+
+            cyc_vehicles = {
+                vid: veh
+                for vid, veh in snap.vehicles.items()
+                if veh.vclass == cyc_vclass
+            }
+            known_cyclists = self._expected_cyclists | self._spawned_cyclists | set(cyc_vehicles)
+            cyc_departed = tuple(
+                vid for vid in snap.departed_ids if vid in known_cyclists
+            )
+            cyc_arrived = tuple(
+                vid for vid in snap.arrived_ids if vid in known_cyclists
+            )
+            drain_snap = SimSnapshot(
+                sim_time=snap.sim_time,
+                vehicles=cyc_vehicles,
+                collisions=(),
+                departed_ids=cyc_departed,
+                arrived_ids=cyc_arrived,
+                av_ids=(),
+                cyclist_ids=snap.cyclist_ids,
+                edge_vehicle_counts=zero_connector_queues,
+            )
+            self._metrics_tracker.update(drain_snap)
+
+        ep_metrics = self._metrics_tracker.compute()
+        self._last_episode_metrics = ep_metrics
+        return ep_metrics
+
+    # ------------------------------------------------------------------
+    # PettingZoo ParallelEnv lifecycle
+    # ------------------------------------------------------------------
+    def reset(
+        self,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, np.ndarray], dict[str, dict[str, Any]]]:
+        """Start a fresh SUMO episode with seeded routes and randomized TLS phases."""
+        if options and isinstance(options, dict):
+            opt_mode = options.get("control_mode")
+            if opt_mode in ("rl", "idm"):
+                self.set_control_mode(str(opt_mode))
+
+        if seed is not None:
+            episode_seed = int(seed)
+            self._rng = np.random.default_rng(episode_seed)
+        else:
+            episode_seed = int(self._rng.integers(0, 2**31 - 1))
+
+        # Cleanly terminate any existing SUMO session before resetting
+        self._backend.close()
+        self._ensure_network_loaded()
+
+        self._episode_counter += 1
+        self._step_count = 0
+        self._vclass_cache = {}
+        self._configured_avs = set()
+        self._spawned_avs = set()
+        self._expected_cyclists = set()
+        self._spawned_cyclists = set()
+        self._finished_cyclists = set()
+        self._last_episode_metrics = None
+        self.reward_calculator.reset()
+
+        route_file_arg: str | None = None
+        expected_cyclist_ids: list[str] = []
+
+        if self.mode == "offline" and self._route_generator is not None:
+            if self._tmp_dir is None:
+                self._tmp_dir = tempfile.TemporaryDirectory(prefix="marl_utbm_")
+            rou_path = Path(self._tmp_dir.name) / f"episode_{self._episode_counter}.rou.xml"
+            plan = self._route_generator.write_episode_routes(rou_path, seed=episode_seed)
+            self._current_plan = plan
+            self._zone_center_xy = plan.zone_center_xy
+            self._connector_edge_ids = list(plan.connector_edge_ids)
+            route_file_arg = str(plan.route_file)
+            expected_cyclist_ids = list(plan.cyclist_ids)
+        else:
+            self._current_plan = None
+            if self._route_path is not None:
+                route_file_arg = str(self._route_path)
+
+        self._expected_cyclists = set(expected_cyclist_ids)
+        self._metrics_tracker.reset(
+            expected_av_ids=self.possible_agents,
+            expected_cyclist_ids=expected_cyclist_ids,
+            connector_edge_ids=self._connector_edge_ids,
+        )
+
+        explicit_net_file = str(self._net_path) if self._net_path is not None else None
+        conn = self._backend.start(
+            route_file=route_file_arg,
+            seed=episode_seed,
+            net_file=explicit_net_file,
+        )
+
+        if self.randomize_tls_phase:
+            self._backend.randomize_tls_phases(rng=np.random.default_rng(episode_seed))
+
+        # Advance 1 initial 0.1s physics step so depart=0.0 vehicles enter SUMO immediately
+        self._backend.step()
+        initial_departed = tuple(str(v) for v in conn.simulation.getDepartedIDList())
+        self._configure_newly_departed_avs(conn, initial_departed)
+
+        initial_snap = collect_snapshot(
+            conn,
+            av_ids=self.possible_agents,
+            cyclist_vclass=self.obs_config.cyclist_vclass,
+            net=self._net,
+            perception_range=self.obs_config.perception_range,
+            monitored_edges=self._connector_edge_ids,
+            vclass_cache=self._vclass_cache,
+        )
+        self._metrics_tracker.update(initial_snap)
+        self._record_cyclist_lifecycle(initial_snap)
+        self._last_snapshot = initial_snap
+
+        for aid in self.possible_agents:
+            if aid in initial_snap.vehicles or aid in initial_snap.departed_ids:
+                self._spawned_avs.add(aid)
+
+        # All possible AVs start in self.agents; unspawned AVs get zero-padded obs + keep mask
+        self.agents = list(self.possible_agents)
+
+        observations = self.obs_builder.build_all_obs(initial_snap, self.agents)
+        infos: dict[str, dict[str, Any]] = {
+            agent: {
+                "action_mask": self.get_action_mask(agent, snapshot=initial_snap),
+                "spawned": agent in self._spawned_avs,
+                "active": agent in initial_snap.vehicles,
+            }
+            for agent in self.agents
+        }
+        return observations, infos
+
+    def step(
+        self, actions: dict[str, int]
+    ) -> tuple[
+        dict[str, np.ndarray],
+        dict[str, float],
+        dict[str, bool],
+        dict[str, bool],
+        dict[str, dict[str, Any]],
+    ]:
+        """Execute ``action_repeat`` 0.1s physics sub-steps and return parallel transitions."""
+        step_agents = list(self.agents)
+        if not step_agents:
+            return {}, {}, {}, {}, {}
+
+        if not self._backend.is_running:
+            raise RuntimeError("Environment must be reset() before calling step().")
+
+        conn = self._backend.conn
+        self._step_count += 1
+
+        pre_snap = self._last_snapshot
+        pre_vehicles = dict(pre_snap.vehicles) if pre_snap is not None else {}
+        pre_masks = {
+            agent: self.get_action_mask(agent, snapshot=pre_snap)
+            for agent in step_agents
+        }
+
+        substeps: list[SimSnapshot] = []
+        arrived_this_step: set[str] = set()
+        collided_this_step: set[str] = set()
+
+        for substep_idx in range(self.action_repeat):
+            if self.control_mode == "rl":
+                step_vehicles = (
+                    pre_vehicles if substep_idx == 0 else substeps[-1].vehicles
+                )
+                self._apply_rl_substep_actions(
+                    conn=conn,
+                    step_agents=step_agents,
+                    actions=actions,
+                    current_vehicles=step_vehicles,
+                    pre_step_masks=pre_masks,
+                    substep_idx=substep_idx,
+                )
+
+            self._backend.step()
+            departed_now = tuple(str(v) for v in conn.simulation.getDepartedIDList())
+            self._configure_newly_departed_avs(conn, departed_now)
+
+            snap = collect_snapshot(
+                conn,
+                av_ids=self.possible_agents,
+                cyclist_vclass=self.obs_config.cyclist_vclass,
+                net=self._net,
+                perception_range=self.obs_config.perception_range,
+                monitored_edges=self._connector_edge_ids,
+                vclass_cache=self._vclass_cache,
+            )
+            self._metrics_tracker.update(snap)
+            self._record_cyclist_lifecycle(snap)
+            substeps.append(snap)
+
+            for aid in step_agents:
+                if aid in snap.vehicles or aid in snap.departed_ids:
+                    self._spawned_avs.add(aid)
+                if aid in snap.arrived_ids:
+                    arrived_this_step.add(aid)
+
+            for col in snap.collisions:
+                if col.collider in self._av_id_set:
+                    collided_this_step.add(col.collider)
+                if col.victim in self._av_id_set:
+                    collided_this_step.add(col.victim)
+
+        final_snap = substeps[-1]
+        self._last_snapshot = final_snap
+
+        rewards, breakdowns = self.reward_calculator.compute_step_rewards(
+            step_agents, substeps
+        )
+
+        # Remove newly collided AVs from SUMO after logging so terminated AVs never block lanes
+        if collided_this_step:
+            active_now = set(conn.vehicle.getIDList())
+            for aid in collided_this_step:
+                if aid in active_now:
+                    try:
+                        conn.vehicle.remove(aid)
+                    except Exception:
+                        pass
+
+        time_limit_reached = self._step_count >= self.max_steps
+        try:
+            sim_exhausted = int(conn.simulation.getMinExpectedNumber()) <= 0
+        except Exception:
+            sim_exhausted = False
+
+        terminations: dict[str, bool] = {}
+        truncations: dict[str, bool] = {}
+        observations: dict[str, np.ndarray] = {}
+        infos: dict[str, dict[str, Any]] = {}
+
+        for aid in step_agents:
+            is_collided = aid in collided_this_step
+            is_arrived = aid in arrived_this_step
+            disappeared = (aid in self._spawned_avs) and (aid not in final_snap.vehicles)
+            terminated = bool(is_collided or is_arrived or disappeared)
+            truncated = bool((not terminated) and (time_limit_reached or sim_exhausted))
+
+            terminations[aid] = terminated
+            truncations[aid] = truncated
+            observations[aid] = self.obs_builder.build_obs(final_snap, aid)
+            infos[aid] = {
+                "action_mask": self.get_action_mask(aid, snapshot=final_snap),
+                "spawned": aid in self._spawned_avs,
+                "active": (aid in final_snap.vehicles) and not is_collided,
+                "collided": is_collided,
+                "arrived": is_arrived,
+                "reward_breakdown": breakdowns[aid].to_dict(),
+            }
+
+        self.agents = [
+            aid
+            for aid in step_agents
+            if not (terminations[aid] or truncations[aid])
+        ]
+
+        if not self.agents:
+            ep_metrics = self._metrics_tracker.compute()
+            self._last_episode_metrics = ep_metrics
+            ep_metrics_dict = ep_metrics.to_dict()
+            for aid in step_agents:
+                infos[aid]["episode_metrics"] = dict(ep_metrics_dict)
+
+        return observations, rewards, terminations, truncations, infos
+
+    def render(self) -> None:
+        """Render current frame (handled natively by ``sumo-gui`` when ``gui=True``)."""
+        return None
+
+    def close(self) -> None:
+        """Idempotently close the SUMO connection and clean up temporary route files."""
+        self._backend.close()
+        if self._tmp_dir is not None:
+            try:
+                self._tmp_dir.cleanup()
+            except Exception:
+                pass
+            self._tmp_dir = None

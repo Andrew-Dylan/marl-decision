@@ -1,0 +1,80 @@
+<?xml version='1.0' encoding='utf-8'?>
+<routes xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/routes_file.xsd">
+    <vType id="av_car" vClass="passenger" color="0,120,255" accel="2.0" decel="4.5" emergencyDecel="6.0" sigma="0.0" tau="1.5" minGap="2.5" maxSpeed="13.89" speedFactor="1.0" />
+    <vType id="car" vClass="passenger" color="180,180,180" accel="2.2" decel="4.5" emergencyDecel="6.0" sigma="0.5" tau="1.2" minGap="2.5" maxSpeed="13.89" speedFactor="normc(0.95,0.1,0.75,1.15)" />
+    <vType id="bike" vClass="bicycle" color="255,165,0" accel="1.2" decel="3.0" emergencyDecel="4.5" sigma="0.3" tau="1.2" minGap="1.5" maxSpeed="6.0" speedFactor="1.0" speedDev="0.05" />
+    <vType id="bike_conservative" vClass="bicycle" color="50,200,100" accel="0.9" decel="3.5" emergencyDecel="5.0" sigma="0.2" tau="1.6" minGap="2.0" maxSpeed="4.8" speedFactor="0.80" speedDev="0.05" jmDriveAfterYellowTime="0.0" jmIgnoreFoeProb="0.0" />
+    <vType id="bike_aggressive" vClass="bicycle" color="255,60,60" accel="1.6" decel="2.2" emergencyDecel="4.0" sigma="0.5" tau="0.9" minGap="1.0" maxSpeed="7.5" speedFactor="1.25" speedDev="0.08" />
+    <vehicle id="av_0" type="av_car" depart="0.0" departLane="best" departSpeed="max" departPos="25.6">
+        <route edges="711422950 572710286#0 572710286#1 572710286#2 572710286#3 -711422949#3 -711422949#2 -711422949#1 -711422949#0 93392008#0 93392008#1 93392008#2 93392008#3" />
+    </vehicle>
+    <vehicle id="hdv_9" type="car" depart="0.0" departLane="best" departSpeed="max" arrivalPos="90.0">
+        <route edges="93656334#3 93656334#4 93656334#5 93656334#6 30765041#0 30765041#1 30765041#2" />
+    </vehicle>
+    <vehicle id="bike_1" type="bike_conservative" depart="0.5" departLane="best" departSpeed="max" departPos="59.6">
+        <route edges="-30765041#2 -30765041#1 -30765041#0 29278782 93392008#0 93392008#1 93392008#2 93392008#3" />
+    </vehicle>
+    <vehicle id="hdv_0" type="car" depart="2.1" departLane="best" departSpeed="max" departPos="87.7">
+        <route edges="929173018#6 929173018#7 929173018#8 93392008#0 93392008#1 93392008#2 93392008#3" />
+    </vehicle>
+    <vehicle id="hdv_1" type="car" depart="4.1" departLane="best" departSpeed="max" departPos="87.7">
+        <route edges="929173018#6 929173018#7 929173018#8 93392008#0 93392008#1 93392008#2 93392008#3" />
+    </vehicle>
+    <vehicle id="av_1" type="av_car" depart="4.2" departLane="best" departSpeed="max" departPos="25.6" arrivalPos="90.0">
+        <route edges="711422950 572710286#0 572710286#1 572710286#2 572710286#3 923147757#0 923147757#1 923147757#2 711422948#0 711422948#1" />
+    </vehicle>
+    <vehicle id="hdv_10" type="car" depart="5.6" departLane="best" departSpeed="max">
+        <route edges="-30765041#2 -30765041#1 -30765041#0 29278782 93392008#0 93392008#1 93392008#2 93392008#3" />
+    </vehicle>
+    <vehicle id="bike_0" type="bike_conservative" depart="5.8" departLane="best" departSpeed="max" departPos="140.8">
+        <route edges="30746961#4 30746961#5 30746961#6 30746961#7 30746961#8 30746961#9 30746961#10 30746961#11" />
+    </vehicle>
+    <vehicle id="av_2" type="av_car" depart="7.8" departLane="best" departSpeed="max" departPos="87.7" arrivalPos="90.0">
+        <route edges="929173018#6 929173018#7 929173018#8 711422949#0 711422949#1 711422949#2 711422949#3 -572710286#3 -572710286#2 -572710286#1 -572710286#0 -711422950" />
+    </vehicle>
+    <vehicle id="hdv_7" type="car" depart="8.0" departLane="best" departSpeed="max" departPos="87.7">
+        <route edges="929173018#6 929173018#7 929173018#8 93392008#0 93392008#1 93392008#2 93392008#3" />
+    </vehicle>
+    <vehicle id="hdv_12" type="car" depart="11.6" departLane="best" departSpeed="max" arrivalPos="90.0">
+        <route edges="-711422948#1 -711422948#0 -923147757#2 -923147757#1 -923147757#0 -572710286#3 -572710286#2 -572710286#1 -572710286#0 -711422950" />
+    </vehicle>
+    <vehicle id="av_3" type="av_car" depart="12.2" departLane="best" departSpeed="max">
+        <route edges="-30694533#4 -30694533#3 -30694533#2 -30694533#1 -30694533#0 -711422949#3 -711422949#2 -711422949#1 -711422949#0 93392008#0 93392008#1 93392008#2 93392008#3" />
+    </vehicle>
+    <vehicle id="bike_3" type="bike_conservative" depart="12.4" departLane="best" departSpeed="max" arrivalPos="60.0">
+        <route edges="93656334#3 93656334#4 93656334#5 93656334#6 30765041#0 30765041#1 30765041#2" />
+    </vehicle>
+    <vehicle id="hdv_8" type="car" depart="12.8" departLane="best" departSpeed="max">
+        <route edges="-30765041#2 -30765041#1 -30765041#0 29278782 711422949#0 711422949#1 711422949#2 711422949#3 30694533#0 30694533#1 30694533#2 30694533#3 30694533#4" />
+    </vehicle>
+    <vehicle id="hdv_2" type="car" depart="14.7" departLane="best" departSpeed="max" arrivalPos="90.0">
+        <route edges="-30694533#4 -30694533#3 -30694533#2 -30694533#1 -30694533#0 -572710286#3 -572710286#2 -572710286#1 -572710286#0 -711422950" />
+    </vehicle>
+    <vehicle id="hdv_6" type="car" depart="15.6" departLane="best" departSpeed="max">
+        <route edges="-711422948#1 -711422948#0 -923147757#2 -923147757#1 -923147757#0 30694533#0 30694533#1 30694533#2 30694533#3 30694533#4" />
+    </vehicle>
+    <vehicle id="bike_2" type="bike" depart="17.2" departLane="best" departSpeed="max" arrivalPos="60.0">
+        <route edges="-30694533#4 -30694533#3 -30694533#2 -30694533#1 -1076769602#0 -1076298751#2 -1076298751#1" />
+    </vehicle>
+    <vehicle id="hdv_4" type="car" depart="17.7" departLane="best" departSpeed="max">
+        <route edges="-30765041#2 -30765041#1 -30765041#0 29278782 93392008#0 93392008#1 93392008#2 93392008#3" />
+    </vehicle>
+    <vehicle id="av_4" type="av_car" depart="18.1" departLane="best" departSpeed="max" arrivalPos="90.0">
+        <route edges="-711422948#1 -711422948#0 -923147757#2 -923147757#1 -923147757#0 -572710286#3 -572710286#2 -572710286#1 -572710286#0 -711422950" />
+    </vehicle>
+    <vehicle id="hdv_3" type="car" depart="19.8" departLane="best" departSpeed="max" arrivalPos="90.0">
+        <route edges="93656334#3 93656334#4 93656334#5 93656334#6 29278782 711422949#0 711422949#1 711422949#2 711422949#3 923147757#0 923147757#1 923147757#2 711422948#0 711422948#1" />
+    </vehicle>
+    <vehicle id="av_5" type="av_car" depart="20.9" departLane="best" departSpeed="max" departPos="87.7">
+        <route edges="929173018#6 929173018#7 929173018#8 93392008#0 93392008#1 93392008#2 93392008#3" />
+    </vehicle>
+    <vehicle id="hdv_5" type="car" depart="21.9" departLane="best" departSpeed="max" arrivalPos="90.0">
+        <route edges="93656334#3 93656334#4 93656334#5 93656334#6 929171240#0 929171240#1" />
+    </vehicle>
+    <vehicle id="av_6" type="av_car" depart="23.4" departLane="best" departSpeed="max" departPos="25.6">
+        <route edges="711422950 572710286#0 572710286#1 572710286#2 572710286#3 -711422949#3 -711422949#2 -711422949#1 -711422949#0 93392008#0 93392008#1 93392008#2 93392008#3" />
+    </vehicle>
+    <vehicle id="hdv_11" type="car" depart="24.0" departLane="best" departSpeed="max" arrivalPos="90.0">
+        <route edges="93656334#3 93656334#4 93656334#5 93656334#6 929171240#0 929171240#1" />
+    </vehicle>
+</routes>

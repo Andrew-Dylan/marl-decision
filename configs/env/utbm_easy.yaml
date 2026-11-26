@@ -1,0 +1,11 @@
+# Easy mode (adapted from Feng et al., ESWA 2026)
+inherits: base.yaml
+
+scenario:
+  name: utbm_easy
+  num_avs: 4
+  num_cyclists: 2
+  num_hdvs: 6
+  depart_window_s: 12.0     # Staggered departure window (seconds) to prevent connector spillback
+  max_steps: 400            # 80s max at 5 Hz (absorbs 42s TLS red phase; episodes end early when AVs arrive)
+  cyclist_behavior: normal  # conservative | normal | aggressive | mixed

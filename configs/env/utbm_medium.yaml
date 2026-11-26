@@ -1,0 +1,11 @@
+# Medium mode (adapted from Feng et al., ESWA 2026)
+inherits: base.yaml
+
+scenario:
+  name: utbm_medium
+  num_avs: 7
+  num_cyclists: 4
+  num_hdvs: 13
+  depart_window_s: 24.0     # Staggered departure window (seconds) to prevent connector spillback
+  max_steps: 450            # 90s max at 5 Hz (absorbs 24s depart window + 42s TLS red phase)
+  cyclist_behavior: mixed

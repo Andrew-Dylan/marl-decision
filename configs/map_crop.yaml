@@ -1,0 +1,50 @@
+# UTBM 4-intersection campus loop + clean approach buffer cropping configuration
+# Covers: Boulevard Anatole France (D83), Rue Ernest Thierry-Mieg,
+#         Rue Suzanne Noël (Maison des Élèves), Rue George Sand, Techn'Hom 1 / UTBM
+source_net: Track_1/map.net.xml
+output_dir: maps/utbm
+output_net: maps/utbm/utbm.net.xml
+
+# SUMO metric XY bounding box [xmin, ymin, xmax, ymax] in Track_1 coordinates (~730m x 380m).
+# Core 4-intersection loop spans x=[1047, 1585], y=[4992, 5267].
+# Tightened north bound (5310) avoids northern Techn'Hom parking lots while preserving full
+# external approach arms (~45-100m+) around all 4 corner intersections.
+boundary_xy: [950.0, 4930.0, 1680.0, 5310.0]
+
+# CRITICAL: Preserve exact Track_1 netOffset (-336852.11,-5273565.19) and edge IDs so
+# offline-trained policies align 100% with full Track_1 and Unity VR MoveToXY coordinates.
+disable_normalization: true
+
+# Keep edges allowing at least one of passenger, bicycle, or bus.
+# Preserves all shared bike+ped paths & crossings while removing pure building footpaths & railways.
+keep_vclasses:
+  - passenger
+  - bicycle
+  - bus
+
+# Remove parking-lot aisles, building driveways, and campus footpaths to keep the road graph clean.
+remove_types:
+  - highway.service
+  - highway.path
+
+# Explicit whitelist overriding `remove_types`: Rue Suzanne Noël (bus + bicycle street past
+# Maison des Élèves dorms) is tagged `highway.service` in OSM and must be preserved for the 4-corner loop.
+force_keep_edges:
+  - "-183044116#0"
+  - "-183044116#1"
+  - "-183044116#2"
+  - "-183044116#3"
+  - "-183044116#4"
+  - "183044116#0"
+  - "183044116#1"
+  - "183044116#2"
+  - "183044116#3"
+  - "183044116#4"
+  - "75601744"
+
+# Keep largest weakly connected component to remove disconnected dangling stubs along crop edges.
+keep_components: 1
+
+# Preserve real UTBM traffic lights by default (matches Unity VR & realistic urban traffic).
+# Flip to `true` to generate an unsignalized ablation variant (e.g., utbm_unsignalized.net.xml).
+discard_tls: false

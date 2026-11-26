@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Experiments, logs, checkpoints
+runs/
+outputs/
+logs/
+checkpoints/
+wandb/
+*.pt
+*.pth
+*.onnx
+
+# SUMO runtime outputs
+*.tripinfo.xml
+*.fcd.xml
+*.collision.xml
+*.summary.xml
+sumo_log*.txt
+
+# Large reference OSM file (40MB); uncomment or track via Git LFS before pushing to GitHub
+Track_1/map.xml
+
+# OS & IDE
+.DS_Store
+.vscode/*
+!.vscode/settings.json
+!.vscode/launch.json
+!.vscode/tasks.json
+!.vscode/extensions.json
+.idea/

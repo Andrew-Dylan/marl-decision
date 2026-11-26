@@ -1,0 +1,94 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Tests: Phase 1 Verification Suite (unittest)",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "unittest",
+            "args": ["discover", "-s", "tests", "-v"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": true,
+            "env": {
+                "SUMO_HOME": "/opt/homebrew/Caskroom/miniforge/base/envs/sumo/lib/python3.12/site-packages/sumo",
+                "PYTHONPATH": "${workspaceFolder}/src"
+            }
+        },
+        {
+            "name": "Baseline: IDM (Easy, libsumo)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/scripts/run_baseline.py",
+            "args": [
+                "--env-config", "configs/env/utbm_easy.yaml",
+                "--policy", "idm",
+                "--backend", "libsumo",
+                "--episodes", "5",
+                "--seed", "0"
+            ],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": true,
+            "env": {
+                "SUMO_HOME": "/opt/homebrew/Caskroom/miniforge/base/envs/sumo/lib/python3.12/site-packages/sumo",
+                "PYTHONPATH": "${workspaceFolder}/src"
+            }
+        },
+        {
+            "name": "Baseline: Random + SUMO-GUI (Easy, traci)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/scripts/run_baseline.py",
+            "args": [
+                "--env-config", "configs/env/utbm_easy.yaml",
+                "--policy", "random",
+                "--backend", "traci",
+                "--episodes", "3",
+                "--gui"
+            ],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": true,
+            "env": {
+                "SUMO_HOME": "/opt/homebrew/Caskroom/miniforge/base/envs/sumo/lib/python3.12/site-packages/sumo",
+                "PYTHONPATH": "${workspaceFolder}/src"
+            }
+        },
+        {
+            "name": "Map: Crop UTBM 2-Int Sub-Network",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/scripts/crop_utbm_map.py",
+            "args": [
+                "--config", "configs/map_crop_2int.yaml"
+            ],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": true,
+            "env": {
+                "SUMO_HOME": "/opt/homebrew/Caskroom/miniforge/base/envs/sumo/lib/python3.12/site-packages/sumo",
+                "PYTHONPATH": "${workspaceFolder}/src"
+            }
+        },
+        {
+            "name": "Train: MAPPO (Phase 2)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/scripts/train.py",
+            "args": [
+                "--env-config", "configs/env/utbm_easy.yaml",
+                "--algo-config", "configs/algo/mappo.yaml",
+                "--backend", "libsumo",
+                "--seed", "0"
+            ],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": true,
+            "env": {
+                "SUMO_HOME": "/opt/homebrew/Caskroom/miniforge/base/envs/sumo/lib/python3.12/site-packages/sumo",
+                "PYTHONPATH": "${workspaceFolder}/src"
+            }
+        }
+    ]
+}
