@@ -1089,13 +1089,19 @@ def test_reward_and_metrics_contracts() -> None:
 
 def test_route_generator_and_backend_contract() -> None:
     """Verify RouteGenerator IDM vTypes, utbm_2int/utbm_trimmed support, and SumoBackend mingap CLI."""
-    cfg_hard = load_config(REPO_ROOT / "configs" / "env" / "utbm_hard.yaml")
+    cfg_hard = load_config(REPO_ROOT / "configs" / "env" / "utbm_hard_v2.yaml")
     rg_2int = RouteGenerator.from_env_config(cfg_hard, repo_root=REPO_ROOT)
     assert "711422949#2" in rg_2int.connector_edge_ids
     # Keep micro-median blocking surgical (only passenger-multiway 29278782) so SW/NW arms
     # remain full two-way arterials, while eliminating unsignalized <1m bike-stub ring locks.
     assert rg_2int._micro_median_pairs == [("-29278782", "29278782")]
     assert len(rg_2int.passenger_routes) == 30
+    assert rg_2int.config.cyclist_route_policy == "sidepath_aware"
+    # The legacy 50:50 pool is retained for the balanced_legacy ablation, but the
+    # default sidepath-aware pool is smaller and excludes long carriageway riding.
+    assert len(rg_2int.legacy_bicycle_routes) >= 50
+    assert len(rg_2int.sidepath_bicycle_routes) >= 10
+    assert len(rg_2int.bicycle_routes) >= 10
     blocked_sample = rg_2int._sample_blocked_median_edges(random.Random(0))
     eligible_passenger = [
         r for r in rg_2int.passenger_routes if not any(eid in blocked_sample for eid in r.edges)
@@ -1104,12 +1110,26 @@ def test_route_generator_and_backend_contract() -> None:
     assert {"-572710286#3", "572710286#3", "-30694533#0", "30694533#0"} <= (
         rg_2int._unsignalized_micro_mixed_stubs
     )
-    assert len(rg_2int.bicycle_routes) >= 50
+    assert len(rg_2int.bicycle_routes) >= 10
+    advanced_mixed_types = {
+        "highway.primary",
+        "highway.secondary",
+        "highway.tertiary",
+        "highway.trunk",
+    }
     for bike_route in rg_2int.bicycle_routes:
         assert not rg_2int._uses_unsignalized_micro_bike_stub_turn(bike_route)
         edge_pairs = set(zip(bike_route.edges, bike_route.edges[1:]))
         assert ("-572710286#3", "1076769603#1") not in edge_pairs
         assert ("1076769602#0", "-30694533#0") not in edge_pairs
+        assert 0.0 <= bike_route.mixed_lane_ratio <= 1.0
+        # Sidepath-aware default must not retain long mixed riding on a main road
+        # or on a road with a parallel bike-only sidepath.
+        for eid in bike_route.edges:
+            edge = rg_2int.net.getEdge(eid)
+            if edge.allows("passenger") and edge.getLength() >= 5.0:
+                assert edge.getType() not in advanced_mixed_types
+                assert eid not in rg_2int._parallel_sidepath_mixed_edges
     assert 950.0 < rg_2int.zone_center_xy[0] < 1200.0
     assert 4950.0 < rg_2int.zone_center_xy[1] < 5200.0
 

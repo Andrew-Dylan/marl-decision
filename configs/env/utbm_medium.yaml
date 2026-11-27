@@ -9,3 +9,4 @@ scenario:
   depart_window_s: 28.0     # Unified departure window (24/28 = 0.86 veh/s, 2x density)
   max_steps: 600            # 120s max at 5 Hz (unified horizon across Easy/Medium/Hard)
   cyclist_behavior: mixed
+  cyclist_route_policy: balanced_legacy  # Phase 1 v1 frozen legacy 50:50 pool

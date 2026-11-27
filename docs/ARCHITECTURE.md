@@ -85,6 +85,8 @@ Adapted from Feng et al. (ESWA 2026) for AV–cyclist interaction on `utbm_2int.
 
 - **Staggered Anti-Spillback Spawning (`RouteGenerator`)**: Because the vertical inter-intersection connector `711422949#2` / `-711422949#2` between SW Techn'Hom and NW Thierry-Mieg is only **57.8m single-lane** (~7 cars max), `src/marl_decision/envs/route_generator.py` spreads departures across the unified `depart_window_s=28s` with minimum per-lane (`2.5s`) and per-connector (`5.0s`) headways, caps cross-connector route share, avoids simultaneous opposing micro-median deadlocks and unsignalized `<1.0 m` bike-stub ring locks, and balances route loads across external arms (`MaxConnQ <= 4` across the 100-seed audits). `max_steps=600` absorbs `depart_window_s` plus the 42s TLS red phase while episodes terminate early once all AVs finish.
 
+- **MDP v2 cyclist sidepath semantics**: the default `cyclist_route_policy=sidepath_aware` replaces the legacy 50:50 dedicated/mixed draw. It forbids long-carriageway riding on primary/secondary/tertiary roads and on roads with a parallel bike-only sidepath, while allowing short (<5 m) junction crossings and genuinely shared residential streets without a sidepath. v1 `utbm_*.yaml` keeps `balanced_legacy` for exact Phase 1 reproduction; v2 `utbm_*_v2.yaml` uses the new policy. See `docs/research/17_cyclist_route_sidepath_policy.md`.
+
 ## 5. Evaluation Metrics, Cyclist Draining & Gridlock Guard
 
 - **AV Spawned (`AVSpwn`)**: Spawned AV count and spawn rate (`av_spawned / num_avs`) confirming zero entrance-queue starvation.

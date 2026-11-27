@@ -61,6 +61,8 @@ python -m unittest discover -s tests -v
 | `configs/algo/ippo.yaml` | 阶段二 IPPO 超参数 | `parameter_sharing: true`, `use_action_mask: true`, `lr: 3e-4`, `total_timesteps: 500000` |
 | `configs/algo/mappo.yaml` | 阶段二 MAPPO（CTDE）超参数 | `centralized_critic: true`, `use_action_mask: true`, `critic_hidden_dims: [256, 256]`, `total_timesteps: 1000000` |
 
+> **MDP v2 路线语义（2026-11-27）**：`configs/env/utbm_*_v2.yaml` 默认 `cyclist_route_policy: sidepath_aware`，禁止自行车沿主/次干道机动车道纵向骑行，只允许路口短横穿与无平行专用道的 residential 共享街；v1 `configs/env/utbm_*.yaml` 显式设为 `balanced_legacy`，仅用于复现 Phase 1 v1 旧结果。细节见 [17 号文档](research/17_cyclist_route_sidepath_policy.md)。
+
 ### 关键实验参数速查（冻结的 Phase 2 MDP 契约，`configs/env/base.yaml`）
 - **默认主训练路网**：`maps/utbm/utbm_2int.net.xml`（86 edges / 10 TLS，西侧 `sw_technhom` + `nw_thierry_mieg` 双信号路口，与 `Track_1` 坐标偏移 `[-336852.11, -5273565.19]` 100% 锁定，并通过 `configs/utbm_2int_con_fix.con.xml` 消除内部待行区重叠假碰撞）。
 - **单调递增交通到达梯度与防溢出错峰发车**：针对两路口间 57.8m 单车道竖向连接段 `711422949#2`，`RouteGenerator` 在三档统一的 `depart_window_s=28.0s` 内错峰放车并限制连接段流量占比；总道路使用者数为 `12 / 24 / 36`，对应到达率 `0.43 / 0.86 / 1.29 veh/s`（严格 1:2:3），车队构成近似恒定（AV 29–33%、骑行者 17%、背景 HDV 50–54%）。三档统一 `max_steps=600`（120s，吸收发车窗口与 42s 信号红灯周期），消除不同时间预算导致的 AVPass 混淆。
@@ -155,13 +157,13 @@ sumo-gui -c maps/utbm/utbm_2int.sumocfg --gui-settings-file maps/utbm/gui_settin
 ```bash
 conda activate sumo
 
-# 2.1 运行完整阶段一验证套件（标准库 unittest，无需安装 pytest；含 15 项核心契约与 PettingZoo parallel_api_test）
+# 2.1 运行完整阶段一验证套件（标准库 unittest，无需安装 pytest；含 33 项契约/可见性/RL/路线策略测试与 PettingZoo parallel_api_test）
 python -m unittest discover -s tests -v
 # 若环境已安装 pytest，也可运行：pytest -v tests/
 
-# 2.2 跑 IDM / Random 基线（开启 SUMO-GUI 慢放观察 AV 与骑行者交互）
+# 2.2 跑 IDM / Random 基线（MDP v2 sidepath-aware 路线；开启 SUMO-GUI 慢放观察 AV 与骑行者交互）
 python scripts/run_baseline.py \
-  --env-config configs/env/utbm_easy.yaml \
+  --env-config configs/env/utbm_easy_v2.yaml \
   --policy idm \
   --episodes 1 \
   --gui \
@@ -171,14 +173,14 @@ python scripts/run_baseline.py \
 
 # 2.3 跑 Random 下界与 IDM 规则基线（libsumo 无头批量评估，默认开启 --drain-cyclists，输出 AVSpwn / CycMinTTC / CycTTC<3s / StopT / Timeout / Gridlock 与可选 JSON）
 python scripts/run_baseline.py \
-  --env-config configs/env/utbm_easy.yaml \
+  --env-config configs/env/utbm_easy_v2.yaml \
   --policy random \
   --backend libsumo \
   --episodes 20 \
   --seed 0
 
 python scripts/run_baseline.py \
-  --env-config configs/env/utbm_easy.yaml \
+  --env-config configs/env/utbm_easy_v2.yaml \
   --policy idm \
   --backend libsumo \
   --episodes 100 \
@@ -186,7 +188,7 @@ python scripts/run_baseline.py \
   --output-json outputs/final3/idm_easy_100ep.json
 
 python scripts/run_baseline.py \
-  --env-config configs/env/utbm_medium.yaml \
+  --env-config configs/env/utbm_medium_v2.yaml \
   --policy idm \
   --backend libsumo \
   --episodes 100 \
@@ -194,7 +196,7 @@ python scripts/run_baseline.py \
   --output-json outputs/final3/idm_medium_100ep.json
 
 python scripts/run_baseline.py \
-  --env-config configs/env/utbm_hard.yaml \
+  --env-config configs/env/utbm_hard_v2.yaml \
   --policy idm \
   --backend libsumo \
   --episodes 100 \
@@ -203,7 +205,7 @@ python scripts/run_baseline.py \
 
 # 2.4 若需关闭评估期骑行者排空（对齐 RL 训练时所有 AV 结束即截断的行为），添加 --no-drain-cyclists：
 python scripts/run_baseline.py \
-  --env-config configs/env/utbm_easy.yaml \
+  --env-config configs/env/utbm_easy_v2.yaml \
   --policy idm \
   --backend libsumo \
   --episodes 5 \
@@ -232,7 +234,7 @@ conda activate sumo
 
 # 3.1 训练 IPPO 基线（Easy 模式）
 python scripts/train.py \
-  --env-config configs/env/utbm_easy.yaml \
+  --env-config configs/env/utbm_easy_v2.yaml \
   --algo-config configs/algo/ippo.yaml \
   --backend libsumo \
   --seed 0 \
@@ -240,7 +242,7 @@ python scripts/train.py \
 
 # 3.2 训练 MAPPO（CTDE）主方法（Easy 模式）
 python scripts/train.py \
-  --env-config configs/env/utbm_easy.yaml \
+  --env-config configs/env/utbm_easy_v2.yaml \
   --algo-config configs/algo/mappo.yaml \
   --backend libsumo \
   --seed 0 \
@@ -248,7 +250,7 @@ python scripts/train.py \
 
 # 3.3 课程学习迁移：加载 Easy 权重继续在 Medium / Hard 上微调
 python scripts/train.py \
-  --env-config configs/env/utbm_medium.yaml \
+  --env-config configs/env/utbm_medium_v2.yaml \
   --algo-config configs/algo/mappo.yaml \
   --backend libsumo \
   --resume runs/mappo_utbm_easy_s0/best_model.pt \
@@ -256,7 +258,7 @@ python scripts/train.py \
   --run-dir runs/mappo_utbm_medium_s0
 
 python scripts/train.py \
-  --env-config configs/env/utbm_hard.yaml \
+  --env-config configs/env/utbm_hard_v2.yaml \
   --algo-config configs/algo/mappo.yaml \
   --backend libsumo \
   --resume runs/mappo_utbm_medium_s0/best_model.pt \
@@ -286,7 +288,7 @@ python scripts/train.py \
 
 # 4.2 [Phase 2 计划接口] 加载阶段二训练好的模型，开启 SUMO-GUI 定性回放（或切到 utbm_trimmed.net.xml 做东侧零样本/四路口评估）
 python scripts/run_baseline.py \
-  --env-config configs/env/utbm_medium.yaml \
+  --env-config configs/env/utbm_medium_v2.yaml \
   --policy checkpoint \
   --checkpoint runs/mappo_utbm_medium_s0/best_model.pt \
   --backend traci \
@@ -306,7 +308,7 @@ conda activate sumo
 
 # 使用 traci 后端加载训练好的分散式 AV 策略，与 Unity VR 的 player_bike (MoveToXY) 实时联调
 python scripts/eval_vr_bridge.py \
-  --env-config configs/env/utbm_medium.yaml \
+  --env-config configs/env/utbm_medium_v2.yaml \
   --checkpoint runs/mappo_utbm_medium_s0/best_model.pt \
   --mode online_vr \
   --backend traci

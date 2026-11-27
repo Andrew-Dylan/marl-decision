@@ -60,7 +60,7 @@ python scripts/bench_obs_latency.py \
 
 ## 4. i7-9750H 复测与门限
 
-本机（M5）修复后测试结果：**`29/29 OK`，约 `4.98 s`**；新增两条测试分别校验 prepared 路径与独立参考实现的可见性一致、`_clamp` 与 `np.clip` 的边界一致。
+本机（M5）修复后测试结果：**`33/33 OK`，约 `5.8 s`**；新增两条测试分别校验 prepared 路径与独立参考实现的可见性一致、`_clamp` 与 `np.clip` 的边界一致。
 
 i7 上先拉取最新代码，再跑：
 
@@ -102,3 +102,4 @@ python -m unittest discover -s tests -v
 - MDP v2 规范：[15_mdp_v2_spec.md](15_mdp_v2_spec.md)
 - i7 CUDA 运行指南：[GITHUB_AND_CUDA_RUN_GUIDE.md](../GITHUB_AND_CUDA_RUN_GUIDE.md)
 - 环境与实验手册：[EXPERIMENT_GUIDE.md](../EXPERIMENT_GUIDE.md)
+- 自行车路线语义修复：[17_cyclist_route_sidepath_policy.md](17_cyclist_route_sidepath_policy.md)

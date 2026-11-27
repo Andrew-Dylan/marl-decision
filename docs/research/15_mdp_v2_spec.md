@@ -142,3 +142,18 @@
 2. 空间信念与下游 `hazard_3s` 均在 `PR-AUC` 与 `Brier` 上明确超越等参 `MLP+Belief` 与 `GRU-NoBelief`（含隐状态线性探针对照）；
 3. 全部可行空间区域（`front_near`, `front_mid`, `right_hook_lateral`, `far_ring`）测试集 **Regional ECE `<= 0.05`**；
 4. Episode-level Class-Mondrian `y=1` 覆盖率在标称 `0.90` 下实测 `>= 0.85`。
+
+---
+
+## 附录 A：自行车路线语义（2026-11-27 起）
+
+MDP v2 的 `configs/env/utbm_*_v2.yaml` 默认设置：
+
+```yaml
+scenario:
+  cyclist_route_policy: sidepath_aware
+```
+
+规则：主/次干道（`highway.primary/secondary/tertiary/trunk`）的 ≥5 m 混合边禁止自行车纵向骑行；任何存在平行 bike-only 侧道的 ≥5 m 混合边也禁止；仅允许 <5 m 的路口横穿 stub 与无平行专用道的 `highway.residential` 共享街。v1 `configs/env/utbm_*.yaml` 显式保留 `balanced_legacy`（旧 50:50 路线池），仅用于复现 Phase 1 v1 结果。
+
+详见 [17_cyclist_route_sidepath_policy.md](17_cyclist_route_sidepath_policy.md)。

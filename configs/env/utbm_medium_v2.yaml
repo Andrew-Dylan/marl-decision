@@ -3,6 +3,7 @@ inherits: utbm_medium.yaml
 
 scenario:
   name: utbm_medium_v2
+  cyclist_route_policy: sidepath_aware  # MDP v2 route semantics
 
 observation:
   max_cyclists: 4

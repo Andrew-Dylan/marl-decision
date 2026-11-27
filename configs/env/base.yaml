@@ -15,6 +15,11 @@ sim:
   sumocfg_file: maps/utbm/utbm_2int.sumocfg
   seed: 42
 
+# Cyclist route semantics shared by every scenario preset (overridable per preset):
+# sidepath_aware = cycleway on main roads / shared residential only; balanced_legacy = old 50:50.
+scenario:
+  cyclist_route_policy: sidepath_aware
+
 episode:
   mode: multi_zone          # "multi_zone" (2-intersection training) or "full_loop" (1.3km eval / Unity VR)
   active_zones:

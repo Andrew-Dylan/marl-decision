@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
+import heapq
 import math
 from pathlib import Path
 import random
@@ -124,6 +125,17 @@ class RouteGeneratorConfig:
     cyclist_prefix: str = "bike"
     hdv_prefix: str = "hdv"
 
+    # Cyclist route semantics (MDP v2 benchmark policy).
+    # ``sidepath_aware`` forbids long mixed-carriageway riding on roads that have a
+    # parallel bike-only sidepath, while allowing short (<5 m) junction crossings and
+    # genuinely shared residential streets without a parallel cycleway.
+    cyclist_route_policy: str = "sidepath_aware"  # sidepath_aware | dedicated_only | balanced_legacy
+    max_mixed_crossing_len_m: float = 5.0
+    parallel_sidepath_max_dist_m: float = 40.0
+    parallel_sidepath_max_angle_deg: float = 35.0
+    mixed_carriageway_penalty: float = 100.0
+    forbid_unsafe_narrow_cycleway_crossings: bool = True
+
 
 @dataclass(frozen=True)
 class CandidateRoute:
@@ -139,6 +151,14 @@ class CandidateRoute:
     connector_edges_used: tuple[str, ...]
     uses_dedicated_cycleway: bool
     is_arterial_through: bool
+    mixed_lane_m: float = 0.0
+    longitudinal_mixed_m: float = 0.0
+    crossing_mixed_m: float = 0.0
+    parallel_sidepath_mixed_m: float = 0.0
+
+    @property
+    def mixed_lane_ratio(self) -> float:
+        return self.mixed_lane_m / self.length_m if self.length_m > 0.0 else 0.0
 
 
 @dataclass
@@ -150,6 +170,7 @@ class EpisodeRoutePlan:
     vehicles: list[tuple[str, str, float, list[str]]] = field(default_factory=list)
     zone_center_xy: tuple[float, float] = (0.0, 0.0)
     connector_edge_ids: list[str] = field(default_factory=list)
+    cyclist_route_stats: dict[str, dict[str, float]] = field(default_factory=dict)
 
     @property
     def av_ids(self) -> list[str]:
@@ -219,16 +240,52 @@ class RouteGenerator:
             self._detect_unsignalized_micro_mixed_stubs()
         )
 
-        self._passenger_routes: list[CandidateRoute] = self._discover_routes("passenger")
-        raw_bike_routes: list[CandidateRoute] = self._discover_routes("bicycle")
-        filtered_bike_routes = [
-            r
-            for r in raw_bike_routes
-            if not self._uses_unsignalized_micro_bike_stub_turn(r)
+        # Cyclist sidepath semantics: map-agnostic edge-level classifications.
+        self._bike_only_edges: list[Any] = [
+            e for e in self._net.getEdges() if e.allows("bicycle") and not e.allows("passenger")
         ]
-        self._bicycle_routes: list[CandidateRoute] = (
-            filtered_bike_routes if filtered_bike_routes else raw_bike_routes
+        self._parallel_sidepath_mixed_edges: set[str] = (
+            self._detect_parallel_sidepath_mixed_edges()
         )
+        self._unsafe_narrow_cycleway_connections: set[tuple[str, str]] = (
+            self._detect_unsafe_narrow_cycleway_connections()
+        )
+
+        self._passenger_routes: list[CandidateRoute] = self._discover_routes("passenger")
+        legacy_bike_routes: list[CandidateRoute] = self._discover_routes("bicycle")
+        self._legacy_bicycle_routes: list[CandidateRoute] = self._filter_bicycle_routes(
+            legacy_bike_routes
+        )
+        sidepath_bike_routes: list[CandidateRoute] = (
+            self._discover_sidepath_bicycle_routes()
+        )
+        self._sidepath_bicycle_routes: list[CandidateRoute] = self._filter_bicycle_routes(
+            sidepath_bike_routes
+        )
+
+        if not self._sidepath_bicycle_routes:
+            self._sidepath_bicycle_routes = list(self._legacy_bicycle_routes)
+        if not self._legacy_bicycle_routes:
+            self._legacy_bicycle_routes = list(self._sidepath_bicycle_routes)
+
+        policy = str(self.config.cyclist_route_policy).strip().lower()
+        if policy not in ("sidepath_aware", "dedicated_only", "balanced_legacy"):
+            raise ValueError(
+                f"Unsupported cyclist_route_policy '{self.config.cyclist_route_policy}'. "
+                "Expected 'sidepath_aware', 'dedicated_only', or 'balanced_legacy'."
+            )
+        if policy == "balanced_legacy":
+            self._bicycle_routes: list[CandidateRoute] = list(self._legacy_bicycle_routes)
+        elif policy == "dedicated_only":
+            self._bicycle_routes = [
+                r
+                for r in self._sidepath_bicycle_routes
+                if r.longitudinal_mixed_m <= 1.0e-9
+            ]
+            if not self._bicycle_routes:
+                self._bicycle_routes = list(self._sidepath_bicycle_routes)
+        else:
+            self._bicycle_routes = list(self._sidepath_bicycle_routes)
 
         if not self._passenger_routes:
             raise ValueError("No valid connected passenger routes found in network.")
@@ -279,6 +336,24 @@ class RouteGenerator:
             max_vehicles_per_connector_per_30s=int(
                 scenario.get("max_vehicles_per_connector_per_30s", 4)
             ),
+            cyclist_route_policy=str(
+                scenario.get("cyclist_route_policy", "sidepath_aware")
+            ),
+            max_mixed_crossing_len_m=float(
+                scenario.get("max_mixed_crossing_len_m", 5.0)
+            ),
+            parallel_sidepath_max_dist_m=float(
+                scenario.get("parallel_sidepath_max_dist_m", 40.0)
+            ),
+            parallel_sidepath_max_angle_deg=float(
+                scenario.get("parallel_sidepath_max_angle_deg", 35.0)
+            ),
+            mixed_carriageway_penalty=float(
+                scenario.get("mixed_carriageway_penalty", 100.0)
+            ),
+            forbid_unsafe_narrow_cycleway_crossings=bool(
+                scenario.get("forbid_unsafe_narrow_cycleway_crossings", True)
+            ),
         )
 
     @property
@@ -302,6 +377,16 @@ class RouteGenerator:
     @property
     def bicycle_routes(self) -> list[CandidateRoute]:
         return list(self._bicycle_routes)
+
+    @property
+    def legacy_bicycle_routes(self) -> list[CandidateRoute]:
+        """Pre-policy 50:50 route pool, kept for ``balanced_legacy`` ablations."""
+        return list(self._legacy_bicycle_routes)
+
+    @property
+    def sidepath_bicycle_routes(self) -> list[CandidateRoute]:
+        """Sidepath-aware route pool, independent of the active policy."""
+        return list(self._sidepath_bicycle_routes)
 
     # ------------------------------------------------------------------
     # Network topology inspection
@@ -545,6 +630,298 @@ class RouteGenerator:
                 return True
         return False
 
+    # ------------------------------------------------------------------
+    # Cyclist sidepath semantics (map-agnostic; no hardcoded cluster IDs)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _edge_midpoint_and_direction(edge: Any) -> tuple[tuple[float, float], tuple[float, float]]:
+        shape = list(edge.getShape())
+        if len(shape) < 2:
+            shape = [edge.getFromNode().getCoord(), edge.getToNode().getCoord()]
+        mid = shape[len(shape) // 2]
+        a, b = shape[0], shape[-1]
+        dx = float(b[0]) - float(a[0])
+        dy = float(b[1]) - float(a[1])
+        norm = math.hypot(dx, dy)
+        if norm <= 1e-9:
+            return (float(mid[0]), float(mid[1])), (1.0, 0.0)
+        return (float(mid[0]), float(mid[1])), (dx / norm, dy / norm)
+
+    @staticmethod
+    def _direction_angle_deg(a: tuple[float, float], b: tuple[float, float]) -> float:
+        dot = max(-1.0, min(1.0, a[0] * b[0] + a[1] * b[1]))
+        angle = math.degrees(math.acos(dot))
+        return min(angle, 180.0 - angle)
+
+    def _detect_parallel_sidepath_mixed_edges(self) -> set[str]:
+        """Flag mixed edges that have a roughly parallel bike-only sidepath nearby.
+
+        This is the map-agnostic replacement for the old "highway.primary == main road"
+        heuristic: it works on ``utbm_2int`` and ``utbm_trimmed`` without hardcoding
+        cluster IDs or edge names.
+        """
+        bike_geometry = [
+            (edge.getID(), *self._edge_midpoint_and_direction(edge))
+            for edge in self._bike_only_edges
+        ]
+        flagged: set[str] = set()
+        max_dist = float(self.config.parallel_sidepath_max_dist_m)
+        max_angle = float(self.config.parallel_sidepath_max_angle_deg)
+        for edge in self._net.getEdges():
+            if not (edge.allows("bicycle") and edge.allows("passenger")):
+                continue
+            if edge.getLength() < float(self.config.max_mixed_crossing_len_m):
+                continue
+            mid, direction = self._edge_midpoint_and_direction(edge)
+            for _other_id, b_mid, b_direction in bike_geometry:
+                dist = math.hypot(mid[0] - b_mid[0], mid[1] - b_mid[1])
+                if dist > max_dist:
+                    continue
+                if self._direction_angle_deg(direction, b_direction) <= max_angle:
+                    flagged.add(edge.getID())
+                    break
+        return flagged
+
+    def _detect_unsafe_narrow_cycleway_connections(self) -> set[tuple[str, str]]:
+        """Narrow one-way cycleway links crossing an unsignalized priority junction.
+
+        These are not fixed by a route-level speed penalty: SUMO internal waiting
+        points at such junctions can create collision reports when a bicycle crosses
+        the side road. Route search simply avoids these edge pairs for sidepath-aware
+        and dedicated-only pools.
+        """
+        unsafe: set[tuple[str, str]] = set()
+        for node in self._net.getNodes():
+            if node.getTLSID():
+                continue
+            incoming_bike = [
+                e
+                for e in node.getIncoming()
+                if e.allows("bicycle") and not e.allows("passenger")
+            ]
+            outgoing_bike = [
+                e
+                for e in node.getOutgoing()
+                if e.allows("bicycle") and not e.allows("passenger")
+            ]
+            if not incoming_bike or not outgoing_bike:
+                continue
+            node_edges = list(node.getIncoming()) + list(node.getOutgoing())
+            if not any(e.allows("passenger") for e in node_edges):
+                continue
+            for from_edge in incoming_bike:
+                widths_from = [
+                    lane.getWidth() for lane in from_edge.getLanes() if lane.allows("bicycle")
+                ]
+                if not widths_from or min(widths_from) > 1.2:
+                    continue
+                for to_edge in outgoing_bike:
+                    widths_to = [
+                        lane.getWidth() for lane in to_edge.getLanes() if lane.allows("bicycle")
+                    ]
+                    if not widths_to or min(widths_to) > 1.2:
+                        continue
+                    if _has_vclass_connection(from_edge, to_edge, "bicycle"):
+                        unsafe.add((from_edge.getID(), to_edge.getID()))
+        return unsafe
+
+    def _filter_bicycle_routes(
+        self, routes: list[CandidateRoute]
+    ) -> list[CandidateRoute]:
+        filtered = [
+            route
+            for route in routes
+            if not self._uses_unsignalized_micro_bike_stub_turn(route)
+        ]
+        return filtered if filtered else list(routes)
+
+    def _route_stats(self, edge_ids: tuple[str, ...]) -> tuple[float, float, float, float]:
+        total = 0.0
+        mixed = 0.0
+        longitudinal = 0.0
+        crossing = 0.0
+        parallel = 0.0
+        max_crossing = float(self.config.max_mixed_crossing_len_m)
+        for eid in edge_ids:
+            edge = self._net.getEdge(eid)
+            length = float(edge.getLength())
+            total += length
+            if not edge.allows("passenger"):
+                continue
+            mixed += length
+            if length < max_crossing:
+                crossing += length
+            else:
+                longitudinal += length
+                if eid in self._parallel_sidepath_mixed_edges:
+                    parallel += length
+        return total, mixed, longitudinal, crossing, parallel
+
+    def _build_candidate_route(
+        self,
+        entry_edge: Any,
+        exit_edge: Any,
+        path: list[Any],
+        vclass: str,
+    ) -> CandidateRoute:
+        eids = tuple(edge.getID() for edge in path)
+        clusters: list[int] = []
+        for edge in path:
+            for node in (edge.getFromNode(), edge.getToNode()):
+                cid = self._node_to_cluster.get(node.getID())
+                if cid is not None and (not clusters or clusters[-1] != cid):
+                    if cid not in clusters:
+                        clusters.append(cid)
+        connectors_used = tuple(eid for eid in eids if eid in self._connector_edge_set)
+        uses_cycleway = any(
+            edge.allows("bicycle") and not edge.allows("passenger") for edge in path
+        )
+        en_lanes = sum(1 for lane in entry_edge.getLanes() if lane.allows(vclass))
+        ex_lanes = sum(1 for lane in exit_edge.getLanes() if lane.allows(vclass))
+        is_arterial_through = (
+            vclass == "passenger"
+            and en_lanes >= 2
+            and ex_lanes >= 2
+            and not connectors_used
+        )
+        total, mixed, longitudinal, crossing, parallel = self._route_stats(eids)
+        return CandidateRoute(
+            vclass=vclass,
+            entry_edge=entry_edge.getID(),
+            exit_edge=exit_edge.getID(),
+            edges=eids,
+            length_m=total,
+            entry_lanes=en_lanes,
+            clusters_visited=tuple(clusters),
+            connector_edges_used=connectors_used,
+            uses_dedicated_cycleway=uses_cycleway,
+            is_arterial_through=is_arterial_through,
+            mixed_lane_m=mixed,
+            longitudinal_mixed_m=longitudinal,
+            crossing_mixed_m=crossing,
+            parallel_sidepath_mixed_m=parallel,
+        )
+
+    def _bicycle_edge_cost(self, edge: Any, *, dedicated_only: bool) -> float:
+        length = float(edge.getLength())
+        if not edge.allows("passenger"):
+            return length
+        if length < float(self.config.max_mixed_crossing_len_m):
+            return length
+        if dedicated_only:
+            return length * float(self.config.mixed_carriageway_penalty)
+        advanced = {
+            "highway.primary",
+            "highway.secondary",
+            "highway.tertiary",
+            "highway.trunk",
+        }
+        if edge.getType() in advanced or edge.getID() in self._parallel_sidepath_mixed_edges:
+            return length * float(self.config.mixed_carriageway_penalty)
+        return length
+
+    def _discover_sidepath_bicycle_routes(self) -> list[CandidateRoute]:
+        """Discover bicycle routes with an explicit sidepath/carriageway penalty.
+
+        Unlike ``sumolib.net.getShortestPath`` (which minimizes geometric length and
+        therefore prefers a 57.8m mixed connector over a 64.3m parallel cycleway),
+        this search penalizes long mixed edges on main roads / roads with a parallel
+        bike-only sidepath, while still allowing short crossing stubs and genuinely
+        shared residential streets.
+        """
+        policy = str(self.config.cyclist_route_policy).strip().lower()
+        dedicated_only = policy == "dedicated_only"
+        entries, exits = self._get_fringe_edges("bicycle")
+        allowed_edges = [e for e in self._net.getEdges() if e.allows("bicycle")]
+        unsafe = (
+            self._unsafe_narrow_cycleway_connections
+            if self.config.forbid_unsafe_narrow_cycleway_crossings
+            else set()
+        )
+        adjacency: dict[str, list[Any]] = {}
+        for edge in allowed_edges:
+            adjacency[edge.getID()] = [
+                nxt
+                for nxt in edge.getToNode().getOutgoing()
+                if nxt.allows("bicycle")
+                and _has_vclass_connection(edge, nxt, "bicycle")
+                and (edge.getID(), nxt.getID()) not in unsafe
+            ]
+
+        routes: list[CandidateRoute] = []
+        max_crossing = float(self.config.max_mixed_crossing_len_m)
+        for entry in entries:
+            dist: dict[str, float] = {entry.getID(): 0.0}
+            prev: dict[str, str] = {}
+            queue: list[tuple[float, str]] = [(0.0, entry.getID())]
+            while queue:
+                current_cost, current = heapq.heappop(queue)
+                if current_cost > dist.get(current, 1.0e18) + 1.0e-12:
+                    continue
+                for nxt in adjacency.get(current, []):
+                    next_cost = current_cost + self._bicycle_edge_cost(
+                        nxt, dedicated_only=dedicated_only
+                    )
+                    if next_cost + 1.0e-12 < dist.get(nxt.getID(), 1.0e18):
+                        dist[nxt.getID()] = next_cost
+                        prev[nxt.getID()] = current
+                        heapq.heappush(queue, (next_cost, nxt.getID()))
+
+            for exit_edge in exits:
+                if entry == exit_edge or entry.getFromNode() == exit_edge.getToNode():
+                    continue
+                if _base_edge_id(entry.getID()) == _base_edge_id(exit_edge.getID()):
+                    continue
+                if _euclid(
+                    entry.getFromNode().getCoord(), exit_edge.getToNode().getCoord()
+                ) < float(self.config.min_od_separation_m):
+                    continue
+                if exit_edge.getID() not in dist:
+                    continue
+                path_edges: list[Any] = []
+                current_id: str | None = exit_edge.getID()
+                while current_id is not None:
+                    path_edges.append(self._net.getEdge(current_id))
+                    current_id = prev.get(current_id)
+                path_edges.reverse()
+                if len(path_edges) < 3:
+                    continue
+                base_ids = [_base_edge_id(edge.getID()) for edge in path_edges]
+                if len(set(base_ids)) != len(base_ids):
+                    continue
+                if not all(
+                    _has_vclass_connection(a, b, "bicycle")
+                    for a, b in zip(path_edges, path_edges[1:])
+                ):
+                    continue
+                # Post-filter: never keep a long carriageway edge on a main road or
+                # beside a parallel sidepath, even if it was the least-bad path.
+                forbidden = False
+                advanced = {
+                    "highway.primary",
+                    "highway.secondary",
+                    "highway.tertiary",
+                    "highway.trunk",
+                }
+                for edge in path_edges:
+                    if not edge.allows("passenger") or edge.getLength() < max_crossing:
+                        continue
+                    if (
+                        dedicated_only
+                        or edge.getType() in advanced
+                        or edge.getID() in self._parallel_sidepath_mixed_edges
+                    ):
+                        forbidden = True
+                        break
+                if forbidden:
+                    continue
+                candidate = self._build_candidate_route(
+                    entry, exit_edge, path_edges, vclass="bicycle"
+                )
+                if candidate.clusters_visited:
+                    routes.append(candidate)
+        return routes
+
     def _discover_routes(self, vclass: str) -> list[CandidateRoute]:
         """Discover all valid, connected, non-U-turn fringe-to-fringe routes for ``vclass``."""
         entries, exits = self._get_fringe_edges(vclass)
@@ -597,37 +974,9 @@ class RouteGenerator:
                 if not clusters:
                     continue
 
-                eids = tuple(edge.getID() for edge in path)
-                connectors_used = tuple(
-                    eid for eid in eids if eid in self._connector_edge_set
-                )
-                ex_lanes = sum(1 for l in ex.getLanes() if l.allows(vclass))
-                uses_cycleway = any(
-                    edge.allows("bicycle") and not edge.allows("passenger")
-                    for edge in path
-                )
-                is_arterial_through = (
-                    vclass == "passenger"
-                    and en_lanes >= 2
-                    and ex_lanes >= 2
-                    and not connectors_used
-                )
-                total_len = sum(edge.getLength() for edge in path)
-
-                routes.append(
-                    CandidateRoute(
-                        vclass=vclass,
-                        entry_edge=en.getID(),
-                        exit_edge=ex.getID(),
-                        edges=eids,
-                        length_m=total_len,
-                        entry_lanes=en_lanes,
-                        clusters_visited=tuple(clusters),
-                        connector_edges_used=connectors_used,
-                        uses_dedicated_cycleway=uses_cycleway,
-                        is_arterial_through=is_arterial_through,
-                    )
-                )
+                candidate = self._build_candidate_route(en, ex, path, vclass)
+                if candidate.clusters_visited:
+                    routes.append(candidate)
 
         return routes
 
@@ -751,18 +1100,39 @@ class RouteGenerator:
             for r in self._bicycle_routes
             if not r.connector_edges_used and not any(eid in blocked for eid in r.edges)
         ]
-        pool = safe_bike_routes if safe_bike_routes else self._bicycle_routes
+        pool = safe_bike_routes if safe_bike_routes else list(self._bicycle_routes)
+        policy = str(self.config.cyclist_route_policy).strip().lower()
 
-        cycleway_routes = [r for r in pool if r.uses_dedicated_cycleway]
-        mixed_routes = [r for r in pool if not r.uses_dedicated_cycleway]
+        if policy == "dedicated_only":
+            pool = [r for r in pool if r.longitudinal_mixed_m <= 1.0e-9] or pool
+            cycleway_routes = list(pool)
+            mixed_routes: list[CandidateRoute] = []
+        elif policy == "sidepath_aware":
+            # No long carriageway riding beside a parallel bike-only sidepath. Shared
+            # residential streets without a sidepath remain valid mixed-traffic routes.
+            pool = [r for r in pool if r.parallel_sidepath_mixed_m <= 1.0e-9] or pool
+            cycleway_routes = [r for r in pool if r.uses_dedicated_cycleway]
+            mixed_routes = [
+                r
+                for r in pool
+                if not r.uses_dedicated_cycleway
+                and r.parallel_sidepath_mixed_m <= 1.0e-9
+            ]
+        else:  # balanced_legacy (ablation / backward-compatible stress test)
+            cycleway_routes = [r for r in pool if r.uses_dedicated_cycleway]
+            mixed_routes = [r for r in pool if not r.uses_dedicated_cycleway]
 
         entry_usage: dict[str, int] = defaultdict(int)
         selected: list[CandidateRoute] = []
 
         for idx in range(count):
-            # Alternate between dedicated cycleway crossing routes and shared mixed-road routes
+            # Alternate between dedicated cycleway routes and genuinely shared streets.
             if cycleway_routes and mixed_routes:
                 subpool = cycleway_routes if (idx % 2 == 0) else mixed_routes
+            elif cycleway_routes:
+                subpool = cycleway_routes
+            elif mixed_routes:
+                subpool = mixed_routes
             else:
                 subpool = pool
             chosen = self._pick_balanced_route(subpool, entry_usage, rng)
@@ -1011,6 +1381,7 @@ class RouteGenerator:
 
         # Write vehicles sorted by depart time
         vehicles_meta: list[tuple[str, str, float, list[str]]] = []
+        cyclist_route_stats: dict[str, dict[str, float]] = {}
         for vid, role, vtype, depart_t, route in scheduled:
             veh_attrs: dict[str, str] = {
                 "id": vid,
@@ -1028,6 +1399,18 @@ class RouteGenerator:
             veh_el = ET.SubElement(root, "vehicle", veh_attrs)
             ET.SubElement(veh_el, "route", {"edges": " ".join(route.edges)})
             vehicles_meta.append((vid, role, depart_t, list(route.edges)))
+            if role == "cyclist":
+                cyclist_route_stats[vid] = {
+                    "mixed_lane_m": round(float(route.mixed_lane_m), 3),
+                    "mixed_lane_ratio": round(float(route.mixed_lane_ratio), 4),
+                    "longitudinal_mixed_m": round(
+                        float(route.longitudinal_mixed_m), 3
+                    ),
+                    "crossing_mixed_m": round(float(route.crossing_mixed_m), 3),
+                    "parallel_sidepath_mixed_m": round(
+                        float(route.parallel_sidepath_mixed_m), 3
+                    ),
+                }
 
         ET.indent(root, space="    ")
         tree = ET.ElementTree(root)
@@ -1039,6 +1422,7 @@ class RouteGenerator:
             vehicles=vehicles_meta,
             zone_center_xy=self._zone_center_xy,
             connector_edge_ids=list(self._connector_edge_ids),
+            cyclist_route_stats=cyclist_route_stats,
         )
 
 

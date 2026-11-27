@@ -551,6 +551,10 @@ class TestMDPV2Spec(unittest.TestCase):
         cfg_v2 = load_config(REPO_ROOT / "configs" / "env" / "utbm_hard_v2.yaml")
         cfg_v2_unocc = copy.deepcopy(cfg_v2)
         cfg_v2_unocc["observation"]["cyclist_los_occlusion"] = False
+        # This test isolates the v1/v2 observation contract: keep the route pool
+        # identical so only the 53-vs-92 obs semantics vary.
+        for cfg in (cfg_v1, cfg_v2, cfg_v2_unocc):
+            cfg.setdefault("scenario", {})["cyclist_route_policy"] = "balanced_legacy"
         idm = IDMPolicy()
         occ_idm = OccludedIDMPolicy()
 
