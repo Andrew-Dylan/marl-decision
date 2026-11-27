@@ -19,6 +19,7 @@ from marl_decision.baselines.occluded_idm_policy import OccludedIDMPolicy
 from marl_decision.baselines.random_policy import RandomPolicy
 from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
 from marl_decision.utils.config import load_config
+from marl_decision.utils.progress import ProgressBar
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -109,6 +110,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=str,
         default=None,
         help="Optional path to save per-episode and aggregated metrics as JSON.",
+    )
+    parser.add_argument(
+        "--show-episodes",
+        action="store_true",
+        help="Print the full per-episode table instead of a compact single-line progress bar.",
+    )
+    parser.add_argument(
+        "--no-progress",
+        dest="progress",
+        action="store_false",
+        default=True,
+        help="Disable the live progress bar.",
     )
     return parser.parse_args(argv)
 
@@ -234,6 +247,8 @@ def evaluate_baseline(
     checkpoint_path: str | Path | None = None,
     stochastic: bool = False,
     verbose: bool = True,
+    show_episodes: bool = False,
+    show_progress: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run ``episodes`` evaluation rollouts and return per-episode and aggregated metrics."""
     if episodes <= 0:
@@ -282,6 +297,9 @@ def evaluate_baseline(
 
     scenario_cfg = cfg.get("scenario", {})
     num_avs = len(env.possible_agents)
+    interactive_gui = bool(env.gui and env.backend_name == "traci")
+    print_episode_rows = bool(verbose and (show_episodes or interactive_gui))
+    use_progress_bar = bool(verbose and show_progress and not print_episode_rows)
     if verbose:
         print(
             f"=== Baseline Evaluation: policy={policy_name} | scenario={scenario_cfg.get('name', 'unknown')} "
@@ -295,18 +313,30 @@ def evaluate_baseline(
             f"HDVs={scenario_cfg.get('num_hdvs', '?')}, "
             f"depart_window_s={scenario_cfg.get('depart_window_s', 'default')}"
         )
-        print()
-        header = (
-            f"{'Ep':>3s} | {'Seed':>5s} | {'Steps':>5s} | {'TO':>2s} | {'GL':>2s} | {'AVSpwn':>6s} | {'Coll':>4s} | {'CycC':>4s} | "
-            f"{'MinTTC(s)':>9s} | {'TTC<3s(%)':>9s} | {'CycMinTTC(s)':>12s} | {'CycTTC<3s(%)':>12s} | "
-            f"{'AVPass(%)':>9s} | {'CycPass(%)':>10s} | "
-            f"{'AVSpd(m/s)':>10s} | {'StopT(s)':>8s} | {'CycSpd(m/s)':>11s} | {'MaxConnQ':>8s} | {'MeanRet':>8s}"
-        )
-        print(header)
-        print("-" * len(header))
+        if print_episode_rows:
+            print()
+            header = (
+                f"{'Ep':>3s} | {'Seed':>5s} | {'Steps':>5s} | {'TO':>2s} | {'GL':>2s} | {'AVSpwn':>6s} | {'Coll':>4s} | {'CycC':>4s} | "
+                f"{'MinTTC(s)':>9s} | {'TTC<3s(%)':>9s} | {'CycMinTTC(s)':>12s} | {'CycTTC<3s(%)':>12s} | "
+                f"{'AVPass(%)':>9s} | {'CycPass(%)':>10s} | "
+                f"{'AVSpd(m/s)':>10s} | {'StopT(s)':>8s} | {'CycSpd(m/s)':>11s} | {'MaxConnQ':>8s} | {'MeanRet':>8s}"
+            )
+            print(header)
+            print("-" * len(header))
 
     episode_records: list[dict[str, Any]] = []
-    interactive_gui = bool(env.gui and env.backend_name == "traci")
+    bar = ProgressBar(
+        total=episodes,
+        desc=f"Eval {policy_name}/{scenario_cfg.get('name', 'unknown')}",
+        unit="ep",
+        enabled=use_progress_bar,
+        leave=True,
+    )
+    coll_eps = 0
+    cyc_coll_eps = 0
+    gl_eps = 0
+    av_pass_sum = 0.0
+    cyc_pass_sum = 0.0
     try:
         if verbose and interactive_gui and wait_start:
             print("[GUI] Opened paused (--wait-start): zoom/pan in SUMO-GUI, then click Play to start.")
@@ -358,7 +388,16 @@ def evaluate_baseline(
             record["mean_inference_ms"] = mean_infer_ms
             episode_records.append(record)
 
-            if verbose:
+            if record.get("collision_occurred", False):
+                coll_eps += 1
+            if record.get("cyclist_collision_occurred", False):
+                cyc_coll_eps += 1
+            if record.get("gridlock", False):
+                gl_eps += 1
+            av_pass_sum += 100.0 * float(record["av_passing_rate"])
+            cyc_pass_sum += 100.0 * float(record["cyclist_passing_rate"])
+
+            if print_episode_rows:
                 av_spwn_str = f"{av_spawned_count}/{num_avs}"
                 to_str = "Y" if record.get("av_timeout", False) else "N"
                 gl_str = "Y" if record.get("gridlock", False) else "N"
@@ -377,6 +416,15 @@ def evaluate_baseline(
                     f"{int(record['max_connector_queue']):8d} | "
                     f"{mean_av_ret:8.2f}"
                 )
+            elif use_progress_bar:
+                done_n = ep_idx + 1
+                bar.update(
+                    1,
+                    postfix=(
+                        f"Coll={coll_eps} CycC={cyc_coll_eps} GL={gl_eps} "
+                        f"AVPass={av_pass_sum / done_n:.1f}% CycPass={cyc_pass_sum / done_n:.1f}%"
+                    ),
+                )
 
             if keep_open and interactive_gui and ep_idx < episodes - 1:
                 try:
@@ -390,6 +438,7 @@ def evaluate_baseline(
             except (EOFError, KeyboardInterrupt):
                 pass
     finally:
+        bar.close()
         env.close()
 
     summary = aggregate_metrics(episode_records)
@@ -607,6 +656,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         checkpoint_path=args.checkpoint,
         stochastic=args.stochastic,
         verbose=True,
+        show_episodes=args.show_episodes,
+        show_progress=args.progress,
     )
 
     if args.output_json:

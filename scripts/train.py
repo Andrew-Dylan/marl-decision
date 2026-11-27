@@ -20,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
 from marl_decision.algos import AlgoConfig, MAPPOTrainer
 from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
 from marl_decision.utils.config import load_config
+from marl_decision.utils.progress import ProgressBar
 from scripts.run_baseline import evaluate_baseline
 
 
@@ -54,6 +55,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--eval-episodes", type=int, default=None)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument(
+        "--log-lines",
+        action="store_true",
+        help="Print one log line per PPO update instead of a single-line progress bar.",
+    )
+    parser.add_argument(
+        "--no-progress",
+        dest="progress",
+        action="store_false",
+        default=True,
+        help="Disable the live progress bar.",
+    )
     return parser.parse_args(argv)
 
 
@@ -129,6 +142,17 @@ def train(argv: Sequence[str] | None = None) -> Path:
     metrics_path = run_dir / "metrics.jsonl"
     best_eval_score = -float("inf")
 
+    use_progress = bool(args.progress and not args.log_lines)
+    bar = ProgressBar(
+        total=max(algo_cfg.total_timesteps, 1),
+        desc=f"Train {algo_cfg.algo}/{scenario_name}",
+        unit="step",
+        enabled=use_progress,
+        leave=True,
+    )
+    if trainer.total_env_steps > 0 and use_progress:
+        bar.set_current(trainer.total_env_steps)
+
     try:
         t_start = time.perf_counter()
         while trainer.total_env_steps < algo_cfg.total_timesteps:
@@ -176,6 +200,22 @@ def train(argv: Sequence[str] | None = None) -> Path:
             ):
                 trainer.save_checkpoint(latest_ckpt, extra={"metrics": log_row})
 
+            if args.log_lines:
+                print(
+                    f"[upd {trainer.update_count:4d} | steps {trainer.total_env_steps:7d}/{algo_cfg.total_timesteps}] "
+                    f"fps={log_row['rollout_fps']:.0f} pg={stats['policy_loss']:.4f} vf={stats['value_loss']:.4f} "
+                    f"ent={stats['entropy']:.3f} kl={stats['approx_kl']:.4f} rew={stats['mean_step_reward']:.4f}"
+                )
+            elif use_progress:
+                bar.set_current(
+                    trainer.total_env_steps,
+                    postfix=(
+                        f"upd={trainer.update_count} pg={stats['policy_loss']:.3f} "
+                        f"vf={stats['value_loss']:.3f} ent={stats['entropy']:.2f} "
+                        f"kl={stats['approx_kl']:.4f} rew={stats['mean_step_reward']:.3f}"
+                    ),
+                )
+
             if (
                 algo_cfg.eval_episodes > 0
                 and trainer.update_count % max(1, algo_cfg.eval_interval_updates) == 0
@@ -222,20 +262,25 @@ def train(argv: Sequence[str] | None = None) -> Path:
                         control_mode="rl",
                         gui=False,
                     )
+                eval_msg = (
+                    f"[eval @ {trainer.total_env_steps}/{algo_cfg.total_timesteps}] "
+                    f"AVPass={eval_summary['av_passing_rate_pct']['mean']:.1f}% "
+                    f"Coll={eval_summary['collision_rate_pct']['mean']:.1f}% "
+                    f"Ret={eval_score:.2f}"
+                )
+                if use_progress:
+                    bar.write(eval_msg)
+                else:
+                    print(eval_msg)
 
             with metrics_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(log_row, ensure_ascii=False) + "\n")
-
-            print(
-                f"[upd {trainer.update_count:4d} | steps {trainer.total_env_steps:7d}/{algo_cfg.total_timesteps}] "
-                f"fps={log_row['rollout_fps']:.0f} pg={stats['policy_loss']:.4f} vf={stats['value_loss']:.4f} "
-                f"ent={stats['entropy']:.3f} kl={stats['approx_kl']:.4f} rew={stats['mean_step_reward']:.4f}"
-            )
 
         trainer.save_checkpoint(latest_ckpt)
         if not best_ckpt.exists():
             trainer.save_checkpoint(best_ckpt)
     finally:
+        bar.close()
         env.close()
         if writer is not None:
             writer.close()

@@ -26,6 +26,7 @@ from marl_decision.envs.visibility import (
     get_polar_region_masks,
 )
 from marl_decision.utils.config import load_config
+from marl_decision.utils.progress import ProgressBar
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -53,12 +54,22 @@ def collect_split_trajectories(
     preset_specs: list[tuple[str, Path, list[int]]],
     *,
     backend: str = "libsumo",
+    split_name: str = "split",
+    show_progress: bool = True,
 ) -> tuple[list[AgentTrajectory], dict[str, Any]]:
     """Roll out episodes sequentially (libsumo singleton) and collect 92d obs + 24d/18d belief + 3s occluded hazard."""
     idm = IDMPolicy()
     trajs: list[AgentTrajectory] = []
     t0 = time.perf_counter()
     total_episodes = 0
+    expected_episodes = sum(len(seeds) for _, _, seeds in preset_specs)
+    bar = ProgressBar(
+        total=max(expected_episodes, 1),
+        desc=f"Collect {split_name}",
+        unit="ep",
+        enabled=show_progress,
+        leave=True,
+    )
 
     for preset_name, cfg_path, seeds in preset_specs:
         cfg = load_config(cfg_path)
@@ -209,8 +220,13 @@ def collect_split_trajectories(
                             reappear_vis_le_3s=vis3_arr,
                         )
                     )
+                bar.update(1, postfix=f"{preset_name} trajs={len(trajs)}")
+        except BaseException:
+            bar.close()
+            raise
         finally:
             env.close()
+    bar.close()
 
     total_steps = sum(tr.obs_seq.shape[0] for tr in trajs)
     stats = {
@@ -608,6 +624,7 @@ def _train_and_eval_ablation(
     lr: float,
     seed: int,
     device: str = "cpu",
+    show_progress: bool = True,
 ) -> dict[str, Any]:
     _set_seed(seed)
     dev = torch.device(device)
@@ -641,25 +658,40 @@ def _train_and_eval_ablation(
     n_train = len(ds_train)
     rng = np.random.default_rng(seed)
     t0 = time.perf_counter()
+    bar = ProgressBar(
+        total=max(epochs, 1),
+        desc=f"{ds_train.grid_dim}d {name}",
+        unit="epoch",
+        enabled=show_progress,
+        leave=False,
+    )
 
-    for _ep in range(epochs):
-        model.train()
-        perm = rng.permutation(n_train)
-        for start in range(0, n_train, batch_size):
-            idx = perm[start : min(n_train, start + batch_size)]
-            xb, yb, yh = ds_train.gather_batch(idx)
-            xb, yb, yh = xb.to(dev), yb.to(dev), yh.to(dev)
-            optimizer.zero_grad()
-            _, b_logits, h_logit = model(xb)
-            loss_h = h_crit(h_logit, yh)
-            if is_no_belief:
-                loss = loss_h
-            else:
-                loss = b_crit(b_logits, yb) + loss_h
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(train_params, 2.0)
-            optimizer.step()
-        scheduler.step()
+    try:
+        for _ep in range(epochs):
+            model.train()
+            perm = rng.permutation(n_train)
+            loss_sum = 0.0
+            n_batches = 0
+            for start in range(0, n_train, batch_size):
+                idx = perm[start : min(n_train, start + batch_size)]
+                xb, yb, yh = ds_train.gather_batch(idx)
+                xb, yb, yh = xb.to(dev), yb.to(dev), yh.to(dev)
+                optimizer.zero_grad()
+                _, b_logits, h_logit = model(xb)
+                loss_h = h_crit(h_logit, yh)
+                if is_no_belief:
+                    loss = loss_h
+                else:
+                    loss = b_crit(b_logits, yb) + loss_h
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(train_params, 2.0)
+                optimizer.step()
+                loss_sum += float(loss.item())
+                n_batches += 1
+            scheduler.step()
+            bar.update(1, postfix=f"loss={loss_sum / max(n_batches, 1):.4f}")
+    finally:
+        bar.close(clear=True)
 
     train_s = time.perf_counter() - t0
 
@@ -808,6 +840,7 @@ def main() -> None:
     parser.add_argument("--med-cal", type=int, default=20)
     parser.add_argument("--med-test", type=int, default=20)
     parser.add_argument("--backend", default="libsumo", choices=("libsumo", "traci"))
+    parser.add_argument("--no-progress", dest="progress", action="store_false", default=True)
     args = parser.parse_args()
 
     torch.set_num_threads(max(1, int(args.threads)))
@@ -831,9 +864,15 @@ def main() -> None:
     ]
 
     print("Collecting episode-disjoint trajectories (Train / Cal / Test) for both 24d and 18d grids...")
-    tr_trajs, tr_stats = collect_split_trajectories(train_specs, backend=args.backend)
-    cal_trajs, cal_stats = collect_split_trajectories(cal_specs, backend=args.backend)
-    te_trajs, te_stats = collect_split_trajectories(test_specs, backend=args.backend)
+    tr_trajs, tr_stats = collect_split_trajectories(
+        train_specs, backend=args.backend, split_name="train", show_progress=args.progress
+    )
+    cal_trajs, cal_stats = collect_split_trajectories(
+        cal_specs, backend=args.backend, split_name="cal", show_progress=args.progress
+    )
+    te_trajs, te_stats = collect_split_trajectories(
+        test_specs, backend=args.backend, split_name="test", show_progress=args.progress
+    )
     print("Dataset stats:", {"train": tr_stats, "cal": cal_stats, "test": te_stats})
 
     grid_reports: dict[str, Any] = {}
@@ -864,6 +903,7 @@ def main() -> None:
                 lr=args.lr,
                 seed=args.seed,
                 device=args.device,
+                show_progress=args.progress,
             )
             m_results.append(res)
             sb = res["spatial_belief"]

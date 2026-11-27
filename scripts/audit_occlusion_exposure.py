@@ -28,6 +28,7 @@ from marl_decision.envs.visibility import (
     polar_sector_and_ring,
 )
 from marl_decision.utils.config import load_config
+from marl_decision.utils.progress import ProgressBar
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -101,6 +102,7 @@ def _run_suite(
     seed_start: int = 0,
     backend: str = "libsumo",
     compute_sensitivity: bool = False,
+    show_progress: bool = True,
 ) -> dict[str, Any]:
     cfg = load_config(cfg_path)
     control_mode = policy_kind if policy_kind in ("idm", "occluded_idm") else "rl"
@@ -169,6 +171,13 @@ def _run_suite(
     eps_with_risk_occ = 0
 
     t0 = time.perf_counter()
+    bar = ProgressBar(
+        total=num_episodes,
+        desc=f"G1 {preset_name}/{policy_kind}",
+        unit="ep",
+        enabled=show_progress,
+        leave=False,
+    )
     try:
         for ep_idx in range(num_episodes):
             seed = seed_start + ep_idx
@@ -433,7 +442,16 @@ def _run_suite(
             ep_nv2_risk_counts.append(float(nv2_ep))
             ep_nv3a_risk_counts.append(float(nv3a_ep))
             ep_nv3b_risk_counts.append(float(nv3b_ep))
+            done_n = ep_idx + 1
+            coll_so_far = sum(1 for c in ep_collisions if c > 0)
+            bar.update(
+                1,
+                postfix=(
+                    f"coll={coll_so_far} risk_occ={len(all_risk_events) / done_n:.2f}/ep"
+                ),
+            )
     finally:
+        bar.close(clear=True)
         env.close()
 
     elapsed_s = time.perf_counter() - t0
@@ -560,6 +578,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Gate G1 100-seed calibrated LOS occlusion audit.")
     parser.add_argument("--episodes", type=int, default=100, help="Seeds per tier x policy (default: 100).")
     parser.add_argument("--backend", default="libsumo", choices=("libsumo", "traci"))
+    parser.add_argument("--no-progress", dest="progress", action="store_false", default=True)
     args = parser.parse_args()
 
     tiers = [
@@ -580,6 +599,7 @@ def main() -> None:
                 seed_start=0,
                 backend=args.backend,
                 compute_sensitivity=(preset_name == "utbm_hard_v2" and policy_kind == "idm"),
+                show_progress=args.progress,
             )
             results.append(res)
             ro = res["exposure"]["risk_weighted_occ_events_per_ep"]

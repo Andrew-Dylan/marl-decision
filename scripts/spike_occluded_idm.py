@@ -16,6 +16,7 @@ from marl_decision.baselines.idm_policy import IDMPolicy
 from marl_decision.baselines.occluded_idm_policy import OccludedIDMPolicy
 from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
 from marl_decision.utils.config import load_config
+from marl_decision.utils.progress import ProgressBar
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -100,6 +101,7 @@ def _eval_mode(
     episodes: int,
     seed_start: int = 0,
     backend: str = "libsumo",
+    show_progress: bool = True,
 ) -> dict[str, Any]:
     control_mode = mode if mode in ("idm", "occluded_idm") else "rl"
     env = AVCyclistParallelEnv(
@@ -127,6 +129,13 @@ def _eval_mode(
     blind_steps_per_ep: list[float] = []
 
     t0 = time.perf_counter()
+    bar = ProgressBar(
+        total=episodes,
+        desc=f"Spike {label}",
+        unit="ep",
+        enabled=show_progress,
+        leave=False,
+    )
     try:
         for i in range(episodes):
             seed = seed_start + i
@@ -155,7 +164,17 @@ def _eval_mode(
             blind_steps_per_ep.append(float(env._occluded_idm_blind_substeps))
             if math.isfinite(m.av_cyclist_min_ttc):
                 min_cttc.append(float(m.av_cyclist_min_ttc))
+            done_n = i + 1
+            coll_so_far = sum(1 for c in colls if c > 0)
+            bar.update(
+                1,
+                postfix=(
+                    f"coll={coll_so_far} AVPass={sum(av_pass) / done_n:.1f}% "
+                    f"blind={sum(blind_steps_per_ep) / done_n:.1f}/ep"
+                ),
+            )
     finally:
+        bar.close(clear=True)
         env.close()
 
     return {
@@ -183,13 +202,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Occluded-IDM 100-seed spike vs Oracle-IDM & Naive heuristic.")
     parser.add_argument("--episodes", type=int, default=100)
     parser.add_argument("--backend", default="libsumo", choices=("libsumo", "traci"))
+    parser.add_argument("--no-progress", dest="progress", action="store_false", default=True)
     args = parser.parse_args()
 
     runs: list[dict[str, Any]] = []
     for preset in ("utbm_easy_v2", "utbm_medium_v2", "utbm_hard_v2"):
         cfg = load_config(REPO_ROOT / f"configs/env/{preset}.yaml")
         for label, mode in (("Oracle-IDM", "idm"), ("Occluded-IDM", "occluded_idm")):
-            res = _eval_mode(f"{preset}/{label}", cfg, mode=mode, episodes=args.episodes, backend=args.backend)
+            res = _eval_mode(
+                f"{preset}/{label}",
+                cfg,
+                mode=mode,
+                episodes=args.episodes,
+                backend=args.backend,
+                show_progress=args.progress,
+            )
             runs.append(res)
             print(
                 f"[{res['label']} ({args.episodes}ep)] coll={res['collision_ep_pct']}%, "
@@ -204,13 +231,21 @@ def main() -> None:
     cfg_hard = load_config(REPO_ROOT / "configs/env/utbm_hard_v2.yaml")
     cfg_hard_oracle = copy.deepcopy(cfg_hard)
     cfg_hard_oracle["observation"]["cyclist_los_occlusion"] = False
-    oracle_20 = _eval_mode("utbm_hard_v2/Oracle-IDM-20", cfg_hard, mode="idm", episodes=20, backend=args.backend)
+    oracle_20 = _eval_mode(
+        "utbm_hard_v2/Oracle-IDM-20",
+        cfg_hard,
+        mode="idm",
+        episodes=20,
+        backend=args.backend,
+        show_progress=args.progress,
+    )
     occ_sanity_20 = _eval_mode(
         "utbm_hard_v2/Occluded-IDM-OracleSanity-20",
         cfg_hard_oracle,
         mode="occluded_idm",
         episodes=20,
         backend=args.backend,
+        show_progress=args.progress,
     )
     naive_30 = _eval_mode(
         "utbm_hard_v2/Naive-Obs-Discrete-IDM-30",
@@ -218,6 +253,7 @@ def main() -> None:
         mode="naive_rl",
         episodes=30,
         backend=args.backend,
+        show_progress=args.progress,
     )
     print(
         f"[OracleSanity 20ep] diff_avpass={abs(oracle_20['av_passing_rate_pct']['mean'] - occ_sanity_20['av_passing_rate_pct']['mean']):.4f}%, "
