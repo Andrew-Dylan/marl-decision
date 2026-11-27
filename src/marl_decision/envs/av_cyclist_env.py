@@ -58,6 +58,11 @@ class AVCyclistParallelEnv(ParallelEnv):
     RED_LIGHT_BRAKE_DECEL: float = 3.0
     RED_LIGHT_STOP_MARGIN_M: float = 1.5
     LANE_CHANGE_DURATION_S: float = 2.0
+    # A network is flagged as gridlocked when all remaining vehicles stay below
+    # this speed for at least GRIDLOCK_STALL_S seconds (normal TLS red stops are
+    # <=42 s, so 60 s avoids flagging ordinary red-light queues).
+    MOVING_SPEED_THRESHOLD: float = 0.1
+    GRIDLOCK_STALL_S: float = 60.0
 
     def __init__(
         self,
@@ -225,11 +230,14 @@ class AVCyclistParallelEnv(ParallelEnv):
         self._finished_cyclists: set[str] = set()
         self._removed_vehicles: set[str] = set()
         self._last_snapshot: SimSnapshot | None = None
+        self._last_movement_sim_time: float = -1.0
+        self._gridlock: bool = False
         self._metrics_tracker = MetricsTracker(
             ttc_threshold=self.reward_config.ttc_threshold,
             cyclist_vclass=self.obs_config.cyclist_vclass,
             ttc_horizon=self.obs_config.ttc_horizon,
             ttc_margin=self.obs_config.ttc_margin,
+            step_length=self.sim_step_length,
         )
         self._last_episode_metrics: EpisodeMetrics | None = None
 
@@ -723,30 +731,78 @@ class AVCyclistParallelEnv(ParallelEnv):
             return bool(self._expected_cyclists - self._finished_cyclists)
         return True
 
+    def _update_motion_tracker(self, snap: SimSnapshot) -> None:
+        """Track the most recent simulation time at which any vehicle was moving.
+
+        Used together with :meth:`_is_gridlocked` to distinguish a genuine
+        network gridlock (all remaining vehicles immobile for >=60 s) from a
+        normal TLS red-light queue (<=42 s).
+        """
+        if not snap.vehicles:
+            return
+        if any(
+            float(veh.speed) >= self.MOVING_SPEED_THRESHOLD
+            for veh in snap.vehicles.values()
+        ):
+            self._last_movement_sim_time = float(snap.sim_time)
+        elif self._last_movement_sim_time < 0.0:
+            # First snapshot with vehicles but nothing moving yet (e.g. all
+            # vehicles spawn behind a red light): anchor the stall timer here.
+            self._last_movement_sim_time = float(snap.sim_time)
+
+    def _is_gridlocked(
+        self, sim_time: float, snap: SimSnapshot | None = None
+    ) -> bool:
+        """Return True if vehicles remain but nothing moved for GRIDLOCK_STALL_S."""
+        current = self._last_snapshot if snap is None else snap
+        if current is None or not current.vehicles:
+            return False
+        if self._last_movement_sim_time < 0.0:
+            return False
+        return (float(sim_time) - self._last_movement_sim_time) >= self.GRIDLOCK_STALL_S
+
     def drain_remaining_cyclists(
         self, max_extra_steps: int | None = None
     ) -> EpisodeMetrics:
         """Advance SUMO in 0.1s substeps after episode end so remaining cyclists finish.
 
-        Designed for unbiased evaluation reporting (e.g. ``scripts/run_baseline.py``) without
-        altering PettingZoo RL training termination semantics. Updates ONLY cyclist arrival
-        and cyclist speed statistics on ``self._metrics_tracker`` so AV safety/efficiency
-        metrics (``av_active_substeps``, ``ttc_risk_rate``, ``min_ttc``, ``total_collisions``,
-        ``cyclist_collisions``, ``av_passing_rate``, ``av_mean_speed``, ``max_connector_queue``)
-        remain completely unaffected.
+        Designed for unbiased cyclist reporting (e.g. ``scripts/run_baseline.py``) without
+        altering PettingZoo RL training termination semantics. Uses a safety cap of ``3000``
+        0.1s substeps (300 s) when ``max_extra_steps`` is None, exiting immediately once no
+        active/pending cyclists remain, and sets ``cyclist_drain_censored`` if any cyclists
+        are still unfinished at cap exhaustion. Any leftover RL AVs are handed back to SUMO
+        ``baseline_speed_mode`` (31) before stepping, and collisions during drain are
+        forwarded cleanly to ``MetricsTracker`` without touching AV TTC/speed/queue stats.
         """
         if not self._backend.is_running:
             return self.get_episode_metrics()
 
         conn = self._backend.conn
         if max_extra_steps is None:
-            target_total_substeps = self.max_steps * self.action_repeat + 150
-            current_substeps = self._step_count * self.action_repeat + self._drained_substeps
-            extra_budget = max(0, target_total_substeps - current_substeps)
+            extra_budget = 3000
         else:
             extra_budget = max(0, int(max_extra_steps))
 
+        now = float(self._last_snapshot.sim_time) if self._last_snapshot is not None else 0.0
+        already_gridlocked = self._is_gridlocked(now)
         if extra_budget <= 0 or not self._has_remaining_cyclists(conn, self._last_snapshot):
+            censored = self._has_remaining_cyclists(conn, self._last_snapshot)
+            self._gridlock = bool(self._gridlock or already_gridlocked)
+            self._metrics_tracker.set_episode_flags(
+                cyclist_drain_censored=censored, gridlock=already_gridlocked
+            )
+            ep_metrics = self._metrics_tracker.compute()
+            self._last_episode_metrics = ep_metrics
+            return ep_metrics
+
+        # If the link is already fully stalled (>= 60 s without any moving vehicle),
+        # do not waste the full 3000-substep budget: flag the trailer and exit.
+        if already_gridlocked:
+            self._gridlock = True
+            censored = self._has_remaining_cyclists(conn, self._last_snapshot)
+            self._metrics_tracker.set_episode_flags(
+                cyclist_drain_censored=censored, gridlock=True
+            )
             ep_metrics = self._metrics_tracker.compute()
             self._last_episode_metrics = ep_metrics
             return ep_metrics
@@ -783,6 +839,10 @@ class AVCyclistParallelEnv(ParallelEnv):
             )
             self._last_snapshot = snap
             self._record_cyclist_lifecycle(snap)
+            self._update_motion_tracker(snap)
+            if self._is_gridlocked(snap.sim_time):
+                self._gridlock = True
+                break
 
             if self.collision_action == "warn" and snap.collisions:
                 drain_collided: set[str] = set()
@@ -808,7 +868,7 @@ class AVCyclistParallelEnv(ParallelEnv):
             drain_snap = SimSnapshot(
                 sim_time=snap.sim_time,
                 vehicles=cyc_vehicles,
-                collisions=(),
+                collisions=snap.collisions,
                 departed_ids=cyc_departed,
                 arrived_ids=cyc_arrived,
                 av_ids=(),
@@ -817,6 +877,13 @@ class AVCyclistParallelEnv(ParallelEnv):
             )
             self._metrics_tracker.update(drain_snap)
 
+        censored = self._has_remaining_cyclists(conn, self._last_snapshot)
+        now = float(self._last_snapshot.sim_time) if self._last_snapshot is not None else 0.0
+        gridlock = bool(self._gridlock or self._is_gridlocked(now))
+        self._gridlock = gridlock
+        self._metrics_tracker.set_episode_flags(
+            cyclist_drain_censored=censored, gridlock=gridlock
+        )
         ep_metrics = self._metrics_tracker.compute()
         self._last_episode_metrics = ep_metrics
         return ep_metrics
@@ -863,6 +930,8 @@ class AVCyclistParallelEnv(ParallelEnv):
         self._finished_cyclists = set()
         self._removed_vehicles = set()
         self._last_episode_metrics = None
+        self._last_movement_sim_time = -1.0
+        self._gridlock = False
         self.reward_calculator.reset()
 
         route_file_arg: str | None = None
@@ -917,6 +986,7 @@ class AVCyclistParallelEnv(ParallelEnv):
         )
         self._metrics_tracker.update(initial_snap)
         self._record_cyclist_lifecycle(initial_snap)
+        self._update_motion_tracker(initial_snap)
         if self.collision_action == "warn" and initial_snap.collisions:
             init_collided: set[str] = set()
             for col in initial_snap.collisions:
@@ -1005,6 +1075,7 @@ class AVCyclistParallelEnv(ParallelEnv):
             )
             self._metrics_tracker.update(snap)
             self._record_cyclist_lifecycle(snap)
+            self._update_motion_tracker(snap)
             substeps.append(snap)
 
             for aid in step_agents:
@@ -1078,6 +1149,12 @@ class AVCyclistParallelEnv(ParallelEnv):
         ]
 
         if not self.agents:
+            av_timeout = bool(time_limit_reached and any(truncations.values()))
+            gridlock = bool(self._gridlock or self._is_gridlocked(final_snap.sim_time))
+            self._gridlock = gridlock
+            self._metrics_tracker.set_episode_flags(
+                av_timeout=av_timeout, gridlock=gridlock
+            )
             ep_metrics = self._metrics_tracker.compute()
             self._last_episode_metrics = ep_metrics
             ep_metrics_dict = ep_metrics.to_dict()

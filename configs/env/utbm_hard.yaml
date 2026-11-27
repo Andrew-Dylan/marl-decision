@@ -1,4 +1,4 @@
-# Hard mode (adapted from Feng et al., ESWA 2026)
+# Hard mode (total volume 3x; mixed fleet ~31% AV, 17% cyclist, 53% HDV; unified 28s window & 600-step horizon)
 inherits: base.yaml
 
 scenario:
@@ -6,6 +6,6 @@ scenario:
   num_avs: 11
   num_cyclists: 6
   num_hdvs: 19
-  depart_window_s: 28.0     # Staggered departure window (1.29 veh/s arrival density)
-  max_steps: 500            # 100s max at 5 Hz (absorbs 28s depart window + 42s TLS red phase)
+  depart_window_s: 28.0     # Unified departure window (36/28 = 1.29 veh/s, 3x density)
+  max_steps: 600            # 120s max at 5 Hz (unified horizon across Easy/Medium/Hard)
   cyclist_behavior: mixed

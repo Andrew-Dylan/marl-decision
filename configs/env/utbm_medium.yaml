@@ -1,4 +1,4 @@
-# Medium mode (adapted from Feng et al., ESWA 2026)
+# Medium mode (total volume 2x; mixed fleet ~29% AV, 17% cyclist, 54% HDV; unified 28s window & 600-step horizon)
 inherits: base.yaml
 
 scenario:
@@ -6,6 +6,6 @@ scenario:
   num_avs: 7
   num_cyclists: 4
   num_hdvs: 13
-  depart_window_s: 24.0     # Staggered departure window (1.00 veh/s arrival density)
-  max_steps: 450            # 90s max at 5 Hz (absorbs 24s depart window + 42s TLS red phase)
+  depart_window_s: 28.0     # Unified departure window (24/28 = 0.86 veh/s, 2x density)
+  max_steps: 600            # 120s max at 5 Hz (unified horizon across Easy/Medium/Hard)
   cyclist_behavior: mixed

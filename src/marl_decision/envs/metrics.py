@@ -23,6 +23,7 @@ class EpisodeMetrics:
     cyclist_passing_rate: float = 0.0
     av_mean_speed: float = 0.0
     cyclist_mean_speed: float = 0.0
+    av_mean_stop_time: float = 0.0
     total_substeps: int = 0
     av_active_substeps: int = 0
     ttc_risk_rate: float = 0.0
@@ -32,6 +33,9 @@ class EpisodeMetrics:
     av_cyclist_ttc_risk_rate: float = 0.0
     collision_occurred: bool = False
     cyclist_collision_occurred: bool = False
+    av_timeout: bool = False
+    cyclist_drain_censored: bool = False
+    gridlock: bool = False
     av_spawned: int = 0
     av_arrived_safely: int = 0
     cyclist_spawned: int = 0
@@ -63,11 +67,15 @@ class MetricsTracker:
         connector_edge_ids: Sequence[str] | None = None,
         ttc_horizon: float = 5.0,
         ttc_margin: float = 0.30,
+        step_length: float = 0.1,
+        stop_speed_threshold: float = 0.1,
     ) -> None:
         self.ttc_threshold = float(ttc_threshold)
         self.cyclist_vclass = str(cyclist_vclass)
         self.ttc_horizon = max(float(ttc_horizon), self.ttc_threshold)
         self.ttc_margin = max(0.0, float(ttc_margin))
+        self.step_length = max(0.0, float(step_length))
+        self.stop_speed_threshold = max(0.0, float(stop_speed_threshold))
         self.connector_edge_ids: tuple[str, ...] = tuple(str(e) for e in (connector_edge_ids or ()))
         self.reset()
 
@@ -107,11 +115,31 @@ class MetricsTracker:
 
         self._av_speed_sum: float = 0.0
         self._av_speed_samples: int = 0
+        self._av_stop_substeps: int = 0
         self._cyclist_speed_sum: float = 0.0
         self._cyclist_speed_samples: int = 0
 
+        self._av_timeout: bool = False
+        self._cyclist_drain_censored: bool = False
+        self._gridlock: bool = False
+
         self._max_connector_queue: int = 0
         self._connector_edge_max: dict[str, int] = {e: 0 for e in self.connector_edge_ids}
+
+    def set_episode_flags(
+        self,
+        *,
+        av_timeout: bool | None = None,
+        cyclist_drain_censored: bool | None = None,
+        gridlock: bool | None = None,
+    ) -> None:
+        """Record episode-level timeout, drain-censoring, or gridlock flags."""
+        if av_timeout is not None:
+            self._av_timeout = bool(av_timeout)
+        if cyclist_drain_censored is not None:
+            self._cyclist_drain_censored = bool(cyclist_drain_censored)
+        if gridlock is not None:
+            self._gridlock = bool(gridlock)
 
     def update(self, snapshot: SimSnapshot) -> None:
         """Ingest one 0.1s physics sub-step snapshot."""
@@ -125,6 +153,8 @@ class MetricsTracker:
                 self._spawned_av_ids.add(vid)
                 self._av_speed_sum += float(veh.speed)
                 self._av_speed_samples += 1
+                if float(veh.speed) < self.stop_speed_threshold:
+                    self._av_stop_substeps += 1
             if veh.vclass == self.cyclist_vclass:
                 self._known_cyclist_ids.add(vid)
                 self._spawned_cyclist_ids.add(vid)
@@ -274,6 +304,11 @@ class MetricsTracker:
         av_mean_speed = (
             self._av_speed_sum / self._av_speed_samples if self._av_speed_samples > 0 else 0.0
         )
+        av_mean_stop_time = (
+            (self._av_stop_substeps * self.step_length) / float(len(self._spawned_av_ids))
+            if self._spawned_av_ids
+            else 0.0
+        )
         cyclist_mean_speed = (
             self._cyclist_speed_sum / self._cyclist_speed_samples
             if self._cyclist_speed_samples > 0
@@ -299,6 +334,7 @@ class MetricsTracker:
             cyclist_passing_rate=cyclist_passing_rate,
             av_mean_speed=av_mean_speed,
             cyclist_mean_speed=cyclist_mean_speed,
+            av_mean_stop_time=av_mean_stop_time,
             total_substeps=self._total_substeps,
             av_active_substeps=self._av_active_substeps,
             ttc_risk_rate=ttc_risk_rate,
@@ -308,6 +344,9 @@ class MetricsTracker:
             av_cyclist_ttc_risk_rate=av_cyclist_ttc_risk_rate,
             collision_occurred=self._total_collisions > 0,
             cyclist_collision_occurred=self._cyclist_collisions > 0,
+            av_timeout=self._av_timeout,
+            cyclist_drain_censored=self._cyclist_drain_censored,
+            gridlock=self._gridlock,
             av_spawned=len(self._spawned_av_ids),
             av_arrived_safely=len(safe_av_arrivals),
             cyclist_spawned=len(self._spawned_cyclist_ids),

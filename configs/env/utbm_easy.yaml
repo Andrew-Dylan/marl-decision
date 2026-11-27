@@ -1,4 +1,4 @@
-# Easy mode (adapted from Feng et al., ESWA 2026)
+# Easy mode (total volume 1x; mixed fleet ~33% AV, 17% cyclist, 50% HDV; unified 28s window & 600-step horizon)
 inherits: base.yaml
 
 scenario:
@@ -6,6 +6,6 @@ scenario:
   num_avs: 4
   num_cyclists: 2
   num_hdvs: 6
-  depart_window_s: 24.0     # Staggered departure window (0.50 veh/s arrival density)
-  max_steps: 450            # 90s max at 5 Hz (absorbs 24s depart window + 42s TLS red phase; ends early when AVs arrive)
+  depart_window_s: 28.0     # Unified departure window (12/28 = 0.43 veh/s, 1x density)
+  max_steps: 600            # 120s max at 5 Hz (unified horizon across Easy/Medium/Hard)
   cyclist_behavior: normal  # conservative | normal | aggressive | mixed

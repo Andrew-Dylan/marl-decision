@@ -14,7 +14,7 @@
 | `04` | [相关文献及研究空白](04_literature_and_gaps.md) | Feng et al. (ESWA 2026) 深度拆解、基础方法溯源与 4 项关键 Research Gaps | 已初填待审 |
 | `05` | [数据集、数据来源及预处理方式](05_datasets_and_preprocessing.md) | Belfort OSM / `Track_1`、坐标锁裁剪、`contPos="0"` 几何修复、防溢流错峰发车 | 已初填待审 |
 | `06` | [待开展的实验及具体实验设计](06_planned_experiments.md) | 主对比、消融实验、课程学习与跨路口零样本泛化、Unity VR 人机实验矩阵 | 已初填待审 |
-| `07` | [已完成的实验、实验配置及结果路径](07_completed_experiments.md) | Phase 1 路网裁剪、50/100 种子 IDM 碰撞审计、20 回合三档基线与 15 项单测记录 | 已初填待审 |
+| `07` | [已完成的实验、实验配置及结果路径](07_completed_experiments.md) | Phase 1 路网裁剪、50/100 种子 IDM 碰撞审计、100 回合三档 IDM + 20 回合/档 Random 基线与 15 项单测记录 | 已初填待审 |
 | `08` | [初步实验结果、现象及结果分析](08_preliminary_results_and_analysis.md) | 假碰撞清零对比、Easy/Medium/Hard 单调难度梯度与 Random/IDM 数据剖析 | 已初填待审 |
 | `09` | [失败的实验、负面结果及原因分析](09_failed_experiments_and_negative_results.md) | 圆形 TTC 误报、OSM 等待袋假碰撞、不对称动作躺平、早截断偏差等 6 项复盘 | 已初填待审 |
 | `10` | [已被否定或放弃的 Idea 及其原因](10_rejected_ideas.md) | 被否决的 7 项设计选择（全城训练、不锁偏移重编译、1.3 km 训练回合、子车道等） | 已初填待审 |

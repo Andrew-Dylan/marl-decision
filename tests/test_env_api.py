@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import math
 from pathlib import Path
+import random
 import tempfile
 import unittest
 import warnings
@@ -117,9 +118,9 @@ def test_env_configs_and_spaces() -> None:
     expected_obs_dim: int | None = None
     expected_state_dim: int | None = None
     expected_presets = [
-        ("utbm_easy.yaml", 4, 2, 6, 24.0, 450),
-        ("utbm_medium.yaml", 7, 4, 13, 24.0, 450),
-        ("utbm_hard.yaml", 11, 6, 19, 28.0, 500),
+        ("utbm_easy.yaml", 4, 2, 6, 28.0, 600),
+        ("utbm_medium.yaml", 7, 4, 13, 28.0, 600),
+        ("utbm_hard.yaml", 11, 6, 19, 28.0, 600),
     ]
     arrival_rates: list[float] = []
 
@@ -195,13 +196,17 @@ def test_env_configs_and_spaces() -> None:
         finally:
             env.close()
 
-    # Strictly monotonic traffic arrival density gradient: Easy (0.50) < Medium (1.00) < Hard (1.29)
+    # Total-volume 1:2:3 arrival gradient under a unified 28s window:
+    # Easy (12/28=0.43) < Medium (24/28=0.86) < Hard (36/28=1.29), with an
+    # approximately constant mixed fleet (AV share 29-33%).
     assert arrival_rates[0] < arrival_rates[1] < arrival_rates[2], (
         f"Expected monotonic arrival density gradient, got {arrival_rates}"
     )
-    assert math.isclose(arrival_rates[0], 0.50, abs_tol=1e-6)
-    assert math.isclose(arrival_rates[1], 1.00, abs_tol=1e-6)
+    assert math.isclose(arrival_rates[0], 12.0 / 28.0, abs_tol=1e-6)
+    assert math.isclose(arrival_rates[1], 24.0 / 28.0, abs_tol=1e-6)
     assert math.isclose(arrival_rates[2], 36.0 / 28.0, abs_tol=1e-6)
+    assert math.isclose(arrival_rates[1] / arrival_rates[0], 2.0, abs_tol=1e-9)
+    assert math.isclose(arrival_rates[2] / arrival_rates[0], 3.0, abs_tol=1e-9)
 
 
 def _make_synthetic_snapshot(
@@ -1058,12 +1063,53 @@ def test_reward_and_metrics_contracts() -> None:
     assert m.max_connector_queue == 2
     assert m.cyclist_passing_rate == 0.0  # collided cyclist excluded from safe arrivals
 
+    # Verify av_mean_stop_time, av_timeout, and cyclist_drain_censored flags in MetricsTracker
+    stop_tracker = MetricsTracker(ttc_threshold=3.0, step_length=0.1, stop_speed_threshold=0.1)
+    stop_tracker.reset(expected_av_ids=("av_0", "av_1"), expected_cyclist_ids=("bike_0",))
+    for step_idx in range(3):
+        stop_tracker.update(
+            SimSnapshot(
+                sim_time=0.1 * (step_idx + 1),
+                vehicles={
+                    "av_0": VehicleState("av_0", 0.0, 0.0, speed=0.05, is_av=True),
+                    "av_1": VehicleState("av_1", 20.0, 0.0, speed=5.0, is_av=True),
+                },
+                av_ids=("av_0", "av_1"),
+            )
+        )
+    stop_tracker.set_episode_flags(
+        av_timeout=True, cyclist_drain_censored=True, gridlock=True
+    )
+    sm = stop_tracker.compute()
+    assert math.isclose(sm.av_mean_stop_time, 0.15, abs_tol=1e-9)  # 3 * 0.1s / 2 spawned AVs
+    assert sm.av_timeout is True
+    assert sm.cyclist_drain_censored is True
+    assert sm.gridlock is True
+
 
 def test_route_generator_and_backend_contract() -> None:
     """Verify RouteGenerator IDM vTypes, utbm_2int/utbm_trimmed support, and SumoBackend mingap CLI."""
     cfg_hard = load_config(REPO_ROOT / "configs" / "env" / "utbm_hard.yaml")
     rg_2int = RouteGenerator.from_env_config(cfg_hard, repo_root=REPO_ROOT)
     assert "711422949#2" in rg_2int.connector_edge_ids
+    # Keep micro-median blocking surgical (only passenger-multiway 29278782) so SW/NW arms
+    # remain full two-way arterials, while eliminating unsignalized <1m bike-stub ring locks.
+    assert rg_2int._micro_median_pairs == [("-29278782", "29278782")]
+    assert len(rg_2int.passenger_routes) == 30
+    blocked_sample = rg_2int._sample_blocked_median_edges(random.Random(0))
+    eligible_passenger = [
+        r for r in rg_2int.passenger_routes if not any(eid in blocked_sample for eid in r.edges)
+    ]
+    assert len(eligible_passenger) >= 20
+    assert {"-572710286#3", "572710286#3", "-30694533#0", "30694533#0"} <= (
+        rg_2int._unsignalized_micro_mixed_stubs
+    )
+    assert len(rg_2int.bicycle_routes) >= 50
+    for bike_route in rg_2int.bicycle_routes:
+        assert not rg_2int._uses_unsignalized_micro_bike_stub_turn(bike_route)
+        edge_pairs = set(zip(bike_route.edges, bike_route.edges[1:]))
+        assert ("-572710286#3", "1076769603#1") not in edge_pairs
+        assert ("1076769602#0", "-30694533#0") not in edge_pairs
     assert 950.0 < rg_2int.zone_center_xy[0] < 1200.0
     assert 4950.0 < rg_2int.zone_center_xy[1] < 5200.0
 
@@ -1689,9 +1735,64 @@ def test_substep_refresh_and_drain_remaining_cyclists() -> None:
         assert drained.cyclist_passing_rate >= pre.cyclist_passing_rate
         assert drained.cyclist_arrived_safely >= pre.cyclist_arrived_safely
         assert drained.cyclist_passing_rate == 1.0
+        assert drained.cyclist_drain_censored is False
+        assert drained.av_timeout is False
         assert env_idm.get_episode_metrics() == drained
     finally:
         env_idm.close()
+
+    # Part 3: Verify cyclist_drain_censored=True when max_extra_steps=1 stops early & av_timeout=True on max_steps truncation,
+    # plus drain collision forwarding (drain_snap does not drop snap.collisions)
+    short_cfg = copy.deepcopy(cfg)
+    short_cfg["scenario"]["max_steps"] = 2
+    env_short = AVCyclistParallelEnv(short_cfg, backend="libsumo", control_mode="idm")
+    try:
+        env_short.reset(seed=1)
+        while env_short.agents:
+            _, _, terms, truncs, _ = env_short.step({aid: 0 for aid in env_short.agents})
+            if all(terms[a] or truncs[a] for a in terms):
+                break
+        pre_short = env_short.get_episode_metrics()
+        assert pre_short.av_timeout is True
+        drained_censored = env_short.drain_remaining_cyclists(max_extra_steps=1)
+        assert drained_censored.cyclist_drain_censored is True
+        assert drained_censored.av_timeout is True
+
+        # Verify drain_remaining_cyclists forwards snap.collisions cleanly to MetricsTracker
+        orig_collect = env_short._metrics_tracker.update
+        seen_drain_collisions: list[tuple] = []
+
+        def _spy_update(snap: SimSnapshot) -> None:
+            seen_drain_collisions.append(snap.collisions)
+            orig_collect(snap)
+
+        env_short._metrics_tracker.update = _spy_update  # type: ignore[method-assign]
+        import marl_decision.envs.av_cyclist_env as env_mod
+
+        real_collect_snapshot = env_mod.collect_snapshot
+
+        def _fake_collect(*args: object, **kwargs: object) -> SimSnapshot:
+            snap = real_collect_snapshot(*args, **kwargs)  # type: ignore[arg-type]
+            snap.collisions = (CollisionRecord("av_0", "bike_0", "passenger", "bicycle"),)
+            return snap
+
+        env_mod.collect_snapshot = _fake_collect  # type: ignore[assignment]
+        try:
+            env_short.drain_remaining_cyclists(max_extra_steps=1)
+        finally:
+            env_mod.collect_snapshot = real_collect_snapshot  # type: ignore[assignment]
+        assert any(len(cols) == 1 for cols in seen_drain_collisions)
+
+        # Gridlock guard: once the network is fully stalled, drain must not burn
+        # the full 3000-substep budget; it should return immediately with flags.
+        idx_before = env_short._drained_substeps
+        env_short._is_gridlocked = lambda *args, **kwargs: True  # type: ignore[method-assign]
+        grid = env_short.drain_remaining_cyclists(max_extra_steps=3000)
+        assert grid.gridlock is True
+        assert grid.cyclist_drain_censored is True
+        assert env_short._drained_substeps == idx_before
+    finally:
+        env_short.close()
 
 
 def test_sumocfg_fallback_when_net_file_none() -> None:

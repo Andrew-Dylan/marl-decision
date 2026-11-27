@@ -107,7 +107,7 @@ class RouteGeneratorConfig:
     num_avs: int = 4
     num_cyclists: int = 2
     num_hdvs: int = 6
-    depart_window_s: float = 24.0
+    depart_window_s: float = 28.0
     cyclist_behavior: str = "normal"  # conservative | normal | aggressive | mixed
     min_lane_headway_s: float = 2.5
     min_connector_headway_s: float = 5.0
@@ -215,9 +215,20 @@ class RouteGenerator:
         self._connector_edge_ids: list[str] = self._detect_connector_edges()
         self._connector_edge_set: set[str] = set(self._connector_edge_ids)
         self._micro_median_pairs: list[tuple[str, str]] = self._detect_micro_median_pairs()
+        self._unsignalized_micro_mixed_stubs: set[str] = (
+            self._detect_unsignalized_micro_mixed_stubs()
+        )
 
         self._passenger_routes: list[CandidateRoute] = self._discover_routes("passenger")
-        self._bicycle_routes: list[CandidateRoute] = self._discover_routes("bicycle")
+        raw_bike_routes: list[CandidateRoute] = self._discover_routes("bicycle")
+        filtered_bike_routes = [
+            r
+            for r in raw_bike_routes
+            if not self._uses_unsignalized_micro_bike_stub_turn(r)
+        ]
+        self._bicycle_routes: list[CandidateRoute] = (
+            filtered_bike_routes if filtered_bike_routes else raw_bike_routes
+        )
 
         if not self._passenger_routes:
             raise ValueError("No valid connected passenger routes found in network.")
@@ -260,7 +271,7 @@ class RouteGenerator:
             num_avs=int(scenario.get("num_avs", 4)),
             num_cyclists=int(scenario.get("num_cyclists", 2)),
             num_hdvs=int(scenario.get("num_hdvs", 6)),
-            depart_window_s=float(scenario.get("depart_window_s", 24.0)),
+            depart_window_s=float(scenario.get("depart_window_s", 28.0)),
             cyclist_behavior=str(scenario.get("cyclist_behavior", "normal")),
             min_lane_headway_s=float(scenario.get("min_lane_headway_s", 2.5)),
             min_connector_headway_s=float(scenario.get("min_connector_headway_s", 5.0)),
@@ -498,6 +509,41 @@ class RouteGenerator:
                 seen_bases.add(base)
                 pairs.append(tuple(sorted((eid, opp_id))))  # type: ignore[arg-type]
         return pairs
+
+    def _detect_unsignalized_micro_mixed_stubs(self) -> set[str]:
+        """Detect sub-1m mixed motor/bicycle stubs between unsignalized nodes.
+
+        At unsignalized OSM bike-crossing/priority node pairs (e.g. junction ``322634672``
+        to nodes ``9873830132`` / ``9873830134`` connected by 0.20 m stubs ``-572710286#3``
+        and ``-30694533#0``), a bicycle stopping inside the sub-1m stub to turn onto a
+        bike-only path forms a three-vehicle cycle deadlock under ``time-to-teleport = -1``
+        and ``contPos="0"``. Leaving signalized crossings untouched preserves full two-way
+        arterial motor traffic.
+        """
+        stubs: set[str] = set()
+        for edge in self._net.getEdges():
+            if edge.getLength() >= 1.0:
+                continue
+            if not (edge.allows("passenger") and edge.allows("bicycle")):
+                continue
+            n_from = edge.getFromNode()
+            n_to = edge.getToNode()
+            if (not n_from.getTLSID()) and (not n_to.getTLSID()):
+                stubs.add(edge.getID())
+        return stubs
+
+    def _uses_unsignalized_micro_bike_stub_turn(self, route: CandidateRoute) -> bool:
+        """Return True if ``route`` enters/exits an unsignalized <1m mixed stub to/from a bike-only edge."""
+        if not self._unsignalized_micro_mixed_stubs:
+            return False
+        for e1_id, e2_id in zip(route.edges, route.edges[1:]):
+            e1 = self._net.getEdge(e1_id)
+            e2 = self._net.getEdge(e2_id)
+            if (e1_id in self._unsignalized_micro_mixed_stubs and not e2.allows("passenger")) or (
+                e2_id in self._unsignalized_micro_mixed_stubs and not e1.allows("passenger")
+            ):
+                return True
+        return False
 
     def _discover_routes(self, vclass: str) -> list[CandidateRoute]:
         """Discover all valid, connected, non-U-turn fringe-to-fringe routes for ``vclass``."""

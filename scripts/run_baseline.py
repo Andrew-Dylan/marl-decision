@@ -8,6 +8,7 @@ import copy
 import json
 import math
 from pathlib import Path
+import time
 from typing import Any
 
 import numpy as np
@@ -114,7 +115,7 @@ def _format_min_ttc(val: float) -> str:
     return f"{val:.2f}"
 
 
-def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, dict[str, float | int | None]]:
+def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Compute mean/std summary statistics across episodes."""
     if not episode_records:
         return {}
@@ -160,6 +161,16 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, di
     cyclist_passing_rate = [100.0 * float(r["cyclist_passing_rate"]) for r in episode_records]
     av_mean_speed = [float(r["av_mean_speed"]) for r in episode_records]
     cyclist_mean_speed = [float(r["cyclist_mean_speed"]) for r in episode_records]
+    av_mean_stop_time = [float(r.get("av_mean_stop_time", 0.0)) for r in episode_records]
+    av_timeout_rate = [100.0 if r.get("av_timeout", False) else 0.0 for r in episode_records]
+    cyclist_drain_censored_rate = [
+        100.0 if r.get("cyclist_drain_censored", False) else 0.0 for r in episode_records
+    ]
+    gridlock_rate = [100.0 if r.get("gridlock", False) else 0.0 for r in episode_records]
+    valid_records = [r for r in episode_records if not r.get("gridlock", False)]
+    valid_av_passing_rate = [100.0 * float(r["av_passing_rate"]) for r in valid_records]
+    valid_cyclist_passing_rate = [100.0 * float(r["cyclist_passing_rate"]) for r in valid_records]
+    mean_inference_ms = [float(r.get("mean_inference_ms", 0.0)) for r in episode_records]
     max_connector_queue = [float(r["max_connector_queue"]) for r in episode_records]
     total_collisions = [float(r["total_collisions"]) for r in episode_records]
     cyclist_collisions = [float(r["cyclist_collisions"]) for r in episode_records]
@@ -180,6 +191,14 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, di
         "cyclist_passing_rate_pct": _stats(cyclist_passing_rate),
         "av_mean_speed_mps": _stats(av_mean_speed),
         "cyclist_mean_speed_mps": _stats(cyclist_mean_speed),
+        "av_mean_stop_time_s": _stats(av_mean_stop_time),
+        "av_timeout_rate_pct": _stats(av_timeout_rate),
+        "cyclist_drain_censored_pct": _stats(cyclist_drain_censored_rate),
+        "gridlock_rate_pct": _stats(gridlock_rate),
+        "valid_episode_count": len(valid_records),
+        "av_passing_rate_valid_pct": _stats(valid_av_passing_rate),
+        "cyclist_passing_rate_valid_pct": _stats(valid_cyclist_passing_rate),
+        "mean_inference_ms": _stats(mean_inference_ms),
         "max_connector_queue": _stats(max_connector_queue),
         "mean_av_return": _stats(mean_return),
     }
@@ -198,7 +217,7 @@ def evaluate_baseline(
     max_steps: int | None = None,
     drain_cyclists: bool = True,
     verbose: bool = True,
-) -> tuple[list[dict[str, Any]], dict[str, dict[str, float | int | None]]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run ``episodes`` evaluation rollouts and return per-episode and aggregated metrics."""
     if episodes <= 0:
         raise ValueError(f"episodes must be positive, got {episodes}")
@@ -248,10 +267,10 @@ def evaluate_baseline(
         )
         print()
         header = (
-            f"{'Ep':>3s} | {'Seed':>5s} | {'Steps':>5s} | {'AVSpwn':>6s} | {'Coll':>4s} | {'CycC':>4s} | "
+            f"{'Ep':>3s} | {'Seed':>5s} | {'Steps':>5s} | {'TO':>2s} | {'GL':>2s} | {'AVSpwn':>6s} | {'Coll':>4s} | {'CycC':>4s} | "
             f"{'MinTTC(s)':>9s} | {'TTC<3s(%)':>9s} | {'CycMinTTC(s)':>12s} | {'CycTTC<3s(%)':>12s} | "
             f"{'AVPass(%)':>9s} | {'CycPass(%)':>10s} | "
-            f"{'AVSpd(m/s)':>10s} | {'CycSpd(m/s)':>11s} | {'MaxConnQ':>8s} | {'MeanRet':>8s}"
+            f"{'AVSpd(m/s)':>10s} | {'StopT(s)':>8s} | {'CycSpd(m/s)':>11s} | {'MaxConnQ':>8s} | {'MeanRet':>8s}"
         )
         print(header)
         print("-" * len(header))
@@ -268,10 +287,13 @@ def evaluate_baseline(
 
             ep_returns: dict[str, float] = {a: 0.0 for a in env.possible_agents}
             rl_steps = 0
+            infer_total_s = 0.0
             ep_metrics: dict[str, Any] | None = None
 
             while env.agents:
+                t0 = time.perf_counter()
                 actions = policy.select_actions(obs, infos)
+                infer_total_s += time.perf_counter() - t0
                 obs, rewards, terminations, truncations, infos = env.step(actions)
                 rl_steps += 1
                 for aid, r in rewards.items():
@@ -295,6 +317,7 @@ def evaluate_baseline(
             av_spawn_rate = (
                 float(av_spawned_count) / float(num_avs) if num_avs > 0 else 0.0
             )
+            mean_infer_ms = (1000.0 * infer_total_s / float(rl_steps)) if rl_steps > 0 else 0.0
             record: dict[str, Any] = dict(ep_metrics)
             record["episode"] = ep_idx + 1
             record["seed"] = ep_seed
@@ -302,12 +325,15 @@ def evaluate_baseline(
             record["num_avs"] = num_avs
             record["av_spawn_rate"] = av_spawn_rate
             record["mean_av_return"] = mean_av_ret
+            record["mean_inference_ms"] = mean_infer_ms
             episode_records.append(record)
 
             if verbose:
                 av_spwn_str = f"{av_spawned_count}/{num_avs}"
+                to_str = "Y" if record.get("av_timeout", False) else "N"
+                gl_str = "Y" if record.get("gridlock", False) else "N"
                 print(
-                    f"{ep_idx + 1:3d} | {ep_seed:5d} | {rl_steps:5d} | {av_spwn_str:>6s} | "
+                    f"{ep_idx + 1:3d} | {ep_seed:5d} | {rl_steps:5d} | {to_str:>2s} | {gl_str:>2s} | {av_spwn_str:>6s} | "
                     f"{int(record['total_collisions']):4d} | {int(record['cyclist_collisions']):4d} | "
                     f"{_format_min_ttc(float(record['min_ttc'])):>9s} | "
                     f"{100.0 * float(record['ttc_risk_rate']):9.2f} | "
@@ -316,6 +342,7 @@ def evaluate_baseline(
                     f"{100.0 * float(record['av_passing_rate']):9.2f} | "
                     f"{100.0 * float(record['cyclist_passing_rate']):10.2f} | "
                     f"{float(record['av_mean_speed']):10.2f} | "
+                    f"{float(record.get('av_mean_stop_time', 0.0)):8.2f} | "
                     f"{float(record['cyclist_mean_speed']):11.2f} | "
                     f"{int(record['max_connector_queue']):8d} | "
                     f"{mean_av_ret:8.2f}"
@@ -338,6 +365,13 @@ def evaluate_baseline(
     summary = aggregate_metrics(episode_records)
 
     if verbose and episode_records:
+        valid_records = [r for r in episode_records if not r.get("gridlock", False)]
+        valid_av_passing_rate = [
+            100.0 * float(r["av_passing_rate"]) for r in valid_records
+        ]
+        valid_cyclist_passing_rate = [
+            100.0 * float(r["cyclist_passing_rate"]) for r in valid_records
+        ]
         print()
         print("=== Aggregated Metrics (mean ± std) ===")
         finite_ttcs = [
@@ -435,6 +469,61 @@ def evaluate_baseline(
                     [float(r["cyclist_mean_speed"]) for r in episode_records],
                     precision=2,
                     suffix=" m/s",
+                ),
+            ),
+            (
+                "AV Mean Stop Time (s)",
+                _format_mean_std(
+                    [float(r.get("av_mean_stop_time", 0.0)) for r in episode_records],
+                    precision=2,
+                    suffix=" s",
+                ),
+            ),
+            (
+                "AV Timeout Rate (%)",
+                _format_mean_std(
+                    [100.0 if r.get("av_timeout", False) else 0.0 for r in episode_records],
+                    precision=2,
+                    suffix="%",
+                ),
+            ),
+            (
+                "Cyclist Drain Censored (%)",
+                _format_mean_std(
+                    [
+                        100.0 if r.get("cyclist_drain_censored", False) else 0.0
+                        for r in episode_records
+                    ],
+                    precision=2,
+                    suffix="%",
+                ),
+            ),
+            (
+                "Gridlock Rate (%)",
+                _format_mean_std(
+                    [100.0 if r.get("gridlock", False) else 0.0 for r in episode_records],
+                    precision=2,
+                    suffix="%",
+                ),
+            ),
+            (
+                "Valid Episodes (non-gridlock)",
+                f"{len(valid_records)}/{len(episode_records)}",
+            ),
+            (
+                "AVPass (valid, non-gridlock)",
+                _format_mean_std(valid_av_passing_rate, precision=2, suffix="%"),
+            ),
+            (
+                "CycPass (valid, non-gridlock)",
+                _format_mean_std(valid_cyclist_passing_rate, precision=2, suffix="%"),
+            ),
+            (
+                "Mean Inference Time (ms)",
+                _format_mean_std(
+                    [float(r.get("mean_inference_ms", 0.0)) for r in episode_records],
+                    precision=4,
+                    suffix=" ms",
                 ),
             ),
             (

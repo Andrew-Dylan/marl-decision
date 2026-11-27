@@ -6,7 +6,7 @@
 
 ## 6.1 实验一：主对比实验（Algorithm Comparison across Traffic Densities）
 
-- **实验目的**：验证不同集中/分散式 MARL 算法在 Easy（`0.50 veh/s`）、Medium（`1.00 veh/s`）、Hard（`1.29 veh/s`）三档交通密度下的安全与通行表现（回答 **RQ1 & RQ2**）。
+- **实验目的**：验证不同集中/分散式 MARL 算法在 Easy（`0.43 veh/s`，12/28）、Medium（`0.86 veh/s`，24/28）、Hard（`1.29 veh/s`，36/28）三档交通密度下的安全与通行表现（回答 **RQ1 & RQ2**）。
 - **对比方法矩阵**：
   1. `Random`（均匀随机合法掩码动作，下界基准）
   2. `SUMO-IDM`（`baseline_speed_mode=31`，传统规则自动驾驶基线）
@@ -14,11 +14,11 @@
   4. `MAPPO`（CTDE 集中式 Critic 消费 228 维全局状态 + 参数共享 Actor）
   5. `QMIX`（基于单调价值分解的离散协同算法）
   6. `[待 Phase 2C 设计]` **论文提出的改进方法**（如骑行者风险感知注意力 + 协同安全机制）
-- **核心评估指标**（评估模式统一开启 `--drain-cyclists` 消除早截断偏差）：
+- **核心评估指标**（评估模式统一开启 `--drain-cyclists`；主表一律使用 **raw 全样本**，`Gridlock Rate` 与 `valid` 仅作异常诊断列，不得用于剔除 RL 失败回合）：
   - `Collision Rate (%)` 与 `Cyclist Collision Rate (%)`
   - `MinTTC (s)`、`TTC<3s Risk Rate (%)` 与 **专用指标 `CycMinTTC (s)`、`CycTTC<3s (%)`**
   - `AV Passing Rate (%)`、`Cyclist Passing Rate (%)`、`AV Mean Speed (m/s)`、`Cyclist Mean Speed (m/s)`
-  - `AVSpwn`（发车完整率）、`MaxConnQ`（57.8 m 瓶颈排队）与 `Mean AV Return`
+  - `AVSpwn`（发车完整率）、`MaxConnQ`（57.8 m 瓶颈排队）、`AV Timeout Rate`、`Gridlock Rate`、`AV Mean Stop Time` 与 `Mean AV Return`
 
 ---
 

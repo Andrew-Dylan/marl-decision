@@ -3,7 +3,7 @@
 本文档汇总 `marl-decision` 项目的运行环境要求、配置文件结构、论文实验设计框架，以及从地图裁剪到基线评估、MARL 训练、消融/泛化实验与 Unity VR 联调的全部命令行操作。
 
 > **当前代码进度提示**
-> - **✅ 阶段一已全部实装并完成 P0/P1/P2 加固，当前可直接运行**：环境激活与包导入检查、UTBM 三套子路网裁剪与几何修复（`utbm_2int` 主训练图含 `utbm_2int_con_fix.con.xml` 零假碰撞修复 / `utbm_trimmed` 四路口洁净环路 / `utbm` 参考图，含无信号消融版）、冻结的 Phase 2 MDP 契约（`obs_dim=53`、`state_dim=228`、零漂移对称 7 动作、IDM 物理模型、`--collision.mingap-factor 0`）、完整单元测试与 PettingZoo `parallel_api_test`（`python -m unittest discover -s tests -v`，无需额外安装 `pytest`）、基线评估脚本 `scripts/run_baseline.py`（支持 `random`/`idm`、`libsumo`/`traci`、SUMO-GUI 交互控制 `--delay`/`--wait-start`/`--keep-open`、无偏骑行者排空 `--drain-cyclists`/`--no-drain-cyclists`、专项 `AVSpwn`/`CycMinTTC`/`CycTTC<3s` 指标汇报与 `--output-json`）。
+> - **✅ 阶段一已全部实装并完成 P0/P1/P2 加固，当前可直接运行**：环境激活与包导入检查、UTBM 三套子路网裁剪与几何修复（`utbm_2int` 主训练图含 `utbm_2int_con_fix.con.xml` 几何修复 + 外科手术式非信号 `<1.0 m` 极短边骑行转向过滤（保留双向主干机动车流，最终 **0/300 碰撞、0/300 gridlock**） / `utbm_trimmed` 四路口洁净环路 / `utbm` 参考图，含无信号消融版）、冻结的 Phase 2 MDP 契约（`obs_dim=53`、`state_dim=228`、零漂移对称 7 动作、IDM 物理模型、`--collision.mingap-factor 0`）、完整单元测试与 PettingZoo `parallel_api_test`（`python -m unittest discover -s tests -v`，无需额外安装 `pytest`）、基线评估脚本 `scripts/run_baseline.py`（支持 `random`/`idm`、`libsumo`/`traci`、SUMO-GUI 交互控制 `--delay`/`--wait-start`/`--keep-open`、有界骑行者排空 + gridlock 诊断 `--drain-cyclists`/`--no-drain-cyclists`、专项 `AVSpwn`/`CycMinTTC`/`CycTTC<3s` 指标汇报与 `--output-json`）。
 > - **🚧 阶段二 / Online VR 待实装后运行**：`scripts/train.py`（IPPO/MAPPO 训练）、`--policy checkpoint`（已训练模型评估回放）、`scripts/eval_vr_bridge.py`（Unity VR 在线联调）目前仍为接口占位，下文对应章节已明确标注。
 
 ---
@@ -55,15 +55,15 @@ python -m unittest discover -s tests -v
 | `configs/map_crop_trimmed.yaml` | **四路口洁净环路裁剪**（东侧零样本泛化 / `full_loop` / Unity VR -> `maps/utbm/utbm_trimmed.net.xml`，222 edges / 19 TLS） | 继承 `map_crop.yaml` + 显式剔除非进出支路 `remove_edges` |
 | `configs/map_crop.yaml` | 初始四路口参考裁剪（`maps/utbm/utbm.net.xml`，297 edges / 19 TLS） | `source_net`、`boundary_xy`、`force_keep_edges`（保留 `Rue Suzanne Noël`） |
 | `configs/env/base.yaml` | 仿真底层（默认指向 `maps/utbm/utbm_2int.*`）、观测、动作、奖励公共基线 | `sim.*`、`episode.*`、`observation.*`、`action.*`、`reward.*` |
-| `configs/env/utbm_easy.yaml` | **Easy** 难度预设（`0.50 veh/s`） | `num_avs: 4`, `num_cyclists: 2`, `num_hdvs: 6`, `depart_window_s: 24.0`, `max_steps: 450`, `cyclist_behavior: normal` |
-| `configs/env/utbm_medium.yaml` | **Medium** 难度预设（`1.00 veh/s`） | `num_avs: 7`, `num_cyclists: 4`, `num_hdvs: 13`, `depart_window_s: 24.0`, `max_steps: 450`, `cyclist_behavior: mixed` |
-| `configs/env/utbm_hard.yaml` | **Hard** 难度预设（`1.29 veh/s`） | `num_avs: 11`, `num_cyclists: 6`, `num_hdvs: 19`, `depart_window_s: 28.0`, `max_steps: 500`, `cyclist_behavior: mixed` |
+| `configs/env/utbm_easy.yaml` | **Easy** 难度预设（`12/28 = 0.43 veh/s`，总流量 1x） | `num_avs: 4`, `num_cyclists: 2`, `num_hdvs: 6`, `depart_window_s: 28.0`, `max_steps: 600`, `cyclist_behavior: normal` |
+| `configs/env/utbm_medium.yaml` | **Medium** 难度预设（`24/28 = 0.86 veh/s`，总流量 2x） | `num_avs: 7`, `num_cyclists: 4`, `num_hdvs: 13`, `depart_window_s: 28.0`, `max_steps: 600`, `cyclist_behavior: mixed` |
+| `configs/env/utbm_hard.yaml` | **Hard** 难度预设（`36/28 = 1.29 veh/s`，总流量 3x） | `num_avs: 11`, `num_cyclists: 6`, `num_hdvs: 19`, `depart_window_s: 28.0`, `max_steps: 600`, `cyclist_behavior: mixed` |
 | `configs/algo/ippo.yaml` | 阶段二 IPPO 超参数 | `parameter_sharing: true`, `use_action_mask: true`, `lr: 3e-4`, `total_timesteps: 500000` |
 | `configs/algo/mappo.yaml` | 阶段二 MAPPO（CTDE）超参数 | `centralized_critic: true`, `use_action_mask: true`, `critic_hidden_dims: [256, 256]`, `total_timesteps: 1000000` |
 
 ### 关键实验参数速查（冻结的 Phase 2 MDP 契约，`configs/env/base.yaml`）
 - **默认主训练路网**：`maps/utbm/utbm_2int.net.xml`（86 edges / 10 TLS，西侧 `sw_technhom` + `nw_thierry_mieg` 双信号路口，与 `Track_1` 坐标偏移 `[-336852.11, -5273565.19]` 100% 锁定，并通过 `configs/utbm_2int_con_fix.con.xml` 消除内部待行区重叠假碰撞）。
-- **单调递增交通到达梯度与防溢出错峰发车**：针对两路口间 57.8m 单车道竖向连接段 `711422949#2`，`RouteGenerator` 在 `depart_window_s`（Easy `24.0s` / Medium `24.0s` / Hard `28.0s`，对应严格单调到达率 `0.50 → 1.00 → 1.29 veh/s`）内错峰放车并限制连接段流量占比，`max_steps` 对应设为 `450 / 450 / 500`（90s / 90s / 100s，吸收发车窗口与 42s 信号红灯周期）。
+- **单调递增交通到达梯度与防溢出错峰发车**：针对两路口间 57.8m 单车道竖向连接段 `711422949#2`，`RouteGenerator` 在三档统一的 `depart_window_s=28.0s` 内错峰放车并限制连接段流量占比；总道路使用者数为 `12 / 24 / 36`，对应到达率 `0.43 / 0.86 / 1.29 veh/s`（严格 1:2:3），车队构成近似恒定（AV 29–33%、骑行者 17%、背景 HDV 50–54%）。三档统一 `max_steps=600`（120s，吸收发车窗口与 42s 信号红灯周期），消除不同时间预算导致的 AVPass 混淆。
 - **步长解耦与物理模型**：`sim_step_length: 0.1`（10 Hz 物理与 OBB-TTC/碰撞检测，每子步实时刷新快照）× `action_repeat: 2`（5 Hz RL 决策，`decision_dt = 0.2s`）；`av_car`（`accel=2.5`）与 `car` 均显式采用 `carFollowModel="IDM"`。
 - **SUMO 安全开关与防级联碰撞**：`collision_check_junctions: true`、`collision_mingap_factor: 0.0`（仅统计真实物理接触碰撞，消除 `minGap` 缓冲区误报）、`collision_action: warn`（环境在每子步即时移除碰撞双方的 AV/HDV/骑行者并按车 ID 去重计数）、`time_to_teleport: -1`、`randomize_tls_phase: true`。
 - **底层接管与并发保护**：RL 控制时 `av_speed_mode: 6`（保留最大加/减速度约束，关闭自动防撞与路口自动礼让）、`av_lane_change_mode: 256`（仅响应 TraCI 变道）；IDM 基线时切为 `baseline_speed_mode: 31`。`SumoBackend` 内置 `libsumo` 进程级单例冲突守卫（并发创建第二个 `libsumo` 会抛出 `RuntimeError`，双环境评估请改用 `traci`），每次 `reset()` 自动清理上一回合临时 `.rou.xml`。
@@ -110,8 +110,12 @@ python -m unittest discover -s tests -v
 | `Cyclist Collision Rate (%)` | AV 与骑行者发生碰撞的回合比例 | 越低越好（硬指标 0%） |
 | `Min TTC (s)` / `TTC < 3s Risk Rate (%)` | 经前向/交叉冲突过滤的 **2D Swept OBB/SAT** 全局最小碰撞时间 / 高风险子步占比 | Min TTC 越高越好，风险占比越低越好 |
 | `CycMinTTC (s)` / `CycTTC < 3s (%)` | 专项 **AV–骑行者** 最小 OBB-TTC / 共存子步高风险占比（剔除车-车排队噪声） | CycMinTTC 越高越好，CycTTC<3s 越低越好 |
-| `AV / Cyclist Passing Rate (%)` | 安全完成路线的比例（评估默认开启 `--drain-cyclists` 避免 AV 提前结束截断慢速骑行者） | 越高越好 |
+| `AV / Cyclist Passing Rate (%)` | 安全完成路线的比例（评估默认开启 `--drain-cyclists`，最多额外推进 3000 子步；主表统一使用 raw 全样本，`gridlock`/`valid` 仅作诊断） | 越高越好 |
 | `AV / Cyclist Mean Speed (m/s)` | 回合平均行驶速度（兼顾效率与不逼停骑行者） | 在安全前提下越高越好 |
+| `AV Mean Stop Time (s)` | 每辆已发车 AV 的平均停车时长（含排队与红灯等待） | 越低越好 |
+| `AV Timeout Rate (%)` | 达到 `max_steps` 仍未完成路线的 AV 回合比例（fixed-horizon 指标；同时报告，避免与真实失败混淆） | 越低越好 |
+| `Gridlock Rate (%)` / `Cyclist Drain Censored (%)` | 全部剩余车辆 `<0.1 m/s` 连续 `>=60s` 的回合比例；以及 3000 子步排空上限仍未能收尾骑行者的回合比例 | 越低越好（应为 0%） |
+| `Valid Episodes` / `AVPass (valid)` / `CycPass (valid)` | 诊断性参考指标（仅作异常核查，主表一律汇报 raw 全样本，不得用来剔除 RL 失败回合） | `Gridlock` 应为 0 |
 | `Max Connector Queue` | 单车道连接段 `711422949#2` 峰值排队车辆数（防溢出校验） | 越低越好（不发生顶死） |
 
 ---
@@ -165,37 +169,37 @@ python scripts/run_baseline.py \
   --wait-start \
   --keep-open
 
-# 2.3 跑 Random 下界与 IDM 规则基线（libsumo 无头批量评估，默认开启 --drain-cyclists，输出 AVSpwn / CycMinTTC / CycTTC<3s 与可选 JSON）
+# 2.3 跑 Random 下界与 IDM 规则基线（libsumo 无头批量评估，默认开启 --drain-cyclists，输出 AVSpwn / CycMinTTC / CycTTC<3s / StopT / Timeout / Gridlock 与可选 JSON）
 python scripts/run_baseline.py \
   --env-config configs/env/utbm_easy.yaml \
   --policy random \
   --backend libsumo \
-  --episodes 10 \
+  --episodes 20 \
   --seed 0
 
 python scripts/run_baseline.py \
   --env-config configs/env/utbm_easy.yaml \
   --policy idm \
   --backend libsumo \
-  --episodes 20 \
+  --episodes 100 \
   --seed 0 \
-  --output-json runs/baseline_idm_easy.json
+  --output-json outputs/final3/idm_easy_100ep.json
 
 python scripts/run_baseline.py \
   --env-config configs/env/utbm_medium.yaml \
   --policy idm \
   --backend libsumo \
-  --episodes 20 \
+  --episodes 100 \
   --seed 0 \
-  --output-json runs/baseline_idm_medium.json
+  --output-json outputs/final3/idm_medium_100ep.json
 
 python scripts/run_baseline.py \
   --env-config configs/env/utbm_hard.yaml \
   --policy idm \
   --backend libsumo \
-  --episodes 20 \
+  --episodes 100 \
   --seed 0 \
-  --output-json runs/baseline_idm_hard.json
+  --output-json outputs/final3/idm_hard_100ep.json
 
 # 2.4 若需关闭评估期骑行者排空（对齐 RL 训练时所有 AV 结束即截断的行为），添加 --no-drain-cyclists：
 python scripts/run_baseline.py \
@@ -213,7 +217,8 @@ python scripts/run_baseline.py \
 > - `--keep-open`：回合结束后不自动关闭 SUMO-GUI 窗口，终端提示 `Press Enter to close SUMO-GUI...` 后按回车再关闭。
 
 > **骑行者排空参数说明（`--drain-cyclists` / `--no-drain-cyclists`）**：
-> - 默认启用 `--drain-cyclists`：回合内所有 AV 到达或结束后，调用 `AVCyclistParallelEnv.drain_remaining_cyclists()` 按显式绝对上限 `max_steps * action_repeat + 150` 子步继续推进 SUMO 直到仍在路上的骑行者完成路线，且不增加 `av_active_substeps` / `av_cyclist_coactive_substeps`、不稀释 `TTC<3s` / `CycTTC<3s`，从而无偏汇报 `Cyclist Passing Rate (%)` 与 `Cyclist Mean Speed (m/s)`。
+> - 默认启用 `--drain-cyclists`：回合内所有 AV 到达或结束后，调用 `AVCyclistParallelEnv.drain_remaining_cyclists()` 在 **3000 子步（300 s）安全上限**内继续推进 SUMO，直到没有仍在路上/待发车的骑行者；一旦检测到全部剩余车辆 `<0.1 m/s` 连续 `>=60s`（真实 gridlock），立即提前退出并设置 `gridlock=True` / `cyclist_drain_censored=True`，不再空转。
+> - 排空阶段碰撞会转发给 `MetricsTracker`，但不会修改 `av_active_substeps` / `av_cyclist_coactive_substeps` / `TTC<3s` / `CycTTC<3s` 等 AV 指标；主表统一汇报 **raw 全样本均值**，`run_baseline.py` 额外打印的 `Gridlock Rate (%)` 与 `valid` 仅作异常诊断（不得用 `valid` 剔除 RL 策略自身停滞造成的失败回合）。
 > - 传入 `--no-drain-cyclists` 可关闭排空，直接统计所有 AV 结束瞬间的原始指标。
 
 ---

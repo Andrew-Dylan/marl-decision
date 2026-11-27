@@ -13,6 +13,7 @@
     <processing>
         <collision.check-junctions value="true"/>
         <collision.action value="warn"/>
+        <collision.mingap-factor value="0.0"/>
         <time-to-teleport value="-1"/>
     </processing>
 
