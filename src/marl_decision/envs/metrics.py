@@ -42,6 +42,7 @@ class EpisodeMetrics:
     cyclist_arrived_safely: int = 0
     max_connector_queue: int = 0
     connector_edge_queues: dict[str, int] = field(default_factory=dict)
+    occluded_idm_blind_substeps: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize metrics to a plain Python dictionary."""
@@ -122,6 +123,7 @@ class MetricsTracker:
         self._av_timeout: bool = False
         self._cyclist_drain_censored: bool = False
         self._gridlock: bool = False
+        self._occluded_idm_blind_substeps: int = 0
 
         self._max_connector_queue: int = 0
         self._connector_edge_max: dict[str, int] = {e: 0 for e in self.connector_edge_ids}
@@ -132,14 +134,17 @@ class MetricsTracker:
         av_timeout: bool | None = None,
         cyclist_drain_censored: bool | None = None,
         gridlock: bool | None = None,
+        occluded_idm_blind_substeps: int | None = None,
     ) -> None:
-        """Record episode-level timeout, drain-censoring, or gridlock flags."""
+        """Record episode-level timeout, drain-censoring, gridlock, or blind-substep flags."""
         if av_timeout is not None:
             self._av_timeout = bool(av_timeout)
         if cyclist_drain_censored is not None:
             self._cyclist_drain_censored = bool(cyclist_drain_censored)
         if gridlock is not None:
             self._gridlock = bool(gridlock)
+        if occluded_idm_blind_substeps is not None:
+            self._occluded_idm_blind_substeps = max(0, int(occluded_idm_blind_substeps))
 
     def update(self, snapshot: SimSnapshot) -> None:
         """Ingest one 0.1s physics sub-step snapshot."""
@@ -353,4 +358,5 @@ class MetricsTracker:
             cyclist_arrived_safely=len(safe_cyc_arrivals),
             max_connector_queue=self._max_connector_queue,
             connector_edge_queues=dict(self._connector_edge_max),
+            occluded_idm_blind_substeps=self._occluded_idm_blind_substeps,
         )

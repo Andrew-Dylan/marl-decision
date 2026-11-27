@@ -1,0 +1,140 @@
+"""Configuration schema for IPPO / MAPPO and M1-M4 ablation flags."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+from typing import Any
+
+SCHEMA_VERSION: str = "mdp_v2_1.0"
+
+
+@dataclass
+class AlgoConfig:
+    """Unified full-stack MARL algorithm configuration with explicit M1-M4 ablation flags."""
+
+    algo: str = "mappo"
+    parameter_sharing: bool = True
+    centralized_critic: bool = True
+    use_action_mask: bool = True
+
+    # Modular architecture & innovation flags (all advanced flags default False)
+    use_recurrent: bool = False
+    use_entity_attn: bool = False
+    use_belief: bool = False
+    belief_dim: int = 24
+    belief_loss_coef: float = 0.5
+    use_shield: bool = False
+    use_lagrangian: bool = False
+
+    # Cost & Lagrangian hyperparameters (costs logged in M1+M2 without gradient updates)
+    cost_limit: float = 0.05
+    lagrangian_lr: float = 1e-2
+    lambda_init: float = 0.0
+    lambda_max: float = 10.0
+    cost_ttc_weight: float = 0.1
+    cost_ttc_threshold: float = 2.0
+
+    # Optimization & network hyperparameters
+    lr: float = 3e-4
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    clip_eps: float = 0.2
+    value_coef: float = 0.5
+    clip_value_loss: bool = True
+    entropy_coef: float = 0.01
+    max_grad_norm: float = 0.5
+    actor_hidden_dims: tuple[int, ...] = (128, 128)
+    critic_hidden_dims: tuple[int, ...] = (256, 256)
+    rnn_hidden_dim: int = 128
+    entity_embed_dim: int = 48
+    entity_num_heads: int = 4
+
+    # Rollout & training schedule
+    rollout_steps: int = 512
+    seq_len: int = 16
+    burn_in: int = 0
+    num_minibatches: int = 8
+    update_epochs: int = 8
+    total_timesteps: int = 500_000
+    eval_interval_updates: int = 20
+    eval_episodes: int = 5
+    save_interval_updates: int = 20
+    device: str = "cpu"
+    schema_version: str = SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        self.algo = str(self.algo).strip().lower()
+        if self.algo not in ("ippo", "mappo"):
+            raise ValueError(f"Unsupported algo '{self.algo}'. Expected 'ippo' or 'mappo'.")
+        if self.algo == "ippo":
+            self.centralized_critic = False
+        if int(self.belief_dim) not in (18, 24):
+            raise ValueError(f"Unsupported belief_dim={self.belief_dim}; expected 18 or 24.")
+        self.belief_dim = int(self.belief_dim)
+        self.actor_hidden_dims = tuple(int(h) for h in self.actor_hidden_dims)
+        self.critic_hidden_dims = tuple(int(h) for h in self.critic_hidden_dims)
+        if not self.actor_hidden_dims or not self.critic_hidden_dims:
+            raise ValueError("actor_hidden_dims and critic_hidden_dims must be non-empty.")
+
+    @classmethod
+    def from_dict(cls, cfg: Mapping[str, Any]) -> AlgoConfig:
+        """Build ``AlgoConfig`` from a YAML dictionary (supporting legacy keys)."""
+        algo = str(cfg.get("algo", "mappo")).strip().lower()
+        legacy_hidden = cfg.get("hidden_dims")
+        default_actor = legacy_hidden if legacy_hidden is not None else (128, 128)
+        default_critic = (
+            legacy_hidden if (legacy_hidden is not None and algo == "ippo") else (256, 256)
+        )
+        return cls(
+            algo=algo,
+            parameter_sharing=bool(cfg.get("parameter_sharing", True)),
+            centralized_critic=bool(
+                cfg.get("centralized_critic", algo != "ippo")
+            ),
+            use_action_mask=bool(cfg.get("use_action_mask", True)),
+            use_recurrent=bool(cfg.get("use_recurrent", False)),
+            use_entity_attn=bool(cfg.get("use_entity_attn", False)),
+            use_belief=bool(cfg.get("use_belief", False)),
+            belief_dim=int(cfg.get("belief_dim", 24)),
+            belief_loss_coef=float(cfg.get("belief_loss_coef", 0.5)),
+            use_shield=bool(cfg.get("use_shield", False)),
+            use_lagrangian=bool(cfg.get("use_lagrangian", False)),
+            cost_limit=float(cfg.get("cost_limit", 0.05)),
+            lagrangian_lr=float(cfg.get("lagrangian_lr", 1e-2)),
+            lambda_init=float(cfg.get("lambda_init", 0.0)),
+            lambda_max=float(cfg.get("lambda_max", 10.0)),
+            cost_ttc_weight=float(cfg.get("cost_ttc_weight", 0.1)),
+            cost_ttc_threshold=float(cfg.get("cost_ttc_threshold", 2.0)),
+            lr=float(cfg.get("lr", 3e-4)),
+            gamma=float(cfg.get("gamma", 0.99)),
+            gae_lambda=float(cfg.get("gae_lambda", 0.95)),
+            clip_eps=float(cfg.get("clip_eps", 0.2)),
+            value_coef=float(cfg.get("value_coef", 0.5)),
+            clip_value_loss=bool(cfg.get("clip_value_loss", True)),
+            entropy_coef=float(cfg.get("entropy_coef", 0.01)),
+            max_grad_norm=float(cfg.get("max_grad_norm", 0.5)),
+            actor_hidden_dims=tuple(cfg.get("actor_hidden_dims", default_actor)),
+            critic_hidden_dims=tuple(cfg.get("critic_hidden_dims", default_critic)),
+            rnn_hidden_dim=int(cfg.get("rnn_hidden_dim", 128)),
+            entity_embed_dim=int(cfg.get("entity_embed_dim", 48)),
+            entity_num_heads=int(cfg.get("entity_num_heads", 4)),
+            rollout_steps=int(cfg.get("rollout_steps", cfg.get("batch_size", 512))),
+            seq_len=int(cfg.get("seq_len", 16)),
+            burn_in=int(cfg.get("burn_in", 0)),
+            num_minibatches=int(cfg.get("num_minibatches", 8)),
+            update_epochs=int(cfg.get("update_epochs", 8)),
+            total_timesteps=int(cfg.get("total_timesteps", 500_000)),
+            eval_interval_updates=int(cfg.get("eval_interval_updates", 20)),
+            eval_episodes=int(cfg.get("eval_episodes", 5)),
+            save_interval_updates=int(cfg.get("save_interval_updates", 20)),
+            device=str(cfg.get("device", "cpu")),
+            schema_version=str(cfg.get("schema_version", SCHEMA_VERSION)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to plain JSON/checkpoint-friendly dictionary."""
+        out = asdict(self)
+        out["actor_hidden_dims"] = list(self.actor_hidden_dims)
+        out["critic_hidden_dims"] = list(self.critic_hidden_dims)
+        return out

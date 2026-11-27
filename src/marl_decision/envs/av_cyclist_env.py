@@ -26,6 +26,7 @@ from marl_decision.envs.observation import (
 from marl_decision.envs.reward import RewardCalculator, RewardConfig
 from marl_decision.envs.route_generator import EpisodeRoutePlan, RouteGenerator
 from marl_decision.envs.sumo_backend import SumoBackend, SumoBackendConfig
+from marl_decision.envs.visibility import compute_cyclist_visibility
 
 
 class AVCyclistParallelEnv(ParallelEnv):
@@ -40,7 +41,7 @@ class AVCyclistParallelEnv(ParallelEnv):
     - Per-agent ``infos[agent]["action_mask"]`` (bool array of shape ``(num_actions,)``)
       masking invalid lane changes into non-existent or dedicated ``bicycle`` lanes
       (and enforcing red-light stopping when ``enforce_red_light_stop`` is enabled).
-    - Switchable ``traci`` / ``libsumo`` SUMO backend and ``rl`` / ``idm`` control modes.
+    - Switchable ``traci`` / ``libsumo`` SUMO backend and ``rl`` / ``idm`` / ``occluded_idm`` control modes.
     """
 
     metadata = {"name": "av_cyclist_sumo_v0", "render_modes": ["human"]}
@@ -232,6 +233,7 @@ class AVCyclistParallelEnv(ParallelEnv):
         self._last_snapshot: SimSnapshot | None = None
         self._last_movement_sim_time: float = -1.0
         self._gridlock: bool = False
+        self._occluded_idm_blind_substeps: int = 0
         self._metrics_tracker = MetricsTracker(
             ttc_threshold=self.reward_config.ttc_threshold,
             cyclist_vclass=self.obs_config.cyclist_vclass,
@@ -303,11 +305,11 @@ class AVCyclistParallelEnv(ParallelEnv):
             )
 
     def set_control_mode(self, mode: str) -> None:
-        """Switch AV control mode between ``"rl"`` and ``"idm"``."""
+        """Switch AV control mode between ``"rl"``, ``"idm"``, and ``"occluded_idm"``."""
         normalized = str(mode).strip().lower()
-        if normalized not in ("rl", "idm"):
+        if normalized not in ("rl", "idm", "occluded_idm"):
             raise ValueError(
-                f"Unsupported control_mode '{mode}'. Expected 'rl' or 'idm'."
+                f"Unsupported control_mode '{mode}'. Expected 'rl', 'idm', or 'occluded_idm'."
             )
         self.control_mode = normalized
 
@@ -353,6 +355,9 @@ class AVCyclistParallelEnv(ParallelEnv):
         """Return completed episode metrics (or current accumulated metrics mid-episode)."""
         if self._last_episode_metrics is not None:
             return self._last_episode_metrics
+        self._metrics_tracker.set_episode_flags(
+            occluded_idm_blind_substeps=self._occluded_idm_blind_substeps
+        )
         return self._metrics_tracker.compute()
 
     # ------------------------------------------------------------------
@@ -564,7 +569,7 @@ class AVCyclistParallelEnv(ParallelEnv):
             if vid in self._configured_avs or vid not in active_set:
                 continue
             try:
-                if self.control_mode == "idm":
+                if self.control_mode in ("idm", "occluded_idm"):
                     conn.vehicle.setSpeedMode(vid, self.baseline_speed_mode)
                     conn.vehicle.setLaneChangeMode(vid, self.baseline_lane_change_mode)
                     conn.vehicle.setSpeed(vid, -1.0)
@@ -693,6 +698,122 @@ class AVCyclistParallelEnv(ParallelEnv):
             except Exception:
                 continue
 
+    def _apply_occluded_idm_substep(
+        self,
+        conn: Any,
+        step_agents: list[str],
+        current_vehicles: dict[str, VehicleState],
+    ) -> None:
+        """Suppress SUMO omniscient yielding solely when active foes/leaders are LOS-occluded cyclists."""
+        active_ids = set(conn.vehicle.getIDList())
+        if not self.obs_config.cyclist_los_occlusion:
+            for vid in step_agents:
+                if vid in active_ids:
+                    try:
+                        conn.vehicle.setSpeedMode(vid, self.baseline_speed_mode)
+                        conn.vehicle.setSpeed(vid, -1.0)
+                    except Exception:
+                        continue
+            return
+
+        r_range = float(self.obs_config.perception_range)
+        cyc_vclass = self.obs_config.cyclist_vclass
+        min_vis_ratio = float(self.obs_config.los_min_vis_ratio)
+        num_rays = int(self.obs_config.los_num_rays)
+        motorized_all = tuple(
+            v for v in current_vehicles.values() if v.vclass != cyc_vclass
+        )
+
+        for vid in step_agents:
+            if vid not in active_ids:
+                continue
+            ego = current_vehicles.get(vid)
+            if ego is None:
+                continue
+            m_other = tuple(v for v in motorized_all if v.veh_id != vid)
+            try:
+                foes = conn.vehicle.getJunctionFoes(vid, r_range)
+            except Exception:
+                foes = ()
+            resp_foes = [f for f in foes if len(f) > 7 and f[7] and f[0] in current_vehicles]
+
+            has_vis_junc_foe = False
+            has_occ_junc_cyc = False
+            for f in resp_foes:
+                fv = current_vehicles[f[0]]
+                if fv.vclass != cyc_vclass:
+                    has_vis_junc_foe = True
+                    break
+                vis = compute_cyclist_visibility(
+                    ego,
+                    fv,
+                    m_other,
+                    perception_range=r_range,
+                    cyclist_vclass=cyc_vclass,
+                    min_vis_ratio=min_vis_ratio,
+                    num_rays=num_rays,
+                )
+                if vis.visible:
+                    has_vis_junc_foe = True
+                    break
+                has_occ_junc_cyc = True
+
+            try:
+                ldr = conn.vehicle.getLeader(vid, r_range)
+            except Exception:
+                ldr = None
+            has_occ_leader_cyc = False
+            vis_leader: tuple[VehicleState, float] | None = None
+            if ldr is not None and ldr[0] in current_vehicles:
+                lv = current_vehicles[ldr[0]]
+                if lv.vclass == cyc_vclass:
+                    lvis = compute_cyclist_visibility(
+                        ego,
+                        lv,
+                        m_other,
+                        perception_range=r_range,
+                        cyclist_vclass=cyc_vclass,
+                        min_vis_ratio=min_vis_ratio,
+                        num_rays=num_rays,
+                    )
+                    if lvis.visible:
+                        vis_leader = (lv, float(ldr[1]))
+                    else:
+                        has_occ_leader_cyc = True
+                else:
+                    vis_leader = (lv, float(ldr[1]))
+
+            if (has_occ_junc_cyc and not has_vis_junc_foe) or has_occ_leader_cyc:
+                v_des = self._edge_speed_limit(ego)
+                if vis_leader is not None:
+                    try:
+                        v_follow = conn.vehicle.getFollowSpeed(
+                            vid,
+                            float(ego.speed),
+                            max(0.0, vis_leader[1]),
+                            float(vis_leader[0].speed),
+                            4.5,
+                            vis_leader[0].veh_id,
+                        )
+                        v_des = min(v_des, max(0.0, float(v_follow)))
+                    except Exception:
+                        pass
+                if self._needs_red_light_stop(ego):
+                    v_des = min(v_des, self._red_light_safe_speed(ego))
+                target_v = min(v_des, max(0.0, float(ego.speed) + 2.6 * float(self.sim_step_length)))
+                try:
+                    conn.vehicle.setSpeedMode(vid, 22)
+                    conn.vehicle.setSpeed(vid, max(0.0, float(target_v)))
+                    self._occluded_idm_blind_substeps += 1
+                except Exception:
+                    continue
+            else:
+                try:
+                    conn.vehicle.setSpeedMode(vid, self.baseline_speed_mode)
+                    conn.vehicle.setSpeed(vid, -1.0)
+                except Exception:
+                    continue
+
     def _record_cyclist_lifecycle(self, snap: SimSnapshot) -> None:
         """Track spawned and finished cyclists across substeps for unbiased post-episode drain."""
         cyc_vclass = self.obs_config.cyclist_vclass
@@ -789,7 +910,9 @@ class AVCyclistParallelEnv(ParallelEnv):
             censored = self._has_remaining_cyclists(conn, self._last_snapshot)
             self._gridlock = bool(self._gridlock or already_gridlocked)
             self._metrics_tracker.set_episode_flags(
-                cyclist_drain_censored=censored, gridlock=already_gridlocked
+                cyclist_drain_censored=censored,
+                gridlock=already_gridlocked,
+                occluded_idm_blind_substeps=self._occluded_idm_blind_substeps,
             )
             ep_metrics = self._metrics_tracker.compute()
             self._last_episode_metrics = ep_metrics
@@ -801,7 +924,9 @@ class AVCyclistParallelEnv(ParallelEnv):
             self._gridlock = True
             censored = self._has_remaining_cyclists(conn, self._last_snapshot)
             self._metrics_tracker.set_episode_flags(
-                cyclist_drain_censored=censored, gridlock=True
+                cyclist_drain_censored=censored,
+                gridlock=True,
+                occluded_idm_blind_substeps=self._occluded_idm_blind_substeps,
             )
             ep_metrics = self._metrics_tracker.compute()
             self._last_episode_metrics = ep_metrics
@@ -809,7 +934,7 @@ class AVCyclistParallelEnv(ParallelEnv):
 
         # If the episode ended by max_steps truncation while any RL AV is still active,
         # hand control back to SUMO's safe IDM so it does not stall or block cyclists.
-        if self.control_mode == "rl":
+        if self.control_mode in ("rl", "occluded_idm"):
             active_now = set(conn.vehicle.getIDList())
             for aid in active_now & self._av_id_set:
                 try:
@@ -882,7 +1007,9 @@ class AVCyclistParallelEnv(ParallelEnv):
         gridlock = bool(self._gridlock or self._is_gridlocked(now))
         self._gridlock = gridlock
         self._metrics_tracker.set_episode_flags(
-            cyclist_drain_censored=censored, gridlock=gridlock
+            cyclist_drain_censored=censored,
+            gridlock=gridlock,
+            occluded_idm_blind_substeps=self._occluded_idm_blind_substeps,
         )
         ep_metrics = self._metrics_tracker.compute()
         self._last_episode_metrics = ep_metrics
@@ -932,6 +1059,7 @@ class AVCyclistParallelEnv(ParallelEnv):
         self._last_episode_metrics = None
         self._last_movement_sim_time = -1.0
         self._gridlock = False
+        self._occluded_idm_blind_substeps = 0
         self.reward_calculator.reset()
 
         route_file_arg: str | None = None
@@ -1047,10 +1175,10 @@ class AVCyclistParallelEnv(ParallelEnv):
         collided_this_step: set[str] = set()
 
         for substep_idx in range(self.action_repeat):
+            step_vehicles = (
+                pre_vehicles if substep_idx == 0 else substeps[-1].vehicles
+            )
             if self.control_mode == "rl":
-                step_vehicles = (
-                    pre_vehicles if substep_idx == 0 else substeps[-1].vehicles
-                )
                 self._apply_rl_substep_actions(
                     conn=conn,
                     step_agents=step_agents,
@@ -1058,6 +1186,12 @@ class AVCyclistParallelEnv(ParallelEnv):
                     current_vehicles=step_vehicles,
                     pre_step_masks=pre_masks,
                     substep_idx=substep_idx,
+                )
+            elif self.control_mode == "occluded_idm":
+                self._apply_occluded_idm_substep(
+                    conn=conn,
+                    step_agents=step_agents,
+                    current_vehicles=step_vehicles,
                 )
 
             self._backend.step()
@@ -1153,7 +1287,9 @@ class AVCyclistParallelEnv(ParallelEnv):
             gridlock = bool(self._gridlock or self._is_gridlocked(final_snap.sim_time))
             self._gridlock = gridlock
             self._metrics_tracker.set_episode_flags(
-                av_timeout=av_timeout, gridlock=gridlock
+                av_timeout=av_timeout,
+                gridlock=gridlock,
+                occluded_idm_blind_substeps=self._occluded_idm_blind_substeps,
             )
             ep_metrics = self._metrics_tracker.compute()
             self._last_episode_metrics = ep_metrics

@@ -1,17 +1,34 @@
-# Phase 2 placeholder: Multi-Agent PPO (CTDE with centralized critic & parameter sharing)
+# Multi-Agent PPO (CTDE: agent-specific centralized critic [state(228), obs_i(92)] + parameter sharing)
 algo: mappo
 parameter_sharing: true
-centralized_critic: true    # Consumes fixed-capacity masked env.state() for curriculum transfer
+centralized_critic: true
 use_action_mask: true
+
+use_recurrent: false
+use_entity_attn: false
+use_belief: false
+belief_dim: 24
+use_shield: false
+use_lagrangian: false
+
 lr: 3.0e-4
 gamma: 0.99
 gae_lambda: 0.95
 clip_eps: 0.2
-value_coef: 1.0
+value_coef: 0.5
+clip_value_loss: true
 entropy_coef: 0.01
+max_grad_norm: 0.5
 actor_hidden_dims: [128, 128]
 critic_hidden_dims: [256, 256]
-batch_size: 4096
+
+rollout_steps: 512
+seq_len: 16
+burn_in: 0
 num_minibatches: 8
 update_epochs: 8
 total_timesteps: 1000000
+eval_interval_updates: 20
+eval_episodes: 5
+save_interval_updates: 20
+device: cpu

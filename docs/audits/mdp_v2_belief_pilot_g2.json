@@ -1,0 +1,255 @@
+{
+  "gate": "G2",
+  "config": {
+    "seq_len": 16,
+    "epochs": 12,
+    "batch_size": 512,
+    "lr": 0.0015,
+    "seed": 42,
+    "presets": [
+      "utbm_hard_v2",
+      "utbm_medium_v2"
+    ],
+    "splits": {
+      "train_hard_seeds": [
+        0,
+        99
+      ],
+      "train_med_seeds": [
+        1000,
+        1059
+      ],
+      "cal_hard_seeds": [
+        100,
+        129
+      ],
+      "cal_med_seeds": [
+        1060,
+        1079
+      ],
+      "test_hard_seeds": [
+        130,
+        159
+      ],
+      "test_med_seeds": [
+        1080,
+        1099
+      ]
+    }
+  },
+  "dataset_stats": {
+    "train": {
+      "episodes": 160,
+      "agent_trajectories": 1520,
+      "samples": 324776,
+      "cell_pos_rate": 0.010389,
+      "any_hidden_rate": 0.214717,
+      "elapsed_s": 79.91
+    },
+    "cal": {
+      "episodes": 50,
+      "agent_trajectories": 470,
+      "samples": 100604,
+      "cell_pos_rate": 0.010829,
+      "any_hidden_rate": 0.223599,
+      "elapsed_s": 24.53
+    },
+    "test": {
+      "episodes": 50,
+      "agent_trajectories": 470,
+      "samples": 101205,
+      "cell_pos_rate": 0.010928,
+      "any_hidden_rate": 0.224712,
+      "elapsed_s": 24.7
+    }
+  },
+  "criteria": {
+    "best_gru_cell_auroc_gte": 0.8,
+    "best_gru_calibrated_ece_lte": 0.05,
+    "best_gru_beats_single_frame_mlp": true
+  },
+  "best_gru_model": "GRU-EntityAttn",
+  "gate_g2_pass": true,
+  "models": [
+    {
+      "model": "SingleFrame-MLP",
+      "params": 104024,
+      "train_time_s": 14.66,
+      "platt_a": 0.27244,
+      "platt_b": -2.06288,
+      "test_cell_pos_rate": 0.01093,
+      "test_cell_auroc": 0.8995,
+      "test_cell_pr_auc": 0.165,
+      "test_raw_ece": 0.01498,
+      "test_calibrated_ece": 0.00085,
+      "test_brier": 0.00984,
+      "test_any_hidden_auroc": 0.7786,
+      "test_any_hidden_pr_auc": 0.4759,
+      "risk_slices": {
+        "vis_within_3s": {
+          "pos_steps": 8831,
+          "any_auroc": 0.8003,
+          "mean_pred_prob": 0.3601
+        },
+        "never_visible": {
+          "pos_steps": 6410,
+          "any_auroc": 0.7972,
+          "mean_pred_prob": 0.3657
+        },
+        "near_conflict": {
+          "pos_steps": 8062,
+          "any_auroc": 0.8195,
+          "mean_pred_prob": 0.3823
+        }
+      },
+      "per_preset": {
+        "utbm_hard_v2": {
+          "samples": 73327,
+          "cell_pos_rate": 0.01271,
+          "cell_auroc": 0.8941,
+          "cell_pr_auc": 0.1635,
+          "calibrated_ece": 0.00231
+        },
+        "utbm_medium_v2": {
+          "samples": 27878,
+          "cell_pos_rate": 0.00624,
+          "cell_auroc": 0.9183,
+          "cell_pr_auc": 0.1997,
+          "calibrated_ece": 0.00339
+        }
+      },
+      "split_conformal_90": {
+        "target_coverage": 0.9,
+        "cal_episodes": 50,
+        "test_episodes": 50,
+        "q_hat": 0.80132,
+        "test_episode_coverage": 0.98,
+        "test_episode_avg_set_size": 1.52,
+        "test_all_steps_coverage": 0.9412,
+        "test_all_steps_avg_set_size": 1.4198,
+        "pos_cell_conformal_tau": 0.00245,
+        "pos_cell_test_recall": 0.9507
+      }
+    },
+    {
+      "model": "GRU-MLP",
+      "params": 105720,
+      "train_time_s": 160.13,
+      "platt_a": 0.24489,
+      "platt_b": -1.62925,
+      "test_cell_pos_rate": 0.01093,
+      "test_cell_auroc": 0.9151,
+      "test_cell_pr_auc": 0.2331,
+      "test_raw_ece": 0.01218,
+      "test_calibrated_ece": 0.00115,
+      "test_brier": 0.00934,
+      "test_any_hidden_auroc": 0.85,
+      "test_any_hidden_pr_auc": 0.676,
+      "risk_slices": {
+        "vis_within_3s": {
+          "pos_steps": 8831,
+          "any_auroc": 0.8968,
+          "mean_pred_prob": 0.5143
+        },
+        "never_visible": {
+          "pos_steps": 6410,
+          "any_auroc": 0.8602,
+          "mean_pred_prob": 0.4496
+        },
+        "near_conflict": {
+          "pos_steps": 8062,
+          "any_auroc": 0.9099,
+          "mean_pred_prob": 0.5298
+        }
+      },
+      "per_preset": {
+        "utbm_hard_v2": {
+          "samples": 73327,
+          "cell_pos_rate": 0.01271,
+          "cell_auroc": 0.9133,
+          "cell_pr_auc": 0.2372,
+          "calibrated_ece": 0.00158
+        },
+        "utbm_medium_v2": {
+          "samples": 27878,
+          "cell_pos_rate": 0.00624,
+          "cell_auroc": 0.9125,
+          "cell_pr_auc": 0.2216,
+          "calibrated_ece": 0.00181
+        }
+      },
+      "split_conformal_90": {
+        "target_coverage": 0.9,
+        "cal_episodes": 50,
+        "test_episodes": 50,
+        "q_hat": 0.60402,
+        "test_episode_coverage": 0.92,
+        "test_episode_avg_set_size": 1.14,
+        "test_all_steps_coverage": 0.8883,
+        "test_all_steps_avg_set_size": 1.1039,
+        "pos_cell_conformal_tau": 0.00241,
+        "pos_cell_test_recall": 0.9406
+      }
+    },
+    {
+      "model": "GRU-EntityAttn",
+      "params": 107928,
+      "train_time_s": 415.03,
+      "platt_a": 0.3598,
+      "platt_b": -1.68591,
+      "test_cell_pos_rate": 0.01093,
+      "test_cell_auroc": 0.9335,
+      "test_cell_pr_auc": 0.2903,
+      "test_raw_ece": 0.01303,
+      "test_calibrated_ece": 0.0009,
+      "test_brier": 0.00893,
+      "test_any_hidden_auroc": 0.8588,
+      "test_any_hidden_pr_auc": 0.668,
+      "risk_slices": {
+        "vis_within_3s": {
+          "pos_steps": 8831,
+          "any_auroc": 0.9057,
+          "mean_pred_prob": 0.5336
+        },
+        "never_visible": {
+          "pos_steps": 6410,
+          "any_auroc": 0.8664,
+          "mean_pred_prob": 0.4606
+        },
+        "near_conflict": {
+          "pos_steps": 8062,
+          "any_auroc": 0.9174,
+          "mean_pred_prob": 0.567
+        }
+      },
+      "per_preset": {
+        "utbm_hard_v2": {
+          "samples": 73327,
+          "cell_pos_rate": 0.01271,
+          "cell_auroc": 0.929,
+          "cell_pr_auc": 0.2895,
+          "calibrated_ece": 0.00168
+        },
+        "utbm_medium_v2": {
+          "samples": 27878,
+          "cell_pos_rate": 0.00624,
+          "cell_auroc": 0.9491,
+          "cell_pr_auc": 0.3222,
+          "calibrated_ece": 0.00255
+        }
+      },
+      "split_conformal_90": {
+        "target_coverage": 0.9,
+        "cal_episodes": 50,
+        "test_episodes": 50,
+        "q_hat": 0.66867,
+        "test_episode_coverage": 0.96,
+        "test_episode_avg_set_size": 1.12,
+        "test_all_steps_coverage": 0.9034,
+        "test_all_steps_avg_set_size": 1.1392,
+        "pos_cell_conformal_tau": 0.00452,
+        "pos_cell_test_recall": 0.9105
+      }
+    }
+  ]
+}

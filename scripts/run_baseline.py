@@ -13,7 +13,9 @@ from typing import Any
 
 import numpy as np
 
+from marl_decision.algos.ppo import CheckpointPolicy
 from marl_decision.baselines.idm_policy import IDMPolicy
+from marl_decision.baselines.occluded_idm_policy import OccludedIDMPolicy
 from marl_decision.baselines.random_policy import RandomPolicy
 from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
 from marl_decision.utils.config import load_config
@@ -32,9 +34,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--policy",
         type=str,
-        choices=("random", "idm"),
+        choices=("random", "idm", "occluded_idm", "checkpoint"),
         default="idm",
-        help="Baseline policy to evaluate ('random' or 'idm').",
+        help="Policy to evaluate ('random', 'idm', 'occluded_idm', or 'checkpoint').",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default=None,
+        help="Path to trained .pt checkpoint (required when --policy checkpoint).",
+    )
+    parser.add_argument(
+        "--stochastic",
+        action="store_true",
+        help="Sample stochastically from checkpoint policy instead of deterministic argmax.",
     )
     parser.add_argument(
         "--backend",
@@ -175,6 +188,7 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
     total_collisions = [float(r["total_collisions"]) for r in episode_records]
     cyclist_collisions = [float(r["cyclist_collisions"]) for r in episode_records]
     mean_return = [float(r["mean_av_return"]) for r in episode_records]
+    blind_substeps = [float(r.get("occluded_idm_blind_substeps", 0.0)) for r in episode_records]
 
     return {
         "av_spawned": _stats(av_spawned),
@@ -201,6 +215,7 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
         "mean_inference_ms": _stats(mean_inference_ms),
         "max_connector_queue": _stats(max_connector_queue),
         "mean_av_return": _stats(mean_return),
+        "occluded_idm_blind_substeps": _stats(blind_substeps),
     }
 
 
@@ -216,6 +231,8 @@ def evaluate_baseline(
     keep_open: bool = False,
     max_steps: int | None = None,
     drain_cyclists: bool = True,
+    checkpoint_path: str | Path | None = None,
+    stochastic: bool = False,
     verbose: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run ``episodes`` evaluation rollouts and return per-episode and aggregated metrics."""
@@ -237,16 +254,29 @@ def evaluate_baseline(
     if max_steps is not None:
         cfg.setdefault("scenario", {})["max_steps"] = int(max_steps)
 
-    control_mode = "idm" if policy_name == "idm" else "rl"
+    control_mode = (
+        policy_name if policy_name in ("idm", "occluded_idm") else "rl"
+    )
     env = AVCyclistParallelEnv(cfg, backend=sim_cfg.get("backend"), control_mode=control_mode)
 
     if policy_name == "random":
-        policy: RandomPolicy | IDMPolicy = RandomPolicy(num_actions=env.num_actions, seed=seed)
+        policy: RandomPolicy | IDMPolicy | OccludedIDMPolicy | CheckpointPolicy = RandomPolicy(
+            num_actions=env.num_actions, seed=seed
+        )
     elif policy_name == "idm":
         policy = IDMPolicy(env=env, num_actions=env.num_actions, seed=seed)
+    elif policy_name == "occluded_idm":
+        policy = OccludedIDMPolicy(env=env, num_actions=env.num_actions, seed=seed)
+    elif policy_name == "checkpoint":
+        if not checkpoint_path:
+            env.close()
+            raise ValueError("--checkpoint path is required when --policy checkpoint is used.")
+        policy = CheckpointPolicy.from_path(checkpoint_path, stochastic=stochastic)
     else:
         env.close()
-        raise ValueError(f"Unsupported policy '{policy_name}'. Expected 'random' or 'idm'.")
+        raise ValueError(
+            f"Unsupported policy '{policy_name}'. Expected 'random', 'idm', 'occluded_idm', or 'checkpoint'."
+        )
 
     policy.configure_env(env)
 
@@ -538,6 +568,16 @@ def evaluate_baseline(
                 ),
             ),
         ]
+        if policy_name == "occluded_idm":
+            rows.append(
+                (
+                    "Occluded-IDM Blind Substeps",
+                    _format_mean_std(
+                        [float(r.get("occluded_idm_blind_substeps", 0.0)) for r in episode_records],
+                        precision=2,
+                    ),
+                )
+            )
         label_width = max(len(label) for label, _ in rows)
         for label, value in rows:
             print(f"  {label:<{label_width}s} : {value}")
@@ -564,6 +604,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         keep_open=args.keep_open,
         max_steps=args.max_steps,
         drain_cyclists=args.drain_cyclists,
+        checkpoint_path=args.checkpoint,
+        stochastic=args.stochastic,
         verbose=True,
     )
 

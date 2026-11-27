@@ -22,6 +22,7 @@
 | `12` | [用户明确提出的要求与约束](12_user_requirements_and_constraints.md) | 技术栈、地图保留、红绿灯设定、渐进工作流、绝对禁忌与算力/额度约束 | 已初填待审 |
 | `13` | [当前研究进度及尚未解决的问题](13_current_progress_and_open_issues.md) | Phase 1 完成清单、未提交改动现状及待解决的 Phase 2/3 技术与理论问题 | 已初填待审 |
 | `14` | [下一步研究计划及任务优先级](14_next_steps_and_priorities.md) | 按 P0/P1/P2 排序的 Phase 2A/2B/2C 与 Phase 3 VR 联调路线图 | 已初填待审 |
+| `15` | [MDP v2 规范：遮挡感知、极坐标信念与 Stage S0–S4 门控](15_mdp_v2_spec.md) | `92/228/7` 冻结契约、5 射线 2D OBB 遮挡、24 维极坐标风险信念、回合级 Split Conformal 协议 | **新增（Stage S0）** |
 
 ## 关联工程文档
 

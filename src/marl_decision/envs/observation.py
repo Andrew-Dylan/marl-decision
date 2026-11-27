@@ -9,6 +9,12 @@ from typing import Any
 
 import numpy as np
 
+from marl_decision.envs.visibility import (
+    DEFAULT_LOS_MIN_VIS_RATIO,
+    DEFAULT_LOS_NUM_RAYS,
+    compute_cyclist_visibility,
+)
+
 _GREEN_OR_OFF_TLS_STATES = frozenset({"G", "g", "O", "o"})
 
 
@@ -29,6 +35,10 @@ class ObservationConfig:
     max_remaining_dist_m: float = 200.0
     max_global_hdvs: int = 20
     max_global_tls: int = 10
+    cyclist_los_occlusion: bool = False
+    include_neighbor_heading_accel: bool = False
+    los_min_vis_ratio: float = DEFAULT_LOS_MIN_VIS_RATIO
+    los_num_rays: int = DEFAULT_LOS_NUM_RAYS
 
     @classmethod
     def from_dict(
@@ -54,6 +64,14 @@ class ObservationConfig:
             max_remaining_dist_m=float(obs_cfg.get("max_remaining_dist_m", 200.0)),
             max_global_hdvs=int(obs_cfg.get("max_global_hdvs", 20)),
             max_global_tls=int(obs_cfg.get("max_global_tls", 10)),
+            cyclist_los_occlusion=bool(obs_cfg.get("cyclist_los_occlusion", False)),
+            include_neighbor_heading_accel=bool(
+                obs_cfg.get("include_neighbor_heading_accel", False)
+            ),
+            los_min_vis_ratio=float(
+                obs_cfg.get("los_min_vis_ratio", DEFAULT_LOS_MIN_VIS_RATIO)
+            ),
+            los_num_rays=int(obs_cfg.get("los_num_rays", DEFAULT_LOS_NUM_RAYS)),
         )
 
 
@@ -837,6 +855,7 @@ class ObservationBuilder:
     TLS_FEATURES: int = 2          # [min(tls_dist / R, 1.0), tls_is_green_or_none]
     CYCLIST_FEATURES: int = 6
     VEHICLE_FEATURES: int = 6
+    NEIGHBOR_KINEMATIC_EXTRA_FEATURES: int = 3  # [cos_dtheta, sin_dtheta, clip(accel/5.0, -1, 1)]
     GLOBAL_AV_FEATURES: int = 6
     GLOBAL_CYCLIST_FEATURES: int = 6
     GLOBAL_HDV_FEATURES: int = 5   # [exists, (x - cx)/scale, (y - cy)/scale, vx/15.0, vy/15.0]
@@ -854,12 +873,30 @@ class ObservationBuilder:
         )
 
     @property
+    def cyclist_slot_dim(self) -> int:
+        extra = (
+            self.NEIGHBOR_KINEMATIC_EXTRA_FEATURES
+            if self.config.include_neighbor_heading_accel
+            else 0
+        )
+        return self.CYCLIST_FEATURES + extra
+
+    @property
+    def vehicle_slot_dim(self) -> int:
+        extra = (
+            self.NEIGHBOR_KINEMATIC_EXTRA_FEATURES
+            if self.config.include_neighbor_heading_accel
+            else 0
+        )
+        return self.VEHICLE_FEATURES + extra
+
+    @property
     def obs_dim(self) -> int:
-        """Local per-AV observation dimension: ego(11 default) + Top-Kc(6) + Top-Kv(6) = 53."""
+        """Local per-AV observation dimension (53 in v1 defaults; 92 in v2 defaults)."""
         return (
             self.ego_dim
-            + self.config.max_cyclists * self.CYCLIST_FEATURES
-            + self.config.max_vehicles * self.VEHICLE_FEATURES
+            + self.config.max_cyclists * self.cyclist_slot_dim
+            + self.config.max_vehicles * self.vehicle_slot_dim
         )
 
     @property
@@ -923,8 +960,15 @@ class ObservationBuilder:
         ego_vx = float(ego.vx) if ego.vx is not None else ego.speed * fx
         ego_vy = float(ego.vy) if ego.vy is not None else ego.speed * fy
 
-        cyclist_candidates: list[tuple[float, str, VehicleState]] = []
+        cyclist_candidates: list[tuple[float, str, VehicleState, float]] = []
         vehicle_candidates: list[tuple[float, str, VehicleState]] = []
+        motorized_occluders: tuple[VehicleState, ...] = ()
+        if self.config.cyclist_los_occlusion:
+            motorized_occluders = tuple(
+                v
+                for vid, v in snapshot.vehicles.items()
+                if vid != agent_id and v.vclass != self.config.cyclist_vclass
+            )
 
         for vid, other in snapshot.vehicles.items():
             if vid == agent_id:
@@ -935,15 +979,35 @@ class ObservationBuilder:
             if dist > r_range:
                 continue
             if other.vclass == self.config.cyclist_vclass:
-                cyclist_candidates.append((dist, vid, other))
+                vis_ratio_val = 1.0
+                if self.config.cyclist_los_occlusion:
+                    vis = compute_cyclist_visibility(
+                        ego,
+                        other,
+                        motorized_occluders,
+                        perception_range=r_range,
+                        cyclist_vclass=self.config.cyclist_vclass,
+                        min_vis_ratio=self.config.los_min_vis_ratio,
+                        num_rays=self.config.los_num_rays,
+                    )
+                    if not vis.visible:
+                        continue
+                    vis_ratio_val = float(vis.vis_ratio)
+                cyclist_candidates.append((dist, vid, other, vis_ratio_val))
             else:
                 vehicle_candidates.append((dist, vid, other))
 
         cyclist_candidates.sort(key=lambda item: (item[0], item[1]))
         vehicle_candidates.sort(key=lambda item: (item[0], item[1]))
 
-        # Top-Kc nearest cyclists: [1.0, rel_long/R, rel_lat/R, rel_vlong/15.0, rel_vlat/15.0, min(ttc/5.0, 1.0)]
-        for slot_idx, (_, _, cyc) in enumerate(cyclist_candidates[: self.config.max_cyclists]):
+        cyc_stride = self.cyclist_slot_dim
+        veh_stride = self.vehicle_slot_dim
+        include_extra = self.config.include_neighbor_heading_accel
+
+        # Top-Kc nearest visible cyclists: 6 dims in v1, 9 dims in v2 (+ cos_dtheta, sin_dtheta, accel/5.0)
+        for slot_idx, (_, _, cyc, vis_ratio_val) in enumerate(
+            cyclist_candidates[: self.config.max_cyclists]
+        ):
             dx = cyc.x - ego.x
             dy = cyc.y - ego.y
             cyc_vx = float(cyc.vx) if cyc.vx is not None else 0.0
@@ -963,17 +1027,24 @@ class ObservationBuilder:
                 horizon=ttc_h,
             )
 
-            base = offset + slot_idx * self.CYCLIST_FEATURES
-            obs[base + 0] = 1.0
+            base = offset + slot_idx * cyc_stride
+            obs[base + 0] = vis_ratio_val
             obs[base + 1] = rel_long / r_range
             obs[base + 2] = rel_lat / r_range
             obs[base + 3] = rel_vlong / 15.0
             obs[base + 4] = rel_vlat / 15.0
             obs[base + 5] = min(ttc / ttc_h, 1.0)
+            if include_extra:
+                o_rad = math.radians(float(cyc.angle_deg))
+                ofx = math.sin(o_rad)
+                ofy = math.cos(o_rad)
+                obs[base + 6] = ofx * fx + ofy * fy
+                obs[base + 7] = ofx * lx + ofy * ly
+                obs[base + 8] = float(np.clip(cyc.accel / 5.0, -1.0, 1.0))
 
-        offset += self.config.max_cyclists * self.CYCLIST_FEATURES
+        offset += self.config.max_cyclists * cyc_stride
 
-        # Top-Kv nearest other vehicles: [1.0, rel_long/R, rel_lat/R, rel_vlong/15.0, rel_vlat/15.0, is_av]
+        # Top-Kv nearest other vehicles: 6 dims in v1, 9 dims in v2 (+ cos_dtheta, sin_dtheta, accel/5.0)
         for slot_idx, (_, _, veh) in enumerate(vehicle_candidates[: self.config.max_vehicles]):
             dx = veh.x - ego.x
             dy = veh.y - ego.y
@@ -987,13 +1058,20 @@ class ObservationBuilder:
             rel_vlong = dvx * fx + dvy * fy
             rel_vlat = dvx * lx + dvy * ly
 
-            base = offset + slot_idx * self.VEHICLE_FEATURES
+            base = offset + slot_idx * veh_stride
             obs[base + 0] = 1.0
             obs[base + 1] = rel_long / r_range
             obs[base + 2] = rel_lat / r_range
             obs[base + 3] = rel_vlong / 15.0
             obs[base + 4] = rel_vlat / 15.0
             obs[base + 5] = 1.0 if veh.is_av else 0.0
+            if include_extra:
+                o_rad = math.radians(float(veh.angle_deg))
+                ofx = math.sin(o_rad)
+                ofy = math.cos(o_rad)
+                obs[base + 6] = ofx * fx + ofy * fy
+                obs[base + 7] = ofx * lx + ofy * ly
+                obs[base + 8] = float(np.clip(veh.accel / 5.0, -1.0, 1.0))
 
         return obs
 

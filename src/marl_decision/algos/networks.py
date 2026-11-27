@@ -1,0 +1,344 @@
+"""Neural policy/critic encoders (MLP, GRU, EntityAttn-GRU) with orthogonal initialization."""
+
+from __future__ import annotations
+
+import math
+from typing import Sequence
+
+import torch
+import torch.nn as nn
+from torch.distributions import Categorical
+
+from marl_decision.algos.config import AlgoConfig
+from marl_decision.algos.stubs import ensure_feasible_mask_torch
+
+
+def _orthogonal_init(module: nn.Module, gain: float = math.sqrt(2.0)) -> None:
+    if isinstance(module, nn.Linear):
+        nn.init.orthogonal_(module.weight, gain=gain)
+        if module.bias is not None:
+            nn.init.zeros_(module.bias)
+
+
+class MLPEncoder(nn.Module):
+    """Orthogonal-initialized MLP trunk with LayerNorm + Tanh activations."""
+
+    def __init__(self, in_dim: int, hidden_dims: Sequence[int]) -> None:
+        super().__init__()
+        layers: list[nn.Module] = []
+        curr = int(in_dim)
+        for h in hidden_dims:
+            h_int = int(h)
+            lin = nn.Linear(curr, h_int)
+            _orthogonal_init(lin, gain=math.sqrt(2.0))
+            layers.append(lin)
+            layers.append(nn.LayerNorm(h_int))
+            layers.append(nn.Tanh())
+            curr = h_int
+        self.net = nn.Sequential(*layers)
+        self.out_dim = curr
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class EntityAttnEncoder(nn.Module):
+    """Ego-centered cross-attention encoder respecting MDP v2 fractional ``vis_ratio`` masks."""
+
+    def __init__(
+        self,
+        obs_dim: int,
+        *,
+        ego_dim: int = 11,
+        max_cyclists: int = 4,
+        max_vehicles: int = 5,
+        embed_dim: int = 48,
+        num_heads: int = 4,
+    ) -> None:
+        super().__init__()
+        self.obs_dim = int(obs_dim)
+        self.ego_dim = int(ego_dim)
+        self.max_cyclists = int(max_cyclists)
+        self.max_vehicles = int(max_vehicles)
+        total_slots = self.max_cyclists + self.max_vehicles
+        rem = self.obs_dim - self.ego_dim
+        if total_slots <= 0 or rem <= 0 or rem % total_slots != 0:
+            raise ValueError(
+                f"obs_dim={obs_dim} incompatible with ego_dim={ego_dim}, "
+                f"max_cyclists={max_cyclists}, max_vehicles={max_vehicles}"
+            )
+        self.slot_dim = rem // total_slots
+        self.embed_dim = int(embed_dim)
+
+        self.ego_proj = nn.Sequential(
+            nn.Linear(self.ego_dim, self.embed_dim),
+            nn.LayerNorm(self.embed_dim),
+            nn.GELU(),
+        )
+        self.cyc_proj = nn.Sequential(nn.Linear(self.slot_dim, self.embed_dim), nn.GELU())
+        self.veh_proj = nn.Sequential(nn.Linear(self.slot_dim, self.embed_dim), nn.GELU())
+        self.type_emb = nn.Parameter(torch.zeros(2, self.embed_dim))
+        self.attn = nn.MultiheadAttention(
+            embed_dim=self.embed_dim,
+            num_heads=int(num_heads),
+            batch_first=True,
+        )
+        self.out_norm = nn.LayerNorm(self.embed_dim * 2)
+        self.out_dim = self.embed_dim * 2
+
+        for m in (self.ego_proj, self.cyc_proj, self.veh_proj):
+            m.apply(lambda layer: _orthogonal_init(layer, gain=math.sqrt(2.0)))
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        b_size = obs.shape[0]
+        ego = obs[:, : self.ego_dim]
+        c_end = self.ego_dim + self.max_cyclists * self.slot_dim
+        v_end = c_end + self.max_vehicles * self.slot_dim
+        cyc = obs[:, self.ego_dim : c_end].reshape(b_size, self.max_cyclists, self.slot_dim)
+        veh = obs[:, c_end:v_end].reshape(b_size, self.max_vehicles, self.slot_dim)
+
+        # CRITICAL: v2 cyclist slot 0 stores vis_ratio in [0.4, 1.0] (or 0.0 when empty/occluded)
+        cyc_mask = cyc[:, :, 0] <= 0.05
+        veh_mask = veh[:, :, 0] <= 0.05
+        key_padding_mask = torch.cat([cyc_mask, veh_mask], dim=1)
+        all_empty = key_padding_mask.all(dim=1)
+        if all_empty.any():
+            key_padding_mask = key_padding_mask.clone()
+            key_padding_mask[all_empty, 0] = False
+
+        cyc_tok = self.cyc_proj(cyc) + self.type_emb[0].view(1, 1, -1)
+        veh_tok = self.veh_proj(veh) + self.type_emb[1].view(1, 1, -1)
+        kv = torch.cat([cyc_tok, veh_tok], dim=1)
+        q = self.ego_proj(ego).unsqueeze(1)
+
+        ctx, _ = self.attn(q, kv, kv, key_padding_mask=key_padding_mask, need_weights=False)
+        ctx = ctx.squeeze(1)
+        ctx = torch.where(all_empty.unsqueeze(1), torch.zeros_like(ctx), ctx)
+        return self.out_norm(torch.cat([q.squeeze(1), ctx], dim=-1))
+
+
+class ActorCriticPolicy(nn.Module):
+    """Unified IPPO/MAPPO actor-critic supporting MLP, GRU, and EntityAttn-GRU."""
+
+    def __init__(
+        self,
+        *,
+        obs_dim: int,
+        state_dim: int,
+        num_actions: int,
+        algo_cfg: AlgoConfig,
+        ego_dim: int = 11,
+        max_cyclists: int = 4,
+        max_vehicles: int = 5,
+    ) -> None:
+        super().__init__()
+        self.obs_dim = int(obs_dim)
+        self.state_dim = int(state_dim)
+        self.num_actions = int(num_actions)
+        self.config = algo_cfg
+        self.ego_dim = int(ego_dim)
+        self.max_cyclists = int(max_cyclists)
+        self.max_vehicles = int(max_vehicles)
+
+        if algo_cfg.use_entity_attn:
+            self.actor_encoder: nn.Module = EntityAttnEncoder(
+                self.obs_dim,
+                ego_dim=self.ego_dim,
+                max_cyclists=self.max_cyclists,
+                max_vehicles=self.max_vehicles,
+                embed_dim=algo_cfg.entity_embed_dim,
+                num_heads=algo_cfg.entity_num_heads,
+            )
+            enc_dim = self.actor_encoder.out_dim
+        else:
+            self.actor_encoder = MLPEncoder(self.obs_dim, algo_cfg.actor_hidden_dims)
+            enc_dim = self.actor_encoder.out_dim
+
+        self.use_recurrent = bool(algo_cfg.use_recurrent)
+        self.rnn_hidden_dim = int(algo_cfg.rnn_hidden_dim)
+        if self.use_recurrent:
+            self.gru: nn.GRU | None = nn.GRU(
+                input_size=enc_dim,
+                hidden_size=self.rnn_hidden_dim,
+                num_layers=1,
+                batch_first=True,
+            )
+            for name, param in self.gru.named_parameters():
+                if "weight_ih" in name:
+                    nn.init.orthogonal_(param, gain=math.sqrt(2.0))
+                elif "weight_hh" in name:
+                    nn.init.orthogonal_(param, gain=1.0)
+                elif "bias" in name:
+                    nn.init.zeros_(param)
+            actor_feat_dim = self.rnn_hidden_dim
+        else:
+            self.gru = None
+            actor_feat_dim = enc_dim
+
+        self.actor_head = nn.Linear(actor_feat_dim, self.num_actions)
+        _orthogonal_init(self.actor_head, gain=0.01)
+
+        # Agent-specific centralized critic takes [global_state(228), obs_i(92)] when centralized_critic=True
+        self.critic_in_dim = (
+            self.state_dim + self.obs_dim if algo_cfg.centralized_critic else self.obs_dim
+        )
+        self.reward_critic_enc = MLPEncoder(self.critic_in_dim, algo_cfg.critic_hidden_dims)
+        self.reward_critic_head = nn.Linear(self.reward_critic_enc.out_dim, 1)
+        _orthogonal_init(self.reward_critic_head, gain=1.0)
+
+        # Optional cost critic instantiated only when M4 Lagrangian is enabled
+        if algo_cfg.use_lagrangian:
+            self.cost_critic_enc: nn.Module | None = MLPEncoder(
+                self.critic_in_dim, algo_cfg.critic_hidden_dims
+            )
+            self.cost_critic_head: nn.Module | None = nn.Linear(
+                self.cost_critic_enc.out_dim, 1
+            )
+            _orthogonal_init(self.cost_critic_head, gain=1.0)
+        else:
+            self.cost_critic_enc = None
+            self.cost_critic_head = None
+
+    def init_rnn_state(self, batch_size: int, device: torch.device | str = "cpu") -> torch.Tensor:
+        return torch.zeros((batch_size, self.rnn_hidden_dim), dtype=torch.float32, device=device)
+
+    def build_critic_input(self, obs: torch.Tensor, global_state: torch.Tensor | None) -> torch.Tensor:
+        if self.config.centralized_critic:
+            if global_state is None:
+                raise ValueError("global_state is required when centralized_critic=True.")
+            return torch.cat([global_state, obs], dim=-1)
+        return obs
+
+    def forward_actor_step(
+        self,
+        obs: torch.Tensor,
+        rnn_state: torch.Tensor | None = None,
+        *,
+        env_mask: torch.Tensor | None = None,
+        shield_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Single-step actor pass returning ``(masked_logits, next_rnn, raw_argmax, eff_mask)``."""
+        enc = self.actor_encoder(obs)
+        if self.gru is not None:
+            h_in = (
+                self.init_rnn_state(obs.shape[0], obs.device)
+                if rnn_state is None
+                else rnn_state
+            )
+            out, h_next = self.gru(enc.unsqueeze(1), h_in.unsqueeze(0))
+            feat = out.squeeze(1)
+            next_rnn = h_next.squeeze(0)
+        else:
+            feat = enc
+            next_rnn = (
+                self.init_rnn_state(obs.shape[0], obs.device)
+                if rnn_state is None
+                else rnn_state
+            )
+
+        raw_logits = self.actor_head(feat)
+        if env_mask is not None and self.config.use_action_mask:
+            env_feasible = ensure_feasible_mask_torch(env_mask)
+            env_masked_logits = raw_logits.masked_fill(~env_feasible, -1e9)
+            raw_argmax = env_masked_logits.argmax(dim=-1)
+            combined = env_feasible if shield_mask is None else (env_feasible & shield_mask.bool())
+            eff_mask = ensure_feasible_mask_torch(combined)
+            masked_logits = raw_logits.masked_fill(~eff_mask, -1e9)
+        else:
+            raw_argmax = raw_logits.argmax(dim=-1)
+            if shield_mask is not None:
+                eff_mask = ensure_feasible_mask_torch(shield_mask.bool())
+                masked_logits = raw_logits.masked_fill(~eff_mask, -1e9)
+            else:
+                eff_mask = torch.ones_like(raw_logits, dtype=torch.bool)
+                masked_logits = raw_logits
+
+        return masked_logits, next_rnn, raw_argmax, eff_mask
+
+    def forward_actor_seq(
+        self,
+        obs_seq: torch.Tensor,
+        init_rnn_state: torch.Tensor,
+        *,
+        eff_mask_seq: torch.Tensor | None = None,
+        burn_in_obs: torch.Tensor | None = None,
+        burn_in_valid: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Sequence actor forward pass with optional masked no-grad burn-in prefix."""
+        h = init_rnn_state
+        if self.gru is not None and burn_in_obs is not None and burn_in_obs.shape[1] > 0:
+            b_size, b_len, _ = burn_in_obs.shape
+            with torch.no_grad():
+                enc_bi = self.actor_encoder(burn_in_obs.reshape(b_size * b_len, -1)).reshape(
+                    b_size, b_len, -1
+                )
+                for k in range(b_len):
+                    _, h_next = self.gru(enc_bi[:, k : k + 1, :], h.unsqueeze(0))
+                    h_next_2d = h_next.squeeze(0)
+                    if burn_in_valid is not None:
+                        valid_k = burn_in_valid[:, k].unsqueeze(-1)
+                        h = torch.where(valid_k, h_next_2d, h)
+                    else:
+                        h = h_next_2d
+
+        bsz, seq_len, _ = obs_seq.shape
+        enc_seq = self.actor_encoder(obs_seq.reshape(bsz * seq_len, -1)).reshape(bsz, seq_len, -1)
+        if self.gru is not None:
+            feat_seq, h_final = self.gru(enc_seq, h.unsqueeze(0))
+            final_rnn = h_final.squeeze(0)
+        else:
+            feat_seq = enc_seq
+            final_rnn = h
+
+        logits = self.actor_head(feat_seq)
+        if eff_mask_seq is not None and self.config.use_action_mask:
+            safe_mask = ensure_feasible_mask_torch(eff_mask_seq)
+            logits = logits.masked_fill(~safe_mask, -1e9)
+        return logits, final_rnn
+
+    def forward_value(
+        self,
+        obs: torch.Tensor,
+        global_state: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        inp = self.build_critic_input(obs, global_state)
+        return self.reward_critic_head(self.reward_critic_enc(inp)).squeeze(-1)
+
+    def forward_cost_value(
+        self,
+        obs: torch.Tensor,
+        global_state: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.cost_critic_enc is None or self.cost_critic_head is None:
+            return torch.zeros(obs.shape[0], dtype=torch.float32, device=obs.device)
+        inp = self.build_critic_input(obs, global_state)
+        return self.cost_critic_head(self.cost_critic_enc(inp)).squeeze(-1)
+
+    @torch.no_grad()
+    def act_and_value(
+        self,
+        obs: torch.Tensor,
+        global_state: torch.Tensor | None,
+        rnn_state: torch.Tensor | None,
+        *,
+        env_mask: torch.Tensor | None = None,
+        shield_mask: torch.Tensor | None = None,
+        deterministic: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Select actions and evaluate critics for rollout / inference."""
+        logits, next_rnn, raw_argmax, eff_mask = self.forward_actor_step(
+            obs,
+            rnn_state,
+            env_mask=env_mask,
+            shield_mask=shield_mask,
+        )
+        dist = Categorical(logits=logits)
+        actions = logits.argmax(dim=-1) if deterministic else dist.sample()
+        logprobs = dist.log_prob(actions)
+        values = self.forward_value(obs, global_state)
+        intervened = (
+            ~shield_mask.bool().gather(-1, raw_argmax.unsqueeze(-1)).squeeze(-1)
+            if shield_mask is not None
+            else torch.zeros_like(actions, dtype=torch.bool)
+        )
+        return actions, logprobs, values, next_rnn, eff_mask, intervened

@@ -1,0 +1,13 @@
+# Medium MDP v2 preset (7 AV / 4 Cyclist / 13 HDV, 28s departure window, 600 steps, LOS occlusion)
+inherits: utbm_medium.yaml
+
+scenario:
+  name: utbm_medium_v2
+
+observation:
+  max_cyclists: 4
+  max_vehicles: 5
+  cyclist_los_occlusion: true
+  include_neighbor_heading_accel: true
+  los_min_vis_ratio: 0.30
+  los_num_rays: 5

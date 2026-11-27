@@ -1,0 +1,10 @@
+# MDP v2 base config: 92-dim LOS-occluded ego-centric obs, 228-dim global CTDE state, 7 actions
+inherits: base.yaml
+
+observation:
+  max_cyclists: 4                  # Top-4 visible cyclists x 9 dims = 36 dims
+  max_vehicles: 5                  # Top-5 vehicles x 9 dims = 45 dims
+  cyclist_los_occlusion: true      # Apply deterministic 5-ray 2D OBB LOS occlusion on cyclists
+  include_neighbor_heading_accel: true  # Append [cos_dtheta, sin_dtheta, accel/5.0] per slot (9 dims/slot -> 92 obs)
+  los_min_vis_ratio: 0.30          # Minimum visible fraction (>= 2/5 rays) to consider cyclist unoccluded
+  los_num_rays: 5                  # Center + 4 OBB corners

@@ -1,0 +1,24 @@
+# Runtime dependencies for marl-decision (Python >=3.10, tested on Python 3.12 + SUMO 1.28.0)
+#
+# Install on a CUDA Linux/WSL2 machine (e.g., i7-9750H + GTX 1660 Ti):
+#   1. Install CUDA-enabled PyTorch first (https://pytorch.org/get-started/locally/), e.g.:
+#        pip install torch --index-url https://download.pytorch.org/whl/cu124
+#   2. Then install remaining packages and editable package:
+#        pip install -r requirements.txt
+#        pip install -e . --no-deps --no-build-isolation
+#
+# Verified versions on reference Apple M5 (conda env "sumo", Python 3.12.x):
+#   eclipse-sumo==1.28.0, libsumo==1.28.0, traci==1.28.0, sumolib==1.28.0,
+#   gymnasium==1.4.0, pettingzoo==1.24.3, numpy==2.5.4, PyYAML==6.0.3,
+#   torch==2.14.1, tensorboard==2.21.0
+
+eclipse-sumo>=1.20.0
+libsumo>=1.20.0
+traci>=1.20.0
+sumolib>=1.20.0
+gymnasium>=1.0.0
+pettingzoo>=1.24.0
+numpy>=1.26.0
+PyYAML>=6.0
+torch>=2.1.0
+tensorboard>=2.15.0

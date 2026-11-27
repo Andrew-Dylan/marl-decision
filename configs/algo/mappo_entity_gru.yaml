@@ -1,0 +1,10 @@
+# Recurrent Entity-Attention Multi-Agent PPO (EntityAttn + GRU over 92-dim obs, M2 base for C1 Belief)
+inherits: mappo.yaml
+
+use_recurrent: true
+use_entity_attn: true
+entity_embed_dim: 48
+entity_num_heads: 4
+rnn_hidden_dim: 128
+seq_len: 16
+burn_in: 4
