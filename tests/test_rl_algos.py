@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import contextlib
+import io
 import tempfile
 import unittest
 
@@ -376,28 +378,29 @@ class TestRLAlgosM1M2(unittest.TestCase):
         # Full end-to-end train.py + periodic checkpoint eval + standalone run_baseline checkpoint eval
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp) / "mappo_entity_gru_smoke"
-            ckpt = train(
-                [
-                    "--env-config",
-                    str(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml"),
-                    "--algo-config",
-                    str(REPO_ROOT / "configs" / "algo" / "mappo_entity_gru.yaml"),
-                    "--total-timesteps",
-                    "24",
-                    "--rollout-steps",
-                    "12",
-                    "--eval-interval",
-                    "2",
-                    "--eval-episodes",
-                    "1",
-                    "--run-dir",
-                    str(run_dir),
-                    "--seed",
-                    "9",
-                    "--threads",
-                    "2",
-                ]
-            )
+            train_args = [
+                "--env-config",
+                str(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml"),
+                "--algo-config",
+                str(REPO_ROOT / "configs" / "algo" / "mappo_entity_gru.yaml"),
+                "--total-timesteps",
+                "24",
+                "--rollout-steps",
+                "12",
+                "--eval-interval",
+                "2",
+                "--eval-episodes",
+                "1",
+                "--run-dir",
+                str(run_dir),
+                "--seed",
+                "9",
+                "--threads",
+                "2",
+                "--no-progress",
+            ]
+            with contextlib.redirect_stdout(io.StringIO()):
+                ckpt = train(train_args)
             self.assertTrue(ckpt.exists())
             self.assertTrue((run_dir / "best_model.pt").exists())
             self.assertTrue((run_dir / "metrics.jsonl").exists())
