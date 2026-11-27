@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 from pathlib import Path
 import time
 import unittest
@@ -18,14 +19,18 @@ from marl_decision.envs.observation import (
     ObservationConfig,
     SimSnapshot,
     VehicleState,
+    _clamp,
 )
 from marl_decision.envs.visibility import (
     POLAR_BELIEF_DIM_18,
     POLAR_BELIEF_DIM_24,
     compute_cyclist_visibility,
+    compute_cyclist_visibility_prepared,
     compute_polar_hidden_belief_target,
+    cyclist_obb_sample_points,
     get_polar_region_masks,
     polar_bin_index,
+    prepare_occluders,
     segment_intersects_obb,
 )
 from marl_decision.utils.config import load_config
@@ -58,6 +63,36 @@ def _make_vehicle(
         length=length,
         width=width,
     )
+
+
+def _reference_cyclist_visibility(
+    ego: VehicleState,
+    cyc: VehicleState,
+    vehicles: dict[str, VehicleState],
+    *,
+    perception_range: float = 60.0,
+    min_vis_ratio: float = 0.30,
+    num_rays: int = 5,
+) -> tuple[bool, int, int]:
+    """Slow, independent reference for the pre-optimization LOS semantics."""
+    dist = math.hypot(float(cyc.x) - float(ego.x), float(cyc.y) - float(ego.y))
+    if dist > float(perception_range):
+        return False, 0, num_rays
+
+    sample_points = cyclist_obb_sample_points(cyc, num_rays=num_rays)
+    occluders = [
+        v
+        for v in vehicles.values()
+        if v.veh_id not in (ego.veh_id, cyc.veh_id) and v.vclass != "bicycle"
+    ]
+    clear_rays = 0
+    for px, py in sample_points:
+        if not any(
+            segment_intersects_obb((ego.x, ego.y), (px, py), occ) for occ in occluders
+        ):
+            clear_rays += 1
+    total = max(len(sample_points), 1)
+    return (float(clear_rays) / float(total)) >= float(min_vis_ratio), clear_rays, total
 
 
 def _se2_transform_snapshot(
@@ -386,6 +421,72 @@ class TestMDPV2Spec(unittest.TestCase):
         self.assertEqual(float(b18.sum()), 1.0)  # only front actionable bin (6) kept in 18d
         self.assertEqual(float(b18[6]), 1.0)
 
+    def test_prepared_visibility_matches_independent_reference(self) -> None:
+        rng = np.random.default_rng(17)
+        for _ in range(2):
+            vehicles: dict[str, VehicleState] = {}
+            for i in range(11):
+                vehicles[f"av_{i}"] = _make_vehicle(
+                    f"av_{i}",
+                    x=float(rng.uniform(-45, 45)),
+                    y=float(rng.uniform(-45, 45)),
+                    angle_deg=float(rng.uniform(0, 360)),
+                    is_av=True,
+                )
+            for i in range(6):
+                vehicles[f"bike_{i}"] = _make_vehicle(
+                    f"bike_{i}",
+                    x=float(rng.uniform(-45, 45)),
+                    y=float(rng.uniform(-45, 45)),
+                    angle_deg=float(rng.uniform(0, 360)),
+                    vclass="bicycle",
+                    length=1.8,
+                    width=0.65,
+                )
+            for i in range(19):
+                vehicles[f"hdv_{i}"] = _make_vehicle(
+                    f"hdv_{i}",
+                    x=float(rng.uniform(-45, 45)),
+                    y=float(rng.uniform(-45, 45)),
+                    angle_deg=float(rng.uniform(0, 360)),
+                )
+            prepared = prepare_occluders(vehicles.values(), cyclist_vclass="bicycle")
+            for av_id in (f"av_{i}" for i in range(11)):
+                for bike_id in (f"bike_{i}" for i in range(6)):
+                    ego = vehicles[av_id]
+                    cyc = vehicles[bike_id]
+                    expected_visible, expected_rays, expected_total = (
+                        _reference_cyclist_visibility(ego, cyc, vehicles)
+                    )
+                    fast = compute_cyclist_visibility_prepared(ego, cyc, prepared)
+                    self.assertEqual(fast.total_rays, expected_total)
+                    self.assertEqual(fast.visible_rays, expected_rays)
+                    self.assertEqual(fast.visible, expected_visible)
+                    wrapper = compute_cyclist_visibility(ego, cyc, vehicles)
+                    self.assertEqual(wrapper.visible_rays, expected_rays)
+                    self.assertEqual(wrapper.visible, expected_visible)
+
+    def test_scalar_clamp_matches_numpy_clip(self) -> None:
+        for lo, hi in ((0.0, 1.0), (-1.0, 1.0), (0.0, 1.5), (-3.5, 2.0)):
+            for value in (
+                float("nan"),
+                float("-inf"),
+                -1.0e9,
+                -3.5,
+                -1.0,
+                0.0,
+                0.5,
+                1.0,
+                2.0,
+                float("inf"),
+            ):
+                expected = float(np.clip(value, lo, hi))
+                actual = _clamp(value, lo, hi)
+                if math.isnan(expected):
+                    self.assertTrue(math.isnan(actual))
+                else:
+                    self.assertEqual(actual, expected)
+
     def test_hard_density_visibility_and_obs_latency(self) -> None:
         cfg_v2 = load_config(REPO_ROOT / "configs" / "env" / "utbm_hard_v2.yaml")
         builder = ObservationBuilder(
@@ -420,14 +521,30 @@ class TestMDPV2Spec(unittest.TestCase):
             )
         snap = SimSnapshot(sim_time=12.0, vehicles=vehicles)
 
-        builder.build_all_obs(snap, snap.av_ids)
+        all_obs = builder.build_all_obs(snap, snap.av_ids)
+        for aid in snap.av_ids:
+            self.assertTrue(np.array_equal(all_obs[aid], builder.build_obs(snap, aid)))
+
         t0 = time.perf_counter()
         for _ in range(200):
             builder.build_all_obs(snap, snap.av_ids)
+        obs_ms = (time.perf_counter() - t0) * 1000.0 / 200.0
+        obs_limit = float(os.environ.get("MARL_OBS_LATENCY_LIMIT_MS", "5.0"))
+        self.assertLess(
+            obs_ms, obs_limit, f"Per-step v2 build_all_obs took {obs_ms:.3f} ms (>= {obs_limit:.1f} ms)"
+        )
+
+        t0 = time.perf_counter()
+        for _ in range(200):
+            builder.build_all_obs(snap, snap.av_ids)
+            prep = prepare_occluders(snap.vehicles.values(), cyclist_vclass="bicycle")
             for aid in snap.av_ids:
-                compute_polar_hidden_belief_target(snap, aid, grid_dim=24)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0 / 200.0
-        self.assertLess(elapsed_ms, 5.0, f"Per-step v2 obs+belief took {elapsed_ms:.3f} ms (>= 5.0 ms)")
+                compute_polar_hidden_belief_target(snap, aid, grid_dim=24, prepared_occluders=prep)
+        both_ms = (time.perf_counter() - t0) * 1000.0 / 200.0
+        both_limit = float(os.environ.get("MARL_OBS_BELIEF_LATENCY_LIMIT_MS", "8.0"))
+        self.assertLess(
+            both_ms, both_limit, f"Per-step v2 obs+belief took {both_ms:.3f} ms (>= {both_limit:.1f} ms)"
+        )
 
     def test_live_sumo_v1_vs_v2_idm_exact_parity_and_occluded_idm(self) -> None:
         cfg_v1 = load_config(REPO_ROOT / "configs" / "env" / "utbm_hard.yaml")

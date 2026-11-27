@@ -129,6 +129,93 @@ def segment_intersects_obb(
     return t0 <= t1 + eps
 
 
+# (veh_id, x, y, hl, hw, fx, fy, half_diag)
+PreparedOccluder = tuple[str, float, float, float, float, float, float, float]
+
+
+def prepare_occluders(
+    vehicles: Mapping[str, VehicleState] | Iterable[VehicleState],
+    *,
+    cyclist_vclass: str = "bicycle",
+) -> tuple[PreparedOccluder, ...]:
+    """Precompute OBB geometry once per step for all motorized occluder vehicles."""
+    seq = vehicles.values() if isinstance(vehicles, Mapping) else vehicles
+    prepared: list[PreparedOccluder] = []
+    for v in seq:
+        if v.vclass == cyclist_vclass:
+            continue
+        length = max(0.0, float(v.length))
+        width = max(0.0, float(v.width))
+        hl = 0.5 * length
+        hw = 0.5 * width
+        if hl <= 1e-9 or hw <= 1e-9:
+            continue
+        rad = math.radians(float(v.angle_deg))
+        prepared.append(
+            (
+                v.veh_id,
+                float(v.x),
+                float(v.y),
+                hl,
+                hw,
+                math.sin(rad),
+                math.cos(rad),
+                0.5 * math.hypot(length, width),
+            )
+        )
+    return tuple(prepared)
+
+
+def _segment_hits_prepared_obb(
+    p0x: float,
+    p0y: float,
+    p1x: float,
+    p1y: float,
+    ox: float,
+    oy: float,
+    hl: float,
+    hw: float,
+    fx: float,
+    fy: float,
+) -> bool:
+    lx = -fy
+    ly = fx
+    d0x = p0x - ox
+    d0y = p0y - oy
+    d1x = p1x - ox
+    d1y = p1y - oy
+
+    u0 = d0x * fx + d0y * fy
+    v0 = d0x * lx + d0y * ly
+    u1 = d1x * fx + d1y * fy
+    v1 = d1x * lx + d1y * ly
+
+    t0 = 0.0
+    t1 = 1.0
+    eps = 1e-12
+
+    for s0, ds, s_min, s_max in (
+        (u0, u1 - u0, -hl, hl),
+        (v0, v1 - v0, -hw, hw),
+    ):
+        if abs(ds) <= eps:
+            if s0 < s_min - eps or s0 > s_max + eps:
+                return False
+            continue
+        inv = 1.0 / ds
+        a = (s_min - s0) * inv
+        b = (s_max - s0) * inv
+        t_enter, t_exit = (a, b) if a <= b else (b, a)
+        if t_enter > t0:
+            t0 = t_enter
+        if t_exit < t1:
+            t1 = t_exit
+        if t0 > t1 + eps:
+            return False
+
+    return t0 <= t1 + eps
+
+
 def filter_occluders(
     vehicles: Mapping[str, VehicleState] | Iterable[VehicleState],
     *,
@@ -142,6 +229,103 @@ def filter_occluders(
         v
         for v in seq
         if v.veh_id != ego_id and v.veh_id != target_id and v.vclass != cyclist_vclass
+    )
+
+
+def compute_cyclist_visibility_prepared(
+    ego: VehicleState,
+    cyc: VehicleState,
+    prepared_occluders: tuple[PreparedOccluder, ...] | list[PreparedOccluder],
+    *,
+    perception_range: float = 60.0,
+    min_vis_ratio: float = DEFAULT_LOS_MIN_VIS_RATIO,
+    num_rays: int = DEFAULT_LOS_NUM_RAYS,
+) -> CyclistVisibility:
+    """Fast path of :func:`compute_cyclist_visibility` using precomputed occluders."""
+    ex = float(ego.x)
+    ey = float(ego.y)
+    cx = float(cyc.x)
+    cy = float(cyc.y)
+    dx = cx - ex
+    dy = cy - ey
+    dist_sq = dx * dx + dy * dy
+    r_max = float(perception_range)
+    if dist_sq > r_max * r_max:
+        return CyclistVisibility(
+            visible=False,
+            visible_rays=0,
+            total_rays=num_rays,
+            primary_occluder_id=None,
+        )
+
+    dist = math.sqrt(dist_sq)
+    mid_x = 0.5 * (ex + cx)
+    mid_y = 0.5 * (ey + cy)
+    cyc_half_diag = (
+        0.5 * math.hypot(max(0.0, float(cyc.length)), max(0.0, float(cyc.width)))
+        if num_rays > 1
+        else 0.0
+    )
+    seg_half = 0.5 * dist + cyc_half_diag + 1e-3
+
+    ego_id = ego.veh_id
+    cyc_id = cyc.veh_id
+    nearby_occ: list[tuple[float, PreparedOccluder]] = []
+    for occ in prepared_occluders:
+        vid, ox, oy, _, _, _, _, occ_half_diag = occ
+        if vid == ego_id or vid == cyc_id:
+            continue
+        rm = seg_half + occ_half_diag
+        mdx = ox - mid_x
+        mdy = oy - mid_y
+        if mdx * mdx + mdy * mdy <= rm * rm:
+            odx = ox - ex
+            ody = oy - ey
+            nearby_occ.append((odx * odx + ody * ody, occ))
+
+    if not nearby_occ:
+        return CyclistVisibility(
+            visible=True,
+            visible_rays=num_rays,
+            total_rays=num_rays,
+            primary_occluder_id=None,
+        )
+
+    if len(nearby_occ) > 1:
+        nearby_occ.sort(key=lambda item: (item[0], item[1][0]))
+
+    sample_pts = cyclist_obb_sample_points(cyc, num_rays=num_rays)
+    visible_rays = 0
+    blocker_counts: dict[str, int] = {}
+    blocker_dists_sq: dict[str, float] = {}
+
+    for px, py in sample_pts:
+        hit_id: str | None = None
+        for occ_dist_sq, occ in nearby_occ:
+            vid, ox, oy, hl, hw, fx, fy, _ = occ
+            if _segment_hits_prepared_obb(ex, ey, px, py, ox, oy, hl, hw, fx, fy):
+                hit_id = vid
+                blocker_counts[vid] = blocker_counts.get(vid, 0) + 1
+                if vid not in blocker_dists_sq:
+                    blocker_dists_sq[vid] = occ_dist_sq
+                break
+        if hit_id is None:
+            visible_rays += 1
+
+    primary_occ: str | None = None
+    if blocker_counts:
+        primary_occ = min(
+            blocker_counts.keys(),
+            key=lambda vid: (-blocker_counts[vid], blocker_dists_sq[vid], vid),
+        )
+
+    vis_ratio = float(visible_rays) / float(max(len(sample_pts), 1))
+    is_visible = (vis_ratio + 1e-9) >= float(min_vis_ratio)
+    return CyclistVisibility(
+        visible=is_visible,
+        visible_rays=visible_rays,
+        total_rays=len(sample_pts),
+        primary_occluder_id=primary_occ,
     )
 
 
@@ -165,79 +349,23 @@ def compute_cyclist_visibility(
     ey = float(ego.y)
     cx = float(cyc.x)
     cy = float(cyc.y)
-    dist = math.hypot(cx - ex, cy - ey)
-    if dist > float(perception_range):
+    dx = cx - ex
+    dy = cy - ey
+    if dx * dx + dy * dy > float(perception_range) ** 2:
         return CyclistVisibility(
             visible=False,
             visible_rays=0,
             total_rays=num_rays,
             primary_occluder_id=None,
         )
-
-    occ_tuple = filter_occluders(
-        occluders,
-        ego_id=ego.veh_id,
-        target_id=cyc.veh_id,
-        cyclist_vclass=cyclist_vclass,
-    )
-    mid_x = 0.5 * (ex + cx)
-    mid_y = 0.5 * (ey + cy)
-    cyc_half_diag = (
-        0.5 * math.hypot(max(0.0, float(cyc.length)), max(0.0, float(cyc.width)))
-        if num_rays > 1
-        else 0.0
-    )
-    seg_half = 0.5 * dist + cyc_half_diag + 1e-3
-
-    nearby_occ: list[tuple[float, VehicleState]] = []
-    for occ in occ_tuple:
-        occ_half_diag = 0.5 * math.hypot(max(0.0, float(occ.length)), max(0.0, float(occ.width)))
-        if math.hypot(float(occ.x) - mid_x, float(occ.y) - mid_y) <= seg_half + occ_half_diag:
-            occ_dist = math.hypot(float(occ.x) - ex, float(occ.y) - ey)
-            nearby_occ.append((occ_dist, occ))
-
-    if not nearby_occ:
-        return CyclistVisibility(
-            visible=True,
-            visible_rays=num_rays,
-            total_rays=num_rays,
-            primary_occluder_id=None,
-        )
-
-    nearby_occ.sort(key=lambda item: (item[0], item[1].veh_id))
-    sample_pts = cyclist_obb_sample_points(cyc, num_rays=num_rays)
-    p0 = (ex, ey)
-
-    visible_rays = 0
-    blocker_counts: dict[str, int] = {}
-    blocker_dists: dict[str, float] = {}
-
-    for pt in sample_pts:
-        hit_id: str | None = None
-        for occ_dist, occ in nearby_occ:
-            if segment_intersects_obb(p0, pt, occ):
-                hit_id = occ.veh_id
-                blocker_counts[hit_id] = blocker_counts.get(hit_id, 0) + 1
-                if hit_id not in blocker_dists:
-                    blocker_dists[hit_id] = occ_dist
-                break
-        if hit_id is None:
-            visible_rays += 1
-
-    primary_occ: str | None = None
-    if blocker_counts:
-        primary_occ = min(
-            blocker_counts.keys(),
-            key=lambda vid: (-blocker_counts[vid], blocker_dists[vid], vid),
-        )
-
-    vis_ratio = float(visible_rays) / float(max(len(sample_pts), 1))
-    is_visible = (vis_ratio + 1e-9) >= float(min_vis_ratio)
-    return CyclistVisibility(
-        visible=is_visible,
-        visible_rays=visible_rays,
-        total_rays=len(sample_pts),
-        primary_occluder_id=primary_occ,
+    prepared = prepare_occluders(occluders, cyclist_vclass=cyclist_vclass)
+    return compute_cyclist_visibility_prepared(
+        ego,
+        cyc,
+        prepared,
+        perception_range=perception_range,
+        min_vis_ratio=min_vis_ratio,
+        num_rays=num_rays,
     )
 
 
@@ -348,6 +476,7 @@ def compute_polar_hidden_belief_target(
     min_vis_ratio: float = DEFAULT_LOS_MIN_VIS_RATIO,
     num_rays: int = DEFAULT_LOS_NUM_RAYS,
     grid_dim: int = POLAR_BELIEF_DIM_24,
+    prepared_occluders: tuple[PreparedOccluder, ...] | None = None,
 ) -> np.ndarray:
     """Build ``24``- or ``18``-dim binary indicator of currently occluded cyclists per ego-polar cell."""
     if grid_dim not in (POLAR_BELIEF_DIM_24, POLAR_BELIEF_DIM_18):
@@ -363,11 +492,13 @@ def compute_polar_hidden_belief_target(
     fy = math.cos(rad)
     lx = -fy
     ly = fx
+    r_max = float(perception_range)
+    r_sq = r_max * r_max
 
-    motorized = tuple(
-        v
-        for v in snapshot.vehicles.values()
-        if v.veh_id != agent_id and v.vclass != cyclist_vclass
+    occ_prep = (
+        prepare_occluders(snapshot.vehicles.values(), cyclist_vclass=cyclist_vclass)
+        if prepared_occluders is None
+        else prepared_occluders
     )
 
     for veh in snapshot.vehicles.values():
@@ -375,14 +506,13 @@ def compute_polar_hidden_belief_target(
             continue
         dx = float(veh.x) - float(ego.x)
         dy = float(veh.y) - float(ego.y)
-        if math.hypot(dx, dy) > float(perception_range):
+        if dx * dx + dy * dy > r_sq:
             continue
-        vis = compute_cyclist_visibility(
+        vis = compute_cyclist_visibility_prepared(
             ego,
             veh,
-            motorized,
-            perception_range=perception_range,
-            cyclist_vclass=cyclist_vclass,
+            occ_prep,
+            perception_range=r_max,
             min_vis_ratio=min_vis_ratio,
             num_rays=num_rays,
         )
@@ -393,7 +523,7 @@ def compute_polar_hidden_belief_target(
         bidx = polar_bin_index(
             rel_long,
             rel_lat,
-            perception_range=perception_range,
+            perception_range=r_max,
             grid_dim=grid_dim,
         )
         if bidx is not None:

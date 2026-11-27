@@ -1254,7 +1254,9 @@ class AVCyclistParallelEnv(ParallelEnv):
 
         terminations: dict[str, bool] = {}
         truncations: dict[str, bool] = {}
-        observations: dict[str, np.ndarray] = {}
+        # Build all step-agent observations in one pass so v2 LOS prepares the
+        # motorized-occluder OBB geometry once per step (not once per agent).
+        observations = self.obs_builder.build_all_obs(final_snap, step_agents)
         infos: dict[str, dict[str, Any]] = {}
 
         for aid in step_agents:
@@ -1266,7 +1268,6 @@ class AVCyclistParallelEnv(ParallelEnv):
 
             terminations[aid] = terminated
             truncations[aid] = truncated
-            observations[aid] = self.obs_builder.build_obs(final_snap, aid)
             infos[aid] = {
                 "action_mask": self.get_action_mask(aid, snapshot=final_snap),
                 "spawned": aid in self._spawned_avs,

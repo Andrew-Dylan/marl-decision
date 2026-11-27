@@ -2,7 +2,7 @@
 
 > **状态**：已由 AI 根据现有代码库、博士课题说明书（飞书《研究主线》）、Zotero 参考文献（Feng et al., ESWA 2026）及 Phase 1 实测结果完成**初版初始化**，标注 `[待审核]` / `[待补充]` 处请您在审阅时核对或补充。
 
-本目录将博士论文第三主线（*Virtual Reality Simulation and Interaction Optimization*）下 `marl-decision` 仓库的研究脉络、数学建模、文献空白、数据预处理、实验设计、正/反面结果与决策演进沉淀为 14 份结构化文档，方便后续持续推进 Phase 2（MARL 算法训练与论文创新）与 Phase 3（Unity VR 在线人机交互联调）。
+本目录将博士论文第三主线（*Virtual Reality Simulation and Interaction Optimization*）下 `marl-decision` 仓库的研究脉络、数学建模、文献空白、数据预处理、实验设计、正/反面结果与决策演进沉淀为 16 份结构化文档，方便后续持续推进 Phase 2（MARL 算法训练与论文创新）与 Phase 3（Unity VR 在线人机交互联调）。
 
 ## 文档总览
 
@@ -23,9 +23,11 @@
 | `13` | [当前研究进度及尚未解决的问题](13_current_progress_and_open_issues.md) | Phase 1 完成清单、未提交改动现状及待解决的 Phase 2/3 技术与理论问题 | 已初填待审 |
 | `14` | [下一步研究计划及任务优先级](14_next_steps_and_priorities.md) | 按 P0/P1/P2 排序的 Phase 2A/2B/2C 与 Phase 3 VR 联调路线图 | 已初填待审 |
 | `15` | [MDP v2 规范：遮挡感知、极坐标信念与 Stage S0–S4 门控](15_mdp_v2_spec.md) | `92/228/7` 冻结契约、5 射线 2D OBB 遮挡、24 维极坐标风险信念、回合级 Split Conformal 协议 | **新增（Stage S0）** |
+| `16` | [MDP v2 观测性能修复记录：prepared OBB、标量 clamp 与 i7 复测](16_v2_obs_performance_notes.md) | prepared OBB 复用、`build_all_obs` 训练路径、`5/8 ms` 门限与 i7 复测步骤、可选环境变量放宽 | **新增（性能修复）** |
 
 ## 关联工程文档
 
 - 架构与冻结契约：[ARCHITECTURE.md](../ARCHITECTURE.md)
 - 环境搭建与命令行实验手册：[EXPERIMENT_GUIDE.md](../EXPERIMENT_GUIDE.md)
+- GitHub 同步与 `i7-9750H + GTX 1660 Ti`（CUDA）运行指南：[GITHUB_AND_CUDA_RUN_GUIDE.md](../GITHUB_AND_CUDA_RUN_GUIDE.md)
 - UTBM 子路网资产说明：[maps/utbm/README.md](../../maps/utbm/README.md)

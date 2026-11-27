@@ -12,8 +12,14 @@ import numpy as np
 from marl_decision.envs.visibility import (
     DEFAULT_LOS_MIN_VIS_RATIO,
     DEFAULT_LOS_NUM_RAYS,
-    compute_cyclist_visibility,
+    PreparedOccluder,
+    compute_cyclist_visibility_prepared,
+    prepare_occluders,
 )
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    return lo if value < lo else (hi if value > hi else value)
 
 _GREEN_OR_OFF_TLS_STATES = frozenset({"G", "g", "O", "o"})
 
@@ -909,7 +915,13 @@ class ObservationBuilder:
             + self.config.max_global_tls * self.GLOBAL_TLS_FEATURES
         )
 
-    def build_obs(self, snapshot: SimSnapshot, agent_id: str) -> np.ndarray:
+    def build_obs(
+        self,
+        snapshot: SimSnapshot,
+        agent_id: str,
+        *,
+        _prepared_occluders: tuple[PreparedOccluder, ...] | None = None,
+    ) -> np.ndarray:
         """Build 100% ego-centric relative local observation for ``agent_id``.
 
         Returns a zero vector of shape ``(obs_dim,)`` if ``agent_id`` is not currently
@@ -930,11 +942,11 @@ class ObservationBuilder:
         )
 
         # Ego features (6 base + 3 optional turn intent + 2 optional TLS) — strictly ego-relative!
-        obs[0] = np.clip(ego.speed / max_spd, 0.0, 1.5)
-        obs[1] = np.clip(ego.accel / 5.0, -1.0, 1.0)
-        obs[2] = np.clip(float(ego.remaining_distance) / max_rem_dist, 0.0, 1.0)
-        obs[3] = np.clip(norm_lane_idx, 0.0, 1.0)
-        obs[4] = np.clip(ego.dist_to_junction / r_range, 0.0, 1.0)
+        obs[0] = _clamp(ego.speed / max_spd, 0.0, 1.5)
+        obs[1] = _clamp(ego.accel / 5.0, -1.0, 1.0)
+        obs[2] = _clamp(float(ego.remaining_distance) / max_rem_dist, 0.0, 1.0)
+        obs[3] = _clamp(norm_lane_idx, 0.0, 1.0)
+        obs[4] = _clamp(ego.dist_to_junction / r_range, 0.0, 1.0)
         obs[5] = 1.0 if ego.is_in_junction else 0.0
 
         offset = self.BASE_EGO_FEATURES
@@ -945,7 +957,7 @@ class ObservationBuilder:
             obs[offset + 2] = float(tr)
             offset += self.TURN_INTENT_FEATURES
         if self.config.include_tls_features:
-            obs[offset] = np.clip(ego.tls_dist / r_range, 0.0, 1.0)
+            obs[offset] = _clamp(ego.tls_dist / r_range, 0.0, 1.0)
             obs[offset + 1] = 1.0 if ego.tls_is_green_or_none else 0.0
             offset += self.TLS_FEATURES
 
@@ -962,31 +974,37 @@ class ObservationBuilder:
 
         cyclist_candidates: list[tuple[float, str, VehicleState, float]] = []
         vehicle_candidates: list[tuple[float, str, VehicleState]] = []
-        motorized_occluders: tuple[VehicleState, ...] = ()
+        prepared_occ: tuple[PreparedOccluder, ...] = ()
         if self.config.cyclist_los_occlusion:
-            motorized_occluders = tuple(
-                v
-                for vid, v in snapshot.vehicles.items()
-                if vid != agent_id and v.vclass != self.config.cyclist_vclass
+            prepared_occ = (
+                prepare_occluders(
+                    snapshot.vehicles.values(),
+                    cyclist_vclass=self.config.cyclist_vclass,
+                )
+                if _prepared_occluders is None
+                else _prepared_occluders
             )
 
+        r_sq = r_range * r_range
+        ego_x = ego.x
+        ego_y = ego.y
+        cyc_vclass = self.config.cyclist_vclass
         for vid, other in snapshot.vehicles.items():
             if vid == agent_id:
                 continue
-            dx = other.x - ego.x
-            dy = other.y - ego.y
-            dist = math.hypot(dx, dy)
-            if dist > r_range:
+            dx = other.x - ego_x
+            dy = other.y - ego_y
+            if dx * dx + dy * dy > r_sq:
                 continue
-            if other.vclass == self.config.cyclist_vclass:
+            dist = math.hypot(dx, dy)
+            if other.vclass == cyc_vclass:
                 vis_ratio_val = 1.0
                 if self.config.cyclist_los_occlusion:
-                    vis = compute_cyclist_visibility(
+                    vis = compute_cyclist_visibility_prepared(
                         ego,
                         other,
-                        motorized_occluders,
+                        prepared_occ,
                         perception_range=r_range,
-                        cyclist_vclass=self.config.cyclist_vclass,
                         min_vis_ratio=self.config.los_min_vis_ratio,
                         num_rays=self.config.los_num_rays,
                     )
@@ -1040,7 +1058,7 @@ class ObservationBuilder:
                 ofy = math.cos(o_rad)
                 obs[base + 6] = ofx * fx + ofy * fy
                 obs[base + 7] = ofx * lx + ofy * ly
-                obs[base + 8] = float(np.clip(cyc.accel / 5.0, -1.0, 1.0))
+                obs[base + 8] = _clamp(cyc.accel / 5.0, -1.0, 1.0)
 
         offset += self.config.max_cyclists * cyc_stride
 
@@ -1071,7 +1089,7 @@ class ObservationBuilder:
                 ofy = math.cos(o_rad)
                 obs[base + 6] = ofx * fx + ofy * fy
                 obs[base + 7] = ofx * lx + ofy * ly
-                obs[base + 8] = float(np.clip(veh.accel / 5.0, -1.0, 1.0))
+                obs[base + 8] = _clamp(veh.accel / 5.0, -1.0, 1.0)
 
         return obs
 
@@ -1079,7 +1097,16 @@ class ObservationBuilder:
         self, snapshot: SimSnapshot, agent_ids: Sequence[str]
     ) -> dict[str, np.ndarray]:
         """Build local observations for all specified ``agent_ids``."""
-        return {aid: self.build_obs(snapshot, aid) for aid in agent_ids}
+        prepared_occ: tuple[PreparedOccluder, ...] | None = None
+        if self.config.cyclist_los_occlusion and snapshot.vehicles:
+            prepared_occ = prepare_occluders(
+                snapshot.vehicles.values(),
+                cyclist_vclass=self.config.cyclist_vclass,
+            )
+        return {
+            aid: self.build_obs(snapshot, aid, _prepared_occluders=prepared_occ)
+            for aid in agent_ids
+        }
 
     def build_state(
         self,
