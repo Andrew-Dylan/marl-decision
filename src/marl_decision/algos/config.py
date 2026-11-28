@@ -28,9 +28,9 @@ class AlgoConfig:
     belief_pos_weight: float = 4.0
     detach_belief_to_actor: bool = True
     use_shield: bool = False
-    shield_ttc_threshold: float = 2.5
-    shield_hard_ttc_threshold: float = 1.5
-    shield_min_headway_m: float = 3.5
+    shield_ttc_threshold: float = 3.0
+    shield_hard_ttc_threshold: float = 1.8
+    shield_min_headway_m: float = 4.0
     shield_conformal_alpha: float = 0.10
     shield_default_tau0: float = 0.25
     shield_default_tau1: float = 0.10
@@ -52,6 +52,7 @@ class AlgoConfig:
 
     # Optimization & network hyperparameters
     lr: float = 3e-4
+    belief_lr: float = 1e-3
     lr_anneal: bool = True
     target_kl: float | None = 0.025
     gamma: float = 0.99
@@ -122,9 +123,9 @@ class AlgoConfig:
             belief_pos_weight=float(cfg.get("belief_pos_weight", 4.0)),
             detach_belief_to_actor=bool(cfg.get("detach_belief_to_actor", True)),
             use_shield=bool(cfg.get("use_shield", False)),
-            shield_ttc_threshold=float(cfg.get("shield_ttc_threshold", 2.5)),
-            shield_hard_ttc_threshold=float(cfg.get("shield_hard_ttc_threshold", 1.5)),
-            shield_min_headway_m=float(cfg.get("shield_min_headway_m", 3.5)),
+            shield_ttc_threshold=float(cfg.get("shield_ttc_threshold", 3.0)),
+            shield_hard_ttc_threshold=float(cfg.get("shield_hard_ttc_threshold", 1.8)),
+            shield_min_headway_m=float(cfg.get("shield_min_headway_m", 4.0)),
             shield_conformal_alpha=float(cfg.get("shield_conformal_alpha", 0.10)),
             shield_default_tau0=float(cfg.get("shield_default_tau0", 0.25)),
             shield_default_tau1=float(cfg.get("shield_default_tau1", 0.10)),
@@ -144,6 +145,7 @@ class AlgoConfig:
             cost_ttc_weight=float(cfg.get("cost_ttc_weight", 0.1)),
             cost_ttc_threshold=float(cfg.get("cost_ttc_threshold", 2.0)),
             lr=float(cfg.get("lr", 3e-4)),
+            belief_lr=float(cfg.get("belief_lr", 1e-3)),
             lr_anneal=bool(cfg.get("lr_anneal", True)),
             target_kl=target_kl,
             gamma=float(cfg.get("gamma", 0.99)),

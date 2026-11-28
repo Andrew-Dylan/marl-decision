@@ -157,7 +157,7 @@ sumo-gui -c maps/utbm/utbm_2int.sumocfg --gui-settings-file maps/utbm/gui_settin
 ```bash
 conda activate sumo
 
-# 2.1 运行完整阶段一验证套件（标准库 unittest，无需安装 pytest；含 37 项契约/可见性/RL/路线策略/进度条测试与 PettingZoo parallel_api_test）
+# 2.1 运行完整阶段一验证套件（标准库 unittest，无需安装 pytest；含 43 项契约/可见性/RL/路线策略/进度条测试与 PettingZoo parallel_api_test）
 python -m unittest discover -s tests -v
 # 若环境已安装 pytest，也可运行：pytest -v tests/
 

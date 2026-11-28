@@ -3,14 +3,15 @@ inherits: mappo_entity_gru.yaml
 
 use_belief: true
 belief_dim: 18
-belief_loss_coef: 0.5
+belief_loss_coef: 1.0
+belief_lr: 1.0e-3
 belief_pos_weight: 4.0
 detach_belief_to_actor: true
 
 use_shield: true
-shield_ttc_threshold: 2.5
-shield_hard_ttc_threshold: 1.5
-shield_min_headway_m: 3.5
+shield_ttc_threshold: 3.0
+shield_hard_ttc_threshold: 1.8
+shield_min_headway_m: 4.0
 shield_conformal_alpha: 0.10
 shield_default_tau0: 0.25
 shield_default_tau1: 0.10
@@ -22,8 +23,8 @@ shield_min_calib_episodes: 6
 shield_static_calib: false
 
 use_lagrangian: true
-cost_limit: 0.04
-lagrangian_lr: 1.0e-2
+cost_limit: 0.0025
+lagrangian_lr: 5.0e-2
 lambda_init: 0.0
 lambda_max: 10.0
 

@@ -126,22 +126,22 @@ class TestM3M4BeliefShield(unittest.TestCase):
             use_belief=True,
             belief_dim=18,
             use_shield=True,
-            shield_ttc_threshold=2.5,
-            shield_hard_ttc_threshold=1.5,
+            shield_ttc_threshold=3.0,
+            shield_hard_ttc_threshold=1.8,
             shield_default_tau0=0.25,
             shield_creep_speed_mps=4.5,
         )
         shield = PreSamplingShield(cfg, obs_dim=92, num_actions=7, ego_dim=11, max_cyclists=4, max_vehicles=5)
         env_mask = np.ones((7,), dtype=bool)
 
-        # 1. Layer 1: moderate visible cyclist TTC (2.0s) blocks accel(1) & strong_accel(2), preserves keep(0)
+        # 1. Layer 1: moderate visible cyclist TTC (2.6s) blocks accel(1) & strong_accel(2), preserves keep(0)/decel(3)/yield(4)
         obs_vis_warn = np.zeros((92,), dtype=np.float32)
         obs_vis_warn[0] = 8.0 / 13.89
         obs_vis_warn[4] = 15.0 / 60.0
         obs_vis_warn[11] = 1.0            # visible cyclist
-        obs_vis_warn[12] = 16.0 / 60.0    # rel_long = 16m
+        obs_vis_warn[12] = 22.0 / 60.0    # rel_long = 22m
         obs_vis_warn[13] = 2.0 / 60.0
-        obs_vis_warn[16] = 2.0 / 5.0      # ttc = 2.0s
+        obs_vis_warn[16] = 2.6 / 5.0      # ttc = 2.6s
         shd_w, vis_w, bel_w = shield.evaluate_masks(obs_vis_warn, env_mask)
         self.assertTrue(bool(shd_w[0]))
         self.assertFalse(bool(shd_w[1]))
@@ -150,15 +150,71 @@ class TestM3M4BeliefShield(unittest.TestCase):
         self.assertFalse(bool(vis_w[1]))
         self.assertTrue(bool(bel_w.all()))
 
-        # 2. Layer 1: imminent visible cyclist TTC (0.8s) blocks keep(0), accel(1), strong_accel(2), lanes(5,6)
+        # 2. Layer 1: imminent visible cyclist TTC (0.8s) enforces emergency yield_stop(4) by blocking decel(3) too
         obs_vis_hard = obs_vis_warn.copy()
+        obs_vis_hard[12] = 6.0 / 60.0
         obs_vis_hard[16] = 0.8 / 5.0
         shd_h, _, _ = shield.evaluate_masks(obs_vis_hard, env_mask)
-        self.assertFalse(bool(shd_h[0] or shd_h[1] or shd_h[2] or shd_h[5] or shd_h[6]))
-        self.assertTrue(bool(shd_h[3] and shd_h[4]))
+        self.assertFalse(bool(shd_h[0] or shd_h[1] or shd_h[2] or shd_h[3] or shd_h[5] or shd_h[6]))
+        self.assertTrue(bool(shd_h[4]))
 
-        # 3. Layer 2: Occlusion conformal belief gate blocks keep above creep_speed (8.0 m/s),
-        #    and UNBLOCKS keep(0) once speed drops <= creep_speed (4.0 m/s) so AV creeps safely!
+        # 2b. Adjacent-lane motorized side-swipe guard blocks lane_left(5) when vehicle alongside at rel_lat=+3m
+        obs_adj = np.zeros((92,), dtype=np.float32)
+        obs_adj[0] = 6.0 / 13.89
+        obs_adj[4] = 30.0 / 60.0
+        obs_adj[47] = 1.0
+        obs_adj[48] = 2.0 / 60.0
+        obs_adj[49] = 3.0 / 60.0
+        shd_adj, vis_adj, _ = shield.evaluate_masks(obs_adj, env_mask)
+        self.assertFalse(bool(vis_adj[5]))
+        self.assertTrue(bool(shd_adj[0]))
+
+        # 2c. Low-speed standstill completion (0.5 m/s) behind stopped cyclist / leader must block keep(0)
+        obs_stop_cyc = np.zeros((92,), dtype=np.float32)
+        obs_stop_cyc[0] = 0.5 / 13.89
+        obs_stop_cyc[4] = 15.0 / 60.0
+        obs_stop_cyc[11] = 1.0
+        obs_stop_cyc[12] = 3.4 / 60.0
+        obs_stop_cyc[14] = -0.5 / 15.0
+        obs_stop_cyc[16] = 5.0 / 5.0
+        obs_stop_cyc[17] = 1.0
+        shd_scyc, _, _ = shield.evaluate_masks(obs_stop_cyc, env_mask)
+        self.assertFalse(bool(shd_scyc[0] or shd_scyc[1] or shd_scyc[2]))
+        self.assertTrue(bool(shd_scyc[4]))
+
+        obs_stop_ldr = np.zeros((92,), dtype=np.float32)
+        obs_stop_ldr[0] = 0.5 / 13.89
+        obs_stop_ldr[4] = 15.0 / 60.0
+        obs_stop_ldr[47] = 1.0
+        obs_stop_ldr[48] = 5.1 / 60.0
+        obs_stop_ldr[50] = -0.5 / 15.0
+        obs_stop_ldr[53] = 1.0
+        shd_sldr, _, _ = shield.evaluate_masks(obs_stop_ldr, env_mask)
+        self.assertFalse(bool(shd_sldr[0] or shd_sldr[1] or shd_sldr[2]))
+        self.assertTrue(bool(shd_sldr[4]))
+
+        obs_zero_ldr = obs_stop_ldr.copy()
+        obs_zero_ldr[0] = 0.0
+        obs_zero_ldr[50] = 0.0
+        shd_zldr, _, _ = shield.evaluate_masks(obs_zero_ldr, env_mask)
+        self.assertTrue(bool(shd_zldr[0]))
+        self.assertFalse(bool(shd_zldr[1] or shd_zldr[2]))
+
+        # 2d. Opposite-lane oncoming vehicle (rel_lat=3.2m, cos_dtheta=-1) must NOT false-alarm OBB TTC
+        obs_opp = np.zeros((92,), dtype=np.float32)
+        obs_opp[0] = 8.0 / 13.89
+        obs_opp[4] = 20.0 / 60.0
+        obs_opp[47] = 1.0
+        obs_opp[48] = 6.0 / 60.0
+        obs_opp[49] = 3.2 / 60.0
+        obs_opp[50] = -16.0 / 15.0
+        obs_opp[53] = -1.0
+        shd_opp, _, _ = shield.evaluate_masks(obs_opp, env_mask)
+        self.assertTrue(bool(shd_opp[0] and shd_opp[1] and shd_opp[2]))
+        self.assertFalse(bool(shd_opp[5]))
+
+        # 3. Layer 2: Occlusion conformal belief gate blocks keep & slow-decel above high speed (8.0 m/s),
+        #    allows decel(3) around medium speed (6.0 m/s), and UNBLOCKS keep(0) at creep_speed (4.0 m/s)!
         obs_occ = np.zeros((92,), dtype=np.float32)
         obs_occ[0] = 8.0 / 13.89
         obs_occ[4] = 10.0 / 60.0   # near junction
@@ -173,9 +229,15 @@ class TestM3M4BeliefShield(unittest.TestCase):
         b_probs[reg_masks["front_near"]] = 0.65
 
         shd_fast, vis_fast, bel_fast = shield.evaluate_masks(obs_occ, env_mask, belief_probs=b_probs)
-        self.assertTrue(bool(vis_fast.all()))
-        self.assertFalse(bool(bel_fast[0] or bel_fast[1] or bel_fast[2] or bel_fast[5] or bel_fast[6]))
-        self.assertTrue(bool(shd_fast[3] and shd_fast[4]))
+        self.assertTrue(bool(vis_fast[0] and vis_fast[3]))
+        self.assertFalse(bool(bel_fast[0] or bel_fast[1] or bel_fast[2] or bel_fast[3] or bel_fast[5] or bel_fast[6]))
+        self.assertTrue(bool(shd_fast[4]))
+
+        obs_med = obs_occ.copy()
+        obs_med[0] = 6.0 / 13.89
+        shd_med, _, bel_med = shield.evaluate_masks(obs_med, env_mask, belief_probs=b_probs)
+        self.assertFalse(bool(bel_med[0]))
+        self.assertTrue(bool(bel_med[3] and shd_med[3] and shd_med[4]))
 
         obs_creep = obs_occ.copy()
         obs_creep[0] = 4.0 / 13.89
@@ -336,6 +398,9 @@ class TestM3M4BeliefShield(unittest.TestCase):
         )
         stats = trainer.update(buf)
         self.assertAlmostEqual(stats["lr"], 0.005, places=6)
+        belief_grp = [pg for pg in trainer.optimizer.param_groups if pg.get("name") == "belief"]
+        self.assertEqual(len(belief_grp), 1)
+        self.assertAlmostEqual(float(belief_grp[0]["lr"]), 5e-4, places=6)
         self.assertLess(stats["epochs_ran"], 6.0)
         self.assertGreater(stats["belief_loss"], 0.0)
         self.assertGreaterEqual(stats["cost_value_loss"], 0.0)

@@ -68,7 +68,7 @@ python -m unittest discover -s tests -v
 
 确认输出包含：
 - `CUDA available: True NVIDIA GeForce GTX 1660 Ti`
-- `Ran 37 tests ... OK`（其中 `test_hard_density_visibility_and_obs_latency` 经 prepared OBB 优化后，在 `i7-9750H` 上也应低于 `5.0 ms` / `8.0 ms` 门限；若 CPU 负载波动，可按 [16 号文档](../research/16_v2_obs_performance_notes.md) 用 `MARL_OBS_LATENCY_LIMIT_MS` / `MARL_OBS_BELIEF_LATENCY_LIMIT_MS` 临时放宽）
+- `Ran 43 tests ... OK`（其中 `test_hard_density_visibility_and_obs_latency` 经 prepared OBB 优化后，在 `i7-9750H` 上也应低于 `5.0 ms` / `8.0 ms` 门限；若 CPU 负载波动，可按 [16 号文档](../research/16_v2_obs_performance_notes.md) 用 `MARL_OBS_LATENCY_LIMIT_MS` / `MARL_OBS_BELIEF_LATENCY_LIMIT_MS` 临时放宽）
 
 建议同时跑一次本机 benchmark，记录真实硬件数字：
 

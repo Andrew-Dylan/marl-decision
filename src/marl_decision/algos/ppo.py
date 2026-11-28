@@ -438,7 +438,49 @@ class MAPPOTrainer:
             max_cyclists=self.max_cyclists,
             max_vehicles=self.max_vehicles,
         ).to(self.device)
-        self.optimizer = torch.optim.Adam(self.policy.parameters(), lr=algo_cfg.lr, eps=1e-5)
+
+        critic_ids: set[int] = set()
+        self._critic_params: list[torch.nn.Parameter] = []
+        for mod in (
+            self.policy.reward_critic_enc,
+            self.policy.reward_critic_head,
+            self.policy.cost_critic_enc,
+            self.policy.cost_critic_head,
+        ):
+            if mod is not None:
+                for p in mod.parameters():
+                    if id(p) not in critic_ids:
+                        critic_ids.add(id(p))
+                        self._critic_params.append(p)
+
+        belief_ids: set[int] = set()
+        self._belief_params: list[torch.nn.Parameter] = []
+        if self.policy.belief_module is not None:
+            for p in self.policy.belief_module.parameters():
+                if id(p) not in belief_ids and id(p) not in critic_ids:
+                    belief_ids.add(id(p))
+                    self._belief_params.append(p)
+
+        self._actor_params: list[torch.nn.Parameter] = [
+            p
+            for p in self.policy.parameters()
+            if id(p) not in critic_ids and id(p) not in belief_ids
+        ]
+
+        param_groups: list[dict[str, Any]] = [
+            {"name": "actor", "params": self._actor_params, "lr": algo_cfg.lr, "base_lr": algo_cfg.lr},
+            {"name": "critic", "params": self._critic_params, "lr": algo_cfg.lr, "base_lr": algo_cfg.lr},
+        ]
+        if self._belief_params:
+            param_groups.append(
+                {
+                    "name": "belief",
+                    "params": self._belief_params,
+                    "lr": algo_cfg.belief_lr,
+                    "base_lr": algo_cfg.belief_lr,
+                }
+            )
+        self.optimizer = torch.optim.Adam(param_groups, eps=1e-5)
 
         self.buffer = RolloutBuffer(
             rollout_steps=algo_cfg.rollout_steps,
@@ -776,15 +818,16 @@ class MAPPOTrainer:
         buf = self.buffer if buffer is None else buffer
         self.policy.train()
 
-        cur_lr = float(self.config.lr)
+        frac = 1.0
         if self.config.lr_anneal:
             frac = max(
-                0.05,
+                0.25,
                 1.0 - float(self.total_env_steps) / float(max(self.config.total_timesteps, 1)),
             )
-            cur_lr = float(self.config.lr) * frac
         for pg in self.optimizer.param_groups:
-            pg["lr"] = cur_lr
+            base_lr = float(pg.get("base_lr", self.config.lr))
+            pg["lr"] = base_lr * frac
+        cur_lr = float(self.config.lr) * frac
 
         t_len = buf.ptr
         active_mask = buf.pre_step_active[:t_len]
@@ -910,9 +953,19 @@ class MAPPOTrainer:
 
                     self.optimizer.zero_grad()
                     loss.backward()
-                    gn = float(
-                        nn.utils.clip_grad_norm_(self.policy.parameters(), self.config.max_grad_norm)
+                    gn_actor = float(
+                        nn.utils.clip_grad_norm_(
+                            self._actor_params + self._belief_params,
+                            self.config.max_grad_norm,
+                        )
                     )
+                    gn_critic = float(
+                        nn.utils.clip_grad_norm_(
+                            self._critic_params,
+                            self.config.max_grad_norm,
+                        )
+                    )
+                    gn = max(gn_actor, gn_critic)
                     self.optimizer.step()
 
                     with torch.no_grad():
@@ -1003,9 +1056,19 @@ class MAPPOTrainer:
 
                     self.optimizer.zero_grad()
                     loss.backward()
-                    gn = float(
-                        nn.utils.clip_grad_norm_(self.policy.parameters(), self.config.max_grad_norm)
+                    gn_actor = float(
+                        nn.utils.clip_grad_norm_(
+                            self._actor_params + self._belief_params,
+                            self.config.max_grad_norm,
+                        )
                     )
+                    gn_critic = float(
+                        nn.utils.clip_grad_norm_(
+                            self._critic_params,
+                            self.config.max_grad_norm,
+                        )
+                    )
+                    gn = max(gn_actor, gn_critic)
                     self.optimizer.step()
 
                     with torch.no_grad():
@@ -1101,7 +1164,10 @@ class MAPPOTrainer:
         _validate_ckpt_schema(str(ckpt.get("schema_version", "")), self.config)
         self.policy.load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" in ckpt:
-            self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            try:
+                self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            except ValueError:
+                pass
         if "shield_state" in ckpt and isinstance(ckpt["shield_state"], Mapping):
             self.shield.load_state_dict(ckpt["shield_state"])
         if "lagrangian_state" in ckpt and isinstance(ckpt["lagrangian_state"], Mapping):
