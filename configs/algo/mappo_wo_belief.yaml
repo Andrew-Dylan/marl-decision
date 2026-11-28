@@ -1,0 +1,4 @@
+# Ablation (3.2): Ours w/o M3 Polar Belief (retains EntityAttn-GRU + visible kinematic shield + Lagrangian)
+inherits: mappo_belief_shield.yaml
+
+use_belief: false

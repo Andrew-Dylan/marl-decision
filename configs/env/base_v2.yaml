@@ -8,3 +8,9 @@ observation:
   include_neighbor_heading_accel: true  # Append [cos_dtheta, sin_dtheta, accel/5.0] per slot (9 dims/slot -> 92 obs)
   los_min_vis_ratio: 0.30          # Minimum visible fraction (>= 2/5 rays) to consider cyclist unoccluded
   los_num_rays: 5                  # Center + 4 OBB corners
+
+reward:
+  w_collision: -180.0
+  w_cyclist_collision: -300.0
+  w_efficiency: 0.45
+  w_goal_bonus: 30.0

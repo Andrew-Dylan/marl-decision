@@ -22,7 +22,11 @@ from marl_decision.algos import (
     ensure_feasible_mask_np,
     ensure_feasible_mask_torch,
 )
-from marl_decision.algos.stubs import BeliefModuleStub
+from marl_decision.algos.stubs import (
+    BeliefModuleStub,
+    LagrangianMultiplierStub,
+    PreSamplingShieldStub,
+)
 from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
 from marl_decision.utils.config import load_config
 from scripts.run_baseline import evaluate_baseline
@@ -286,16 +290,20 @@ class TestRLAlgosM1M2(unittest.TestCase):
             0.0,
             places=6,
         )
+        for stub_cls in (BeliefModuleStub, PreSamplingShieldStub, LagrangianMultiplierStub):
+            with self.assertRaises(NotImplementedError):
+                stub_cls(enabled=True)
+
         for flag in ("use_belief", "use_shield", "use_lagrangian"):
             cfg = AlgoConfig(**{flag: True})
-            with self.assertRaises(NotImplementedError):
-                MAPPOTrainer(
-                    obs_dim=92,
-                    state_dim=228,
-                    num_actions=7,
-                    agent_ids=["av_0"],
-                    algo_cfg=cfg,
-                )
+            trainer = MAPPOTrainer(
+                obs_dim=92,
+                state_dim=228,
+                num_actions=7,
+                agent_ids=["av_0"],
+                algo_cfg=cfg,
+            )
+            self.assertEqual(getattr(trainer.config, flag), True)
 
     def test_checkpoint_roundtrip_and_schema_validation(self) -> None:
         cfg = AlgoConfig(algo="mappo", use_recurrent=True, use_entity_attn=True)

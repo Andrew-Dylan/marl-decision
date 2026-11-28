@@ -1,0 +1,551 @@
+"""Unit tests for Phase 2 (M3 Online 18d Belief, M4 Conformal Shield, Lagrangian, DRAC, XAI, train --resume/--init-weights)."""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+import torch
+
+from marl_decision.algos import (
+    ActorCriticPolicy,
+    AlgoConfig,
+    BeliefModule,
+    CheckpointPolicy,
+    LagrangianMultiplier,
+    MAPPOTrainer,
+    PreSamplingShield,
+    RolloutBuffer,
+    compute_masked_belief_loss,
+)
+from marl_decision.envs.metrics import MetricsTracker
+from marl_decision.envs.observation import SimSnapshot, VehicleState
+from marl_decision.envs.visibility import get_polar_region_masks
+from marl_decision.utils.config import load_config
+from scripts.run_baseline import evaluate_baseline
+from scripts.train import train
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class TestM3M4BeliefShield(unittest.TestCase):
+    def test_m3_belief_module_and_entity_attn_weights(self) -> None:
+        # Sparse negative-bias initialization (~0.047)
+        bm = BeliefModule(128, 18)
+        logits0 = bm(torch.zeros((4, 128), dtype=torch.float32))
+        self.assertEqual(tuple(logits0.shape), (4, 18))
+        self.assertLess(float(torch.sigmoid(logits0).mean().item()), 0.10)
+
+        # Turnkey CALM-27 YAML presets load with expected flags
+        cfg_ours = AlgoConfig.from_dict(load_config(REPO_ROOT / "configs" / "algo" / "mappo_belief_shield.yaml"))
+        cfg_nobel = AlgoConfig.from_dict(load_config(REPO_ROOT / "configs" / "algo" / "mappo_wo_belief.yaml"))
+        cfg_noshd = AlgoConfig.from_dict(load_config(REPO_ROOT / "configs" / "algo" / "mappo_wo_shield.yaml"))
+        cfg_static = AlgoConfig.from_dict(load_config(REPO_ROOT / "configs" / "algo" / "mappo_static_calib.yaml"))
+        self.assertTrue(cfg_ours.use_belief and cfg_ours.use_shield and cfg_ours.use_lagrangian)
+        self.assertFalse(cfg_ours.shield_static_calib)
+        self.assertFalse(cfg_nobel.use_belief)
+        self.assertTrue(cfg_nobel.use_shield)
+        self.assertTrue(cfg_noshd.use_belief)
+        self.assertFalse(cfg_noshd.use_shield)
+        self.assertTrue(cfg_noshd.use_lagrangian)
+        self.assertTrue(cfg_static.shield_static_calib)
+
+        # MDP v2 presets inherit calibrated crash-avoidance reward while v1 stays backward-compatible
+        for preset in ("utbm_easy_v2", "utbm_medium_v2", "utbm_hard_v2"):
+            v2_rew = load_config(REPO_ROOT / "configs" / "env" / f"{preset}.yaml")["reward"]
+            self.assertEqual(float(v2_rew["w_collision"]), -180.0)
+            self.assertEqual(float(v2_rew["w_cyclist_collision"]), -300.0)
+            self.assertEqual(float(v2_rew["w_efficiency"]), 0.45)
+            self.assertEqual(float(v2_rew["w_goal_bonus"]), 30.0)
+        v1_rew = load_config(REPO_ROOT / "configs" / "env" / "utbm_easy.yaml")["reward"]
+        self.assertEqual(float(v1_rew["w_collision"]), -100.0)
+        self.assertEqual(float(v1_rew["w_efficiency"]), 1.0)
+
+        # ActorCriticPolicy with EntityAttn + GRU + Belief
+        net = ActorCriticPolicy(
+            obs_dim=92,
+            state_dim=228,
+            num_actions=7,
+            algo_cfg=cfg_ours,
+            ego_dim=11,
+            max_cyclists=4,
+            max_vehicles=5,
+        )
+        obs_empty = torch.zeros((2, 92), dtype=torch.float32)
+        obs_empty[:, 0] = 0.5
+        _, attn_empty = net.actor_encoder(obs_empty, return_attn=True)
+        self.assertEqual(tuple(attn_empty.shape), (2, 9))
+        self.assertTrue(torch.allclose(attn_empty, torch.zeros_like(attn_empty)))
+
+        obs_ent = obs_empty.clone()
+        obs_ent[:, 11] = 0.6  # visible cyclist
+        obs_ent[:, 47] = 1.0  # visible vehicle
+        _, attn_ent = net.actor_encoder(obs_ent, return_attn=True)
+        self.assertTrue(torch.allclose(attn_ent.sum(dim=-1), torch.ones(2), atol=1e-5))
+
+        step_default = net.forward_actor_step(obs_ent)
+        self.assertEqual(len(step_default), 4)
+        logits, _, _, _, aux = net.forward_actor_step(obs_ent, return_aux=True)
+        self.assertEqual(tuple(logits.shape), (2, 7))
+        self.assertEqual(tuple(aux["belief_probs"].shape), (2, 18))
+        self.assertEqual(tuple(aux["attn_weights"].shape), (2, 9))
+
+        # Gradient flow through sequence forward + masked BCE
+        obs_seq = obs_ent.unsqueeze(1).repeat(1, 3, 1)
+        init_rnn = net.init_rnn_state(2)
+        logits_seq, _, b_logits_seq = net.forward_actor_seq(obs_seq, init_rnn, return_belief=True)
+        self.assertEqual(tuple(logits_seq.shape), (2, 3, 7))
+        self.assertEqual(tuple(b_logits_seq.shape), (2, 3, 18))
+        targets = torch.zeros((2, 3, 18), dtype=torch.float32)
+        targets[:, :, 0] = 1.0
+        valid = torch.tensor([[True, True, False], [True, True, True]])
+        b_loss = compute_masked_belief_loss(b_logits_seq, targets, valid_mask=valid, pos_weight=4.0)
+        b_loss.backward()
+        self.assertIsNotNone(net.belief_module.fc2.weight.grad)
+        self.assertTrue(torch.isfinite(net.belief_module.fc2.weight.grad).all())
+
+    def test_m4_presampling_shield_layers_and_creep_no_freeze(self) -> None:
+        # Zero test-time ground-truth leakage across shield & CheckpointPolicy inference signatures
+        for fn in (
+            PreSamplingShield.evaluate_masks,
+            CheckpointPolicy.select_action,
+            CheckpointPolicy.select_actions,
+            CheckpointPolicy.explain_step,
+        ):
+            params = inspect.signature(fn).parameters
+            self.assertNotIn("snapshot", params)
+            self.assertNotIn("env", params)
+
+        cfg = AlgoConfig(
+            use_belief=True,
+            belief_dim=18,
+            use_shield=True,
+            shield_ttc_threshold=2.5,
+            shield_hard_ttc_threshold=1.5,
+            shield_default_tau0=0.25,
+            shield_creep_speed_mps=4.5,
+        )
+        shield = PreSamplingShield(cfg, obs_dim=92, num_actions=7, ego_dim=11, max_cyclists=4, max_vehicles=5)
+        env_mask = np.ones((7,), dtype=bool)
+
+        # 1. Layer 1: moderate visible cyclist TTC (2.0s) blocks accel(1) & strong_accel(2), preserves keep(0)
+        obs_vis_warn = np.zeros((92,), dtype=np.float32)
+        obs_vis_warn[0] = 8.0 / 13.89
+        obs_vis_warn[4] = 15.0 / 60.0
+        obs_vis_warn[11] = 1.0            # visible cyclist
+        obs_vis_warn[12] = 16.0 / 60.0    # rel_long = 16m
+        obs_vis_warn[13] = 2.0 / 60.0
+        obs_vis_warn[16] = 2.0 / 5.0      # ttc = 2.0s
+        shd_w, vis_w, bel_w = shield.evaluate_masks(obs_vis_warn, env_mask)
+        self.assertTrue(bool(shd_w[0]))
+        self.assertFalse(bool(shd_w[1]))
+        self.assertFalse(bool(shd_w[2]))
+        self.assertTrue(bool(shd_w[3] and shd_w[4]))
+        self.assertFalse(bool(vis_w[1]))
+        self.assertTrue(bool(bel_w.all()))
+
+        # 2. Layer 1: imminent visible cyclist TTC (0.8s) blocks keep(0), accel(1), strong_accel(2), lanes(5,6)
+        obs_vis_hard = obs_vis_warn.copy()
+        obs_vis_hard[16] = 0.8 / 5.0
+        shd_h, _, _ = shield.evaluate_masks(obs_vis_hard, env_mask)
+        self.assertFalse(bool(shd_h[0] or shd_h[1] or shd_h[2] or shd_h[5] or shd_h[6]))
+        self.assertTrue(bool(shd_h[3] and shd_h[4]))
+
+        # 3. Layer 2: Occlusion conformal belief gate blocks keep above creep_speed (8.0 m/s),
+        #    and UNBLOCKS keep(0) once speed drops <= creep_speed (4.0 m/s) so AV creeps safely!
+        obs_occ = np.zeros((92,), dtype=np.float32)
+        obs_occ[0] = 8.0 / 13.89
+        obs_occ[4] = 10.0 / 60.0   # near junction
+        obs_occ[47] = 1.0          # occluder vehicle present within 35m
+        obs_occ[48] = 12.0 / 60.0
+        obs_occ[49] = -3.0 / 60.0  # lateral adjacent lane
+        obs_occ[50] = 0.0
+        obs_occ[51] = 0.0
+
+        b_probs = np.zeros((18,), dtype=np.float32)
+        reg_masks = get_polar_region_masks(18)
+        b_probs[reg_masks["front_near"]] = 0.65
+
+        shd_fast, vis_fast, bel_fast = shield.evaluate_masks(obs_occ, env_mask, belief_probs=b_probs)
+        self.assertTrue(bool(vis_fast.all()))
+        self.assertFalse(bool(bel_fast[0] or bel_fast[1] or bel_fast[2] or bel_fast[5] or bel_fast[6]))
+        self.assertTrue(bool(shd_fast[3] and shd_fast[4]))
+
+        obs_creep = obs_occ.copy()
+        obs_creep[0] = 4.0 / 13.89
+        shd_creep, _, bel_creep = shield.evaluate_masks(obs_creep, env_mask, belief_probs=b_probs)
+        self.assertTrue(bool(bel_creep[0]))  # keep allowed at creep speed -> no freezing!
+        self.assertFalse(bool(bel_creep[1] or bel_creep[2] or bel_creep[5] or bel_creep[6]))
+        self.assertTrue(bool(shd_creep[0]))
+
+    def test_closed_loop_mondrian_recalibration_vs_static_calib(self) -> None:
+        cfg_dyn = AlgoConfig(
+            use_recurrent=True,
+            use_entity_attn=True,
+            use_belief=True,
+            use_shield=True,
+            use_lagrangian=True,
+            shield_min_calib_episodes=6,
+            shield_static_calib=False,
+        )
+        cfg_stat = AlgoConfig.from_dict({**cfg_dyn.to_dict(), "shield_static_calib": True})
+        dyn_shd = PreSamplingShield(cfg_dyn)
+        stat_shd = PreSamplingShield(cfg_stat)
+        init_tau0 = dict(stat_shd.tau0_by_region)
+
+        # Feed 10 episodes with strong well-calibrated signals
+        for ep in range(10):
+            probs = np.full((20, 18), 0.04, dtype=np.float32)
+            targs = np.zeros((20, 18), dtype=np.float32)
+            if ep % 2 == 0:
+                probs[:6, :] = 0.85
+                targs[:6, :] = 1.0
+            dyn_shd.record_episode(probs, targs)
+            stat_shd.record_episode(probs, targs)
+
+        dyn_shd.recalibrate(np.random.default_rng(1))
+        stat_shd.recalibrate(np.random.default_rng(1))
+
+        self.assertEqual(dyn_shd.recalib_count, 1)
+        self.assertEqual(stat_shd.recalib_count, 0)
+        self.assertEqual(stat_shd.tau0_by_region, init_tau0)
+        self.assertNotEqual(dyn_shd.tau0_by_region["front_near"], init_tau0["front_near"])
+        for r_name in dyn_shd.region_masks:
+            self.assertGreater(dyn_shd.tau0_by_region[r_name], dyn_shd.tau1_by_region[r_name])
+
+        # Checkpoint roundtrip preserves recalibrated tau0_by_region & recalib_count
+        trainer = MAPPOTrainer(
+            obs_dim=92,
+            state_dim=228,
+            num_actions=7,
+            agent_ids=["av_0"],
+            algo_cfg=cfg_dyn,
+        )
+        trainer.shield.load_state_dict(dyn_shd.state_dict())
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = trainer.save_checkpoint(Path(tmp) / "calib.pt")
+            loaded = CheckpointPolicy.from_path(ckpt)
+            self.assertEqual(loaded.shield.recalib_count, 1)
+            self.assertAlmostEqual(
+                loaded.shield.tau0_by_region["front_near"],
+                dyn_shd.tau0_by_region["front_near"],
+                places=6,
+            )
+
+            # Schema compatibility: v1.0 legacy non-belief succeeds; v1.0 with use_belief fails cleanly
+            raw = torch.load(str(ckpt), map_location="cpu", weights_only=False)
+            raw["schema_version"] = "mdp_v2_1.0"
+            v1_bad_path = Path(tmp) / "legacy_bad.pt"
+            torch.save(raw, str(v1_bad_path))
+            with self.assertRaises(ValueError):
+                CheckpointPolicy.from_path(v1_bad_path)
+
+            legacy_trainer = MAPPOTrainer(
+                obs_dim=92,
+                state_dim=228,
+                num_actions=7,
+                agent_ids=["av_0"],
+                algo_cfg=AlgoConfig(use_recurrent=True, use_entity_attn=True),
+            )
+            v1_ok_path = legacy_trainer.save_checkpoint(Path(tmp) / "legacy_ok.pt")
+            v1_raw = torch.load(str(v1_ok_path), map_location="cpu", weights_only=False)
+            v1_raw["schema_version"] = "mdp_v2_1.0"
+            torch.save(v1_raw, str(v1_ok_path))
+            loaded_v1 = CheckpointPolicy.from_path(v1_ok_path)
+            self.assertEqual(loaded_v1.schema_version, "mdp_v2_1.0")
+
+    def test_lagrangian_cost_critic_kl_early_stop_and_lr_anneal(self) -> None:
+        lam = LagrangianMultiplier(
+            enabled=True, lambda_init=0.0, lr=0.5, cost_limit=0.05, lambda_max=2.0
+        )
+        self.assertAlmostEqual(lam.update(0.25), 0.1, places=6)
+        self.assertAlmostEqual(lam.update(2.0), 0.1 + 0.5 * 1.95, places=6)
+        rew_adv = torch.tensor([1.0, 1.0])
+        cost_adv = torch.tensor([0.0, 2.0])
+        comb = lam.combine_advantages(rew_adv, cost_adv)
+        self.assertGreater(float(comb[0].item()), float(comb[1].item()))
+
+        cfg = AlgoConfig(
+            use_recurrent=False,
+            use_entity_attn=False,
+            use_belief=True,
+            use_shield=True,
+            use_lagrangian=True,
+            lr=1.0e-2,
+            lr_anneal=True,
+            target_kl=1e-7,
+            rollout_steps=8,
+            num_minibatches=2,
+            update_epochs=6,
+            total_timesteps=100,
+        )
+        trainer = MAPPOTrainer(
+            obs_dim=92,
+            state_dim=228,
+            num_actions=7,
+            agent_ids=["av_0"],
+            algo_cfg=cfg,
+        )
+        trainer.total_env_steps = 50
+        rng = np.random.default_rng(0)
+        buf = RolloutBuffer(
+            rollout_steps=8,
+            num_agents=1,
+            obs_dim=92,
+            state_dim=228,
+            num_actions=7,
+            rnn_hidden_dim=128,
+            belief_dim=18,
+        )
+        for t in range(8):
+            bt = np.zeros((1, 18), dtype=np.float32)
+            bt[0, t % 6] = 1.0
+            buf.add(
+                obs=rng.normal(0.0, 0.5, size=(1, 92)).astype(np.float32),
+                next_obs=np.zeros((1, 92), dtype=np.float32),
+                global_state=np.zeros(228, dtype=np.float32),
+                next_global_state=np.zeros(228, dtype=np.float32),
+                actions=np.array([t % 5], dtype=np.int64),
+                logprobs=np.array([-1.9], dtype=np.float32),
+                rewards=np.array([float(t) * 0.2], dtype=np.float32),
+                costs=np.array([0.25], dtype=np.float32),
+                reward_values=np.array([0.0], dtype=np.float32),
+                cost_values=np.array([0.0], dtype=np.float32),
+                terminated=np.array([t == 7]),
+                truncated=np.array([False]),
+                pre_step_active=np.array([True]),
+                trunc_bootstrap_values=np.array([0.0], dtype=np.float32),
+                env_action_mask=np.ones((1, 7), dtype=bool),
+                shield_mask=np.ones((1, 7), dtype=bool),
+                effective_mask=np.ones((1, 7), dtype=bool),
+                shield_intervened=np.array([False]),
+                rnn_states=np.zeros((1, 128), dtype=np.float32),
+                episode_id=1,
+                step_id=t,
+                belief_targets=bt,
+            )
+        buf.compute_returns_and_advantages(
+            np.zeros(1, dtype=np.float32),
+            last_cost_bootstrap_values=np.zeros(1, dtype=np.float32),
+        )
+        stats = trainer.update(buf)
+        self.assertAlmostEqual(stats["lr"], 0.005, places=6)
+        self.assertLess(stats["epochs_ran"], 6.0)
+        self.assertGreater(stats["belief_loss"], 0.0)
+        self.assertGreaterEqual(stats["cost_value_loss"], 0.0)
+        self.assertGreater(stats["lagrangian_lambda"], 0.0)
+
+        # Warmup gate: recalibration must NOT fire until update_count >= shield_calib_warmup_updates
+        warm_cfg = AlgoConfig(
+            use_belief=True,
+            use_shield=True,
+            shield_calib_warmup_updates=3,
+            shield_recalib_interval_updates=1,
+            shield_min_calib_episodes=4,
+            rollout_steps=8,
+            num_minibatches=2,
+            update_epochs=1,
+        )
+        warm_trainer = MAPPOTrainer(
+            obs_dim=92,
+            state_dim=228,
+            num_actions=7,
+            agent_ids=["av_0"],
+            algo_cfg=warm_cfg,
+        )
+        for _ in range(5):
+            warm_trainer.shield.record_episode(
+                np.full((6, 18), 0.7, dtype=np.float32),
+                np.ones((6, 18), dtype=np.float32),
+            )
+        warm_trainer.update(buf)
+        self.assertEqual(warm_trainer.shield.recalib_count, 0)
+        warm_trainer.update(buf)
+        self.assertEqual(warm_trainer.shield.recalib_count, 0)
+        warm_trainer.update(buf)
+        self.assertEqual(warm_trainer.shield.recalib_count, 1)
+
+    def test_drac_metrics_computation(self) -> None:
+        tracker = MetricsTracker(ttc_threshold=3.0, ttc_horizon=5.0, ttc_margin=0.30)
+        tracker.reset(expected_av_ids=("av_0",), expected_cyclist_ids=("bike_0",))
+        snap_closing = SimSnapshot(
+            sim_time=0.1,
+            vehicles={
+                "av_0": VehicleState(
+                    "av_0", 0.0, 0.0, speed=10.0, angle_deg=0.0, is_av=True, length=4.5, width=1.8
+                ),
+                "bike_0": VehicleState(
+                    "bike_0", 0.0, 10.0, speed=0.0, angle_deg=90.0, vclass="bicycle", length=1.8, width=0.65
+                ),
+            },
+            av_ids=("av_0",),
+            cyclist_ids=("bike_0",),
+        )
+        tracker.update(snap_closing)
+        m = tracker.compute()
+        # d_clear = 10.0 - 2.25 - 0.5*0.65 = 7.425; DRAC = 10^2 / (2 * 7.425) = 6.734
+        self.assertGreater(m.max_drac, 6.0)
+        self.assertAlmostEqual(m.max_drac, m.av_cyclist_max_drac, places=6)
+        self.assertEqual(m.drac_risk_rate, 1.0)
+
+        tracker.reset(expected_av_ids=("av_0",), expected_cyclist_ids=("bike_0",))
+        snap_div = SimSnapshot(
+            sim_time=0.1,
+            vehicles={
+                "av_0": VehicleState("av_0", 0.0, 0.0, speed=5.0, angle_deg=0.0, is_av=True),
+                "bike_0": VehicleState("bike_0", 0.0, 10.0, speed=10.0, angle_deg=0.0, vclass="bicycle"),
+            },
+            av_ids=("av_0",),
+            cyclist_ids=("bike_0",),
+        )
+        tracker.update(snap_div)
+        m_div = tracker.compute()
+        self.assertEqual(m_div.max_drac, 0.0)
+        self.assertEqual(m_div.av_cyclist_max_drac, 0.0)
+        self.assertEqual(m_div.drac_risk_rate, 0.0)
+
+    def test_live_sumo_end_to_end_m3_m4_resume_init_weights_and_xai_export(self) -> None:
+        cfg_env = load_config(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            run_dir = tmp_dir / "ours_smoke"
+            with contextlib.redirect_stdout(io.StringIO()):
+                ckpt = train(
+                    [
+                        "--env-config",
+                        str(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml"),
+                        "--algo-config",
+                        str(REPO_ROOT / "configs" / "algo" / "mappo_belief_shield.yaml"),
+                        "--total-timesteps",
+                        "24",
+                        "--rollout-steps",
+                        "12",
+                        "--eval-interval",
+                        "1",
+                        "--eval-episodes",
+                        "1",
+                        "--run-dir",
+                        str(run_dir),
+                        "--seed",
+                        "5",
+                        "--threads",
+                        "2",
+                        "--no-progress",
+                    ]
+                )
+            self.assertTrue(ckpt.exists())
+            best_ckpt = run_dir / "best_model.pt"
+            self.assertTrue(best_ckpt.exists())
+
+            # Inject sentinel high best_eval_score to verify --resume preserves best_model.pt
+            best_raw = torch.load(str(best_ckpt), map_location="cpu", weights_only=False)
+            best_raw.setdefault("extra", {})["eval_score"] = 9999.0
+            torch.save(best_raw, str(best_ckpt))
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                ckpt_resumed = train(
+                    [
+                        "--env-config",
+                        str(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml"),
+                        "--algo-config",
+                        str(REPO_ROOT / "configs" / "algo" / "mappo_belief_shield.yaml"),
+                        "--resume",
+                        str(ckpt),
+                        "--total-timesteps",
+                        "36",
+                        "--rollout-steps",
+                        "12",
+                        "--eval-interval",
+                        "1",
+                        "--eval-episodes",
+                        "1",
+                        "--run-dir",
+                        str(run_dir),
+                        "--seed",
+                        "5",
+                        "--threads",
+                        "2",
+                        "--no-progress",
+                    ]
+                )
+            best_after = torch.load(str(best_ckpt), map_location="cpu", weights_only=False)
+            self.assertEqual(float(best_after["extra"]["eval_score"]), 9999.0)
+            resumed_raw = torch.load(str(ckpt_resumed), map_location="cpu", weights_only=False)
+            self.assertGreaterEqual(int(resumed_raw["total_env_steps"]), 36)
+
+            # --init-weights must reset step counter to 0 before training 12 new steps
+            run_ft = tmp_dir / "ours_finetune"
+            with contextlib.redirect_stdout(io.StringIO()):
+                ckpt_ft = train(
+                    [
+                        "--env-config",
+                        str(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml"),
+                        "--algo-config",
+                        str(REPO_ROOT / "configs" / "algo" / "mappo_belief_shield.yaml"),
+                        "--init-weights",
+                        str(best_ckpt),
+                        "--total-timesteps",
+                        "12",
+                        "--rollout-steps",
+                        "12",
+                        "--eval-episodes",
+                        "0",
+                        "--run-dir",
+                        str(run_ft),
+                        "--seed",
+                        "6",
+                        "--threads",
+                        "2",
+                        "--no-progress",
+                    ]
+                )
+            ft_raw = torch.load(str(ckpt_ft), map_location="cpu", weights_only=False)
+            self.assertEqual(int(ft_raw["total_env_steps"]), 12)
+            self.assertEqual(int(ft_raw["update_count"]), 1)
+
+            # Standalone evaluation with DRAC, shield_intervention_rate, and --export-xai-json + frame cap
+            xai_path = tmp_dir / "xai_trace.json"
+            recs, summary = evaluate_baseline(
+                env_config=cfg_env,
+                policy_name="checkpoint",
+                episodes=1,
+                seed=77,
+                backend="libsumo",
+                max_steps=30,
+                drain_cyclists=False,
+                checkpoint_path=ckpt_resumed,
+                export_xai_path=xai_path,
+                xai_max_frames=3,
+                verbose=False,
+            )
+            self.assertEqual(len(recs), 1)
+            self.assertIn("max_drac_mps2", summary)
+            self.assertIn("av_cyclist_max_drac_mps2", summary)
+            self.assertIn("shield_intervention_rate_pct", summary)
+            self.assertTrue(xai_path.exists())
+            xai_data = json.loads(xai_path.read_text(encoding="utf-8"))
+            self.assertEqual(xai_data["xai_max_frames"], 3)
+            self.assertLessEqual(len(xai_data["frames"]), 3)
+            self.assertGreater(len(xai_data["frames"]), 0)
+            self.assertTrue(xai_data["truncated"])
+            frame0 = xai_data["frames"][0]
+            self.assertEqual(len(frame0["attn_weights"]), 9)
+            self.assertEqual(len(frame0["belief_probs"]), 18)
+            self.assertEqual(len(frame0["shield_mask"]), 7)
+            self.assertEqual(len(frame0["env_mask"]), 7)
+            self.assertIn("trigger_reason", frame0)
+            self.assertNotIn("belief_target", frame0)
+            self.assertNotIn("nearby_occluded_cyclists", frame0)
+            oracle_ref = frame0["posthoc_oracle_reference"]
+            self.assertEqual(len(oracle_ref["oracle_belief_target"]), 18)
+            self.assertIsInstance(oracle_ref["oracle_occluded_cyclists"], list)
+
+
+if __name__ == "__main__":
+    unittest.main()

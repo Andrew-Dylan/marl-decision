@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
+import math
 from typing import Any
 
 from marl_decision.envs.observation import (
     SimSnapshot,
+    compute_obb_distance,
     compute_obb_ttc,
     is_forward_or_crossing_conflict,
 )
@@ -31,6 +33,10 @@ class EpisodeMetrics:
     av_cyclist_ttc_risk_steps: int = 0
     av_cyclist_coactive_substeps: int = 0
     av_cyclist_ttc_risk_rate: float = 0.0
+    max_drac: float = 0.0
+    av_cyclist_max_drac: float = 0.0
+    drac_risk_steps: int = 0
+    drac_risk_rate: float = 0.0
     collision_occurred: bool = False
     cyclist_collision_occurred: bool = False
     av_timeout: bool = False
@@ -113,6 +119,9 @@ class MetricsTracker:
         self._av_cyclist_min_ttc: float = float("inf")
         self._av_cyclist_ttc_risk_steps: int = 0
         self._av_cyclist_coactive_substeps: int = 0
+        self._max_drac: float = 0.0
+        self._av_cyclist_max_drac: float = 0.0
+        self._drac_risk_steps: int = 0
 
         self._av_speed_sum: float = 0.0
         self._av_speed_samples: int = 0
@@ -251,7 +260,12 @@ class MetricsTracker:
 
             step_min_ttc = self.ttc_horizon
             step_av_cyc_min_ttc = self.ttc_horizon
+            step_max_drac = 0.0
+            step_av_cyc_max_drac = 0.0
             for av in active_avs:
+                av_speed = float(av.speed)
+                av_vx = float(av.vx) if av.vx is not None else av_speed * math.sin(math.radians(float(av.angle_deg)))
+                av_vy = float(av.vy) if av.vy is not None else av_speed * math.cos(math.radians(float(av.angle_deg)))
                 for other_id, other in snapshot.vehicles.items():
                     if other_id == av.veh_id:
                         continue
@@ -272,6 +286,32 @@ class MetricsTracker:
                     if is_other_cyc and ttc < step_av_cyc_min_ttc:
                         step_av_cyc_min_ttc = ttc
 
+                    if ttc < self.ttc_horizon and av_speed > 0.1:
+                        rx = float(other.x) - float(av.x)
+                        ry = float(other.y) - float(av.y)
+                        dist_c = math.hypot(rx, ry)
+                        o_vx = (
+                            float(other.vx)
+                            if other.vx is not None
+                            else float(other.speed) * math.sin(math.radians(float(other.angle_deg)))
+                        )
+                        o_vy = (
+                            float(other.vy)
+                            if other.vy is not None
+                            else float(other.speed) * math.cos(math.radians(float(other.angle_deg)))
+                        )
+                        if dist_c > 1e-6:
+                            v_close = max(0.0, -(((o_vx - av_vx) * rx + (o_vy - av_vy) * ry) / dist_c))
+                        else:
+                            v_close = av_speed
+                        if v_close > 0.0:
+                            d_clear = max(compute_obb_distance(av, other), 0.25)
+                            drac = min(20.0, (v_close * v_close) / (2.0 * d_clear))
+                            if drac > step_max_drac:
+                                step_max_drac = drac
+                            if is_other_cyc and drac > step_av_cyc_max_drac:
+                                step_av_cyc_max_drac = drac
+
             if step_min_ttc < self.ttc_horizon:
                 self._min_ttc = min(self._min_ttc, step_min_ttc)
             if step_min_ttc < self.ttc_threshold:
@@ -281,6 +321,13 @@ class MetricsTracker:
                 self._av_cyclist_min_ttc = min(self._av_cyclist_min_ttc, step_av_cyc_min_ttc)
             if step_av_cyc_min_ttc < self.ttc_threshold:
                 self._av_cyclist_ttc_risk_steps += 1
+
+            if step_max_drac > self._max_drac:
+                self._max_drac = step_max_drac
+            if step_av_cyc_max_drac > self._av_cyclist_max_drac:
+                self._av_cyclist_max_drac = step_av_cyc_max_drac
+            if step_max_drac > 3.4:
+                self._drac_risk_steps += 1
 
         # Connector queue spillback monitoring
         if self.connector_edge_ids:
@@ -329,6 +376,11 @@ class MetricsTracker:
             if self._av_cyclist_coactive_substeps > 0
             else 0.0
         )
+        drac_risk_rate = (
+            self._drac_risk_steps / self._av_active_substeps
+            if self._av_active_substeps > 0
+            else 0.0
+        )
 
         return EpisodeMetrics(
             total_collisions=self._total_collisions,
@@ -347,6 +399,10 @@ class MetricsTracker:
             av_cyclist_ttc_risk_steps=self._av_cyclist_ttc_risk_steps,
             av_cyclist_coactive_substeps=self._av_cyclist_coactive_substeps,
             av_cyclist_ttc_risk_rate=av_cyclist_ttc_risk_rate,
+            max_drac=self._max_drac,
+            av_cyclist_max_drac=self._av_cyclist_max_drac,
+            drac_risk_steps=self._drac_risk_steps,
+            drac_risk_rate=drac_risk_rate,
             collision_occurred=self._total_collisions > 0,
             cyclist_collision_occurred=self._cyclist_collisions > 0,
             av_timeout=self._av_timeout,

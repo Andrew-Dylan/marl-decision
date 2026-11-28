@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
-from typing import Sequence
+from typing import Any
 
 import torch
 import torch.nn as nn
 from torch.distributions import Categorical
 
+from marl_decision.algos.belief import BeliefModule
 from marl_decision.algos.config import AlgoConfig
 from marl_decision.algos.stubs import ensure_feasible_mask_torch
 
@@ -89,7 +91,12 @@ class EntityAttnEncoder(nn.Module):
         for m in (self.ego_proj, self.cyc_proj, self.veh_proj):
             m.apply(lambda layer: _orthogonal_init(layer, gain=math.sqrt(2.0)))
 
-    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        obs: torch.Tensor,
+        *,
+        return_attn: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         b_size = obs.shape[0]
         ego = obs[:, : self.ego_dim]
         c_end = self.ego_dim + self.max_cyclists * self.slot_dim
@@ -110,6 +117,22 @@ class EntityAttnEncoder(nn.Module):
         veh_tok = self.veh_proj(veh) + self.type_emb[1].view(1, 1, -1)
         kv = torch.cat([cyc_tok, veh_tok], dim=1)
         q = self.ego_proj(ego).unsqueeze(1)
+
+        if return_attn:
+            ctx, attn_weights = self.attn(
+                q,
+                kv,
+                kv,
+                key_padding_mask=key_padding_mask,
+                need_weights=True,
+                average_attn_weights=True,
+            )
+            ctx = ctx.squeeze(1)
+            ctx = torch.where(all_empty.unsqueeze(1), torch.zeros_like(ctx), ctx)
+            attn_w = attn_weights.squeeze(1)
+            attn_w = torch.where(all_empty.unsqueeze(1), torch.zeros_like(attn_w), attn_w)
+            out = self.out_norm(torch.cat([q.squeeze(1), ctx], dim=-1))
+            return out, attn_w
 
         ctx, _ = self.attn(q, kv, kv, key_padding_mask=key_padding_mask, need_weights=False)
         ctx = ctx.squeeze(1)
@@ -175,7 +198,15 @@ class ActorCriticPolicy(nn.Module):
             self.gru = None
             actor_feat_dim = enc_dim
 
-        self.actor_head = nn.Linear(actor_feat_dim, self.num_actions)
+        self.belief_module: BeliefModule | None
+        if algo_cfg.use_belief:
+            self.belief_module = BeliefModule(actor_feat_dim, algo_cfg.belief_dim)
+            actor_in_dim = actor_feat_dim + algo_cfg.belief_dim
+        else:
+            self.belief_module = None
+            actor_in_dim = actor_feat_dim
+
+        self.actor_head = nn.Linear(actor_in_dim, self.num_actions)
         _orthogonal_init(self.actor_head, gain=0.01)
 
         # Agent-specific centralized critic takes [global_state(228), obs_i(92)] when centralized_critic=True
@@ -209,16 +240,31 @@ class ActorCriticPolicy(nn.Module):
             return torch.cat([global_state, obs], dim=-1)
         return obs
 
-    def forward_actor_step(
+    def _actor_input(
+        self,
+        feat: torch.Tensor,
+        belief_logits: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if self.belief_module is None or belief_logits is None:
+            return feat
+        b_prob = torch.sigmoid(belief_logits)
+        b_in = b_prob.detach() if self.config.detach_belief_to_actor else b_prob
+        return torch.cat([feat, b_in], dim=-1)
+
+    def encode_actor_step(
         self,
         obs: torch.Tensor,
         rnn_state: torch.Tensor | None = None,
         *,
-        env_mask: torch.Tensor | None = None,
-        shield_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Single-step actor pass returning ``(masked_logits, next_rnn, raw_argmax, eff_mask)``."""
-        enc = self.actor_encoder(obs)
+        return_attn: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Encode one step into recurrent/backbone features, optional belief logits, and attention."""
+        attn_weights: torch.Tensor | None = None
+        if return_attn and isinstance(self.actor_encoder, EntityAttnEncoder):
+            enc, attn_weights = self.actor_encoder(obs, return_attn=True)
+        else:
+            enc = self.actor_encoder(obs)
+
         if self.gru is not None:
             h_in = (
                 self.init_rnn_state(obs.shape[0], obs.device)
@@ -236,7 +282,19 @@ class ActorCriticPolicy(nn.Module):
                 else rnn_state
             )
 
-        raw_logits = self.actor_head(feat)
+        belief_logits = self.belief_module(feat) if self.belief_module is not None else None
+        return feat, next_rnn, belief_logits, attn_weights
+
+    def logits_from_features(
+        self,
+        feat: torch.Tensor,
+        belief_logits: torch.Tensor | None = None,
+        *,
+        env_mask: torch.Tensor | None = None,
+        shield_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Map encoded features (+ belief) to masked action logits, unshielded argmax, and effective mask."""
+        raw_logits = self.actor_head(self._actor_input(feat, belief_logits))
         if env_mask is not None and self.config.use_action_mask:
             env_feasible = ensure_feasible_mask_torch(env_mask)
             env_masked_logits = raw_logits.masked_fill(~env_feasible, -1e9)
@@ -245,6 +303,7 @@ class ActorCriticPolicy(nn.Module):
             eff_mask = ensure_feasible_mask_torch(combined)
             masked_logits = raw_logits.masked_fill(~eff_mask, -1e9)
         else:
+            env_masked_logits = raw_logits
             raw_argmax = raw_logits.argmax(dim=-1)
             if shield_mask is not None:
                 eff_mask = ensure_feasible_mask_torch(shield_mask.bool())
@@ -252,7 +311,37 @@ class ActorCriticPolicy(nn.Module):
             else:
                 eff_mask = torch.ones_like(raw_logits, dtype=torch.bool)
                 masked_logits = raw_logits
+        return masked_logits, raw_argmax, eff_mask, env_masked_logits
 
+    def forward_actor_step(
+        self,
+        obs: torch.Tensor,
+        rnn_state: torch.Tensor | None = None,
+        *,
+        env_mask: torch.Tensor | None = None,
+        shield_mask: torch.Tensor | None = None,
+        return_aux: bool = False,
+    ) -> tuple[Any, ...]:
+        """Single-step actor pass returning ``(masked_logits, next_rnn, raw_argmax, eff_mask[, aux])``."""
+        feat, next_rnn, belief_logits, attn_weights = self.encode_actor_step(
+            obs,
+            rnn_state,
+            return_attn=return_aux,
+        )
+        masked_logits, raw_argmax, eff_mask, env_masked_logits = self.logits_from_features(
+            feat,
+            belief_logits,
+            env_mask=env_mask,
+            shield_mask=shield_mask,
+        )
+        if return_aux:
+            aux = {
+                "belief_logits": belief_logits,
+                "belief_probs": torch.sigmoid(belief_logits) if belief_logits is not None else None,
+                "attn_weights": attn_weights,
+                "env_masked_logits": env_masked_logits,
+            }
+            return masked_logits, next_rnn, raw_argmax, eff_mask, aux
         return masked_logits, next_rnn, raw_argmax, eff_mask
 
     def forward_actor_seq(
@@ -263,7 +352,8 @@ class ActorCriticPolicy(nn.Module):
         eff_mask_seq: torch.Tensor | None = None,
         burn_in_obs: torch.Tensor | None = None,
         burn_in_valid: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return_belief: bool = False,
+    ) -> tuple[Any, ...]:
         """Sequence actor forward pass with optional masked no-grad burn-in prefix."""
         h = init_rnn_state
         if self.gru is not None and burn_in_obs is not None and burn_in_obs.shape[1] > 0:
@@ -290,10 +380,15 @@ class ActorCriticPolicy(nn.Module):
             feat_seq = enc_seq
             final_rnn = h
 
-        logits = self.actor_head(feat_seq)
+        belief_logits_seq = (
+            self.belief_module(feat_seq) if self.belief_module is not None else None
+        )
+        logits = self.actor_head(self._actor_input(feat_seq, belief_logits_seq))
         if eff_mask_seq is not None and self.config.use_action_mask:
             safe_mask = ensure_feasible_mask_torch(eff_mask_seq)
             logits = logits.masked_fill(~safe_mask, -1e9)
+        if return_belief:
+            return logits, final_rnn, belief_logits_seq
         return logits, final_rnn
 
     def forward_value(

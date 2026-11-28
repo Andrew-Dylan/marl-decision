@@ -18,6 +18,12 @@ from marl_decision.baselines.idm_policy import IDMPolicy
 from marl_decision.baselines.occluded_idm_policy import OccludedIDMPolicy
 from marl_decision.baselines.random_policy import RandomPolicy
 from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
+from marl_decision.envs.visibility import (
+    POLAR_BELIEF_DIM,
+    compute_cyclist_visibility_prepared,
+    compute_polar_hidden_belief_target,
+    prepare_occluders,
+)
 from marl_decision.utils.config import load_config
 from marl_decision.utils.progress import ProgressBar
 
@@ -112,6 +118,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional path to save per-episode and aggregated metrics as JSON.",
     )
     parser.add_argument(
+        "--export-xai-json",
+        type=str,
+        default=None,
+        help="Optional path to export per-step ante-hoc XAI traces (belief, attention, shield masks).",
+    )
+    parser.add_argument(
+        "--xai-max-frames",
+        type=int,
+        default=2000,
+        help="Max XAI frames exported to --export-xai-json (0 = unlimited).",
+    )
+    parser.add_argument(
         "--show-episodes",
         action="store_true",
         help="Print the full per-episode table instead of a compact single-line progress bar.",
@@ -202,6 +220,12 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
     cyclist_collisions = [float(r["cyclist_collisions"]) for r in episode_records]
     mean_return = [float(r["mean_av_return"]) for r in episode_records]
     blind_substeps = [float(r.get("occluded_idm_blind_substeps", 0.0)) for r in episode_records]
+    max_drac = [float(r.get("max_drac", 0.0)) for r in episode_records]
+    av_cyc_max_drac = [float(r.get("av_cyclist_max_drac", 0.0)) for r in episode_records]
+    drac_risk_rate = [100.0 * float(r.get("drac_risk_rate", 0.0)) for r in episode_records]
+    shield_interv_rate = [
+        100.0 * float(r.get("shield_intervention_rate", 0.0)) for r in episode_records
+    ]
 
     return {
         "av_spawned": _stats(av_spawned),
@@ -214,6 +238,10 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
         "ttc_risk_rate_pct": _stats(ttc_risk_rate),
         "av_cyclist_min_ttc_s": _stats(finite_cyc_ttcs),
         "av_cyclist_ttc_risk_rate_pct": _stats(av_cyclist_ttc_risk_rate),
+        "max_drac_mps2": _stats(max_drac),
+        "av_cyclist_max_drac_mps2": _stats(av_cyc_max_drac),
+        "drac_risk_rate_pct": _stats(drac_risk_rate),
+        "shield_intervention_rate_pct": _stats(shield_interv_rate),
         "av_passing_rate_pct": _stats(av_passing_rate),
         "cyclist_passing_rate_pct": _stats(cyclist_passing_rate),
         "av_mean_speed_mps": _stats(av_mean_speed),
@@ -232,6 +260,142 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
     }
 
 
+def _collect_xai_context(
+    env: AVCyclistParallelEnv,
+    agent_id: str,
+    *,
+    belief_dim: int,
+) -> dict[str, Any]:
+    """Extract post-hoc ground-truth scene geometry/slot mapping for CALM-27 XAI visualization."""
+    snap = env._last_snapshot
+    if snap is None or agent_id not in snap.vehicles:
+        return {}
+    ego = snap.vehicles[agent_id]
+    r_range = float(env.obs_config.perception_range)
+    cyc_vclass = env.obs_config.cyclist_vclass
+    prep = (
+        prepare_occluders(snap.vehicles.values(), cyclist_vclass=cyc_vclass)
+        if env.obs_config.cyclist_los_occlusion
+        else ()
+    )
+
+    vis_cycs: list[tuple[float, str, dict[str, Any]]] = []
+    occ_cycs: list[dict[str, Any]] = []
+    veh_list: list[tuple[float, str, dict[str, Any]]] = []
+    r_sq = r_range * r_range
+
+    for vid, other in snap.vehicles.items():
+        if vid == agent_id:
+            continue
+        dx = float(other.x) - float(ego.x)
+        dy = float(other.y) - float(ego.y)
+        if dx * dx + dy * dy > r_sq:
+            continue
+        dist = math.hypot(dx, dy)
+        if other.vclass == cyc_vclass:
+            if env.obs_config.cyclist_los_occlusion:
+                vis = compute_cyclist_visibility_prepared(
+                    ego,
+                    other,
+                    prep,
+                    perception_range=r_range,
+                    min_vis_ratio=float(env.obs_config.los_min_vis_ratio),
+                    num_rays=int(env.obs_config.los_num_rays),
+                )
+                if vis.visible:
+                    vis_cycs.append(
+                        (
+                            dist,
+                            vid,
+                            {
+                                "id": vid,
+                                "x": round(float(other.x), 3),
+                                "y": round(float(other.y), 3),
+                                "speed": round(float(other.speed), 3),
+                                "vis_ratio": round(float(vis.vis_ratio), 3),
+                                "primary_occluder_id": vis.primary_occluder_id,
+                            },
+                        )
+                    )
+                else:
+                    occ_cycs.append(
+                        {
+                            "id": vid,
+                            "x": round(float(other.x), 3),
+                            "y": round(float(other.y), 3),
+                            "speed": round(float(other.speed), 3),
+                            "vis_ratio": round(float(vis.vis_ratio), 3),
+                            "primary_occluder_id": vis.primary_occluder_id,
+                        }
+                    )
+            else:
+                vis_cycs.append(
+                    (
+                        dist,
+                        vid,
+                        {
+                            "id": vid,
+                            "x": round(float(other.x), 3),
+                            "y": round(float(other.y), 3),
+                            "speed": round(float(other.speed), 3),
+                            "vis_ratio": 1.0,
+                            "primary_occluder_id": None,
+                        },
+                    )
+                )
+        else:
+            veh_list.append(
+                (
+                    dist,
+                    vid,
+                    {
+                        "id": vid,
+                        "x": round(float(other.x), 3),
+                        "y": round(float(other.y), 3),
+                        "speed": round(float(other.speed), 3),
+                        "is_av": bool(other.is_av),
+                        "length": round(float(other.length), 2),
+                        "width": round(float(other.width), 2),
+                    },
+                )
+            )
+
+    vis_cycs.sort(key=lambda it: (it[0], it[1]))
+    veh_list.sort(key=lambda it: (it[0], it[1]))
+
+    b_target = compute_polar_hidden_belief_target(
+        snap,
+        agent_id,
+        perception_range=r_range,
+        cyclist_vclass=cyc_vclass,
+        min_vis_ratio=float(env.obs_config.los_min_vis_ratio),
+        num_rays=int(env.obs_config.los_num_rays),
+        grid_dim=belief_dim,
+        prepared_occluders=prep,
+    )
+    return {
+        "sim_time": round(float(snap.sim_time), 2),
+        "ego": {
+            "x": round(float(ego.x), 3),
+            "y": round(float(ego.y), 3),
+            "speed": round(float(ego.speed), 3),
+            "angle_deg": round(float(ego.angle_deg), 2),
+            "dist_to_junction": round(float(ego.dist_to_junction), 3),
+            "is_in_junction": bool(ego.is_in_junction),
+            "road_id": str(ego.road_id),
+        },
+        "slot_entities": {
+            "cyclists": [item[2] for item in vis_cycs[: env.obs_config.max_cyclists]],
+            "vehicles": [item[2] for item in veh_list[: env.obs_config.max_vehicles]],
+        },
+        "posthoc_oracle_reference": {
+            "note": "Post-hoc ground truth for visualization only; never accessed by policy or shield.",
+            "oracle_belief_target": b_target.astype(int).tolist(),
+            "oracle_occluded_cyclists": occ_cycs,
+        },
+    }
+
+
 def evaluate_baseline(
     env_config: dict[str, Any],
     policy_name: str,
@@ -246,6 +410,8 @@ def evaluate_baseline(
     drain_cyclists: bool = True,
     checkpoint_path: str | Path | None = None,
     stochastic: bool = False,
+    export_xai_path: str | Path | None = None,
+    xai_max_frames: int = 2000,
     verbose: bool = True,
     show_episodes: bool = False,
     show_progress: bool = True,
@@ -337,6 +503,14 @@ def evaluate_baseline(
     gl_eps = 0
     av_pass_sum = 0.0
     cyc_pass_sum = 0.0
+    collect_xai = bool(export_xai_path is not None and isinstance(policy, CheckpointPolicy))
+    xai_limit = max(0, int(xai_max_frames))
+    xai_frames: list[dict[str, Any]] = []
+    xai_belief_dim = (
+        int(policy.algo_cfg.belief_dim)
+        if isinstance(policy, CheckpointPolicy)
+        else POLAR_BELIEF_DIM
+    )
     try:
         if verbose and interactive_gui and wait_start:
             print("[GUI] Opened paused (--wait-start): zoom/pan in SUMO-GUI, then click Play to start.")
@@ -352,7 +526,42 @@ def evaluate_baseline(
 
             while env.agents:
                 t0 = time.perf_counter()
-                actions = policy.select_actions(obs, infos)
+                if collect_xai and (xai_limit == 0 or len(xai_frames) < xai_limit):
+                    assert isinstance(policy, CheckpointPolicy)
+                    actions = {}
+                    for aid, a_obs in obs.items():
+                        a_info = infos.get(aid, {})
+                        a_active = bool(a_info.get("active", True))
+                        if xai_limit == 0 or len(xai_frames) < xai_limit:
+                            xai_rec = policy.explain_step(
+                                a_obs,
+                                a_info.get("action_mask"),
+                                agent_id=aid,
+                                active=a_active,
+                                action_names=env.action_names,
+                            )
+                            actions[aid] = int(xai_rec["action"])
+                            if a_active:
+                                ctx = _collect_xai_context(env, aid, belief_dim=xai_belief_dim)
+                                xai_frames.append(
+                                    {
+                                        "episode": ep_idx + 1,
+                                        "seed": ep_seed,
+                                        "step": rl_steps,
+                                        "agent_id": aid,
+                                        **ctx,
+                                        **xai_rec,
+                                    }
+                                )
+                        else:
+                            actions[aid] = policy.select_action(
+                                a_obs,
+                                a_info.get("action_mask"),
+                                agent_id=aid,
+                                active=a_active,
+                            )
+                else:
+                    actions = policy.select_actions(obs, infos)
                 infer_total_s += time.perf_counter() - t0
                 obs, rewards, terminations, truncations, infos = env.step(actions)
                 rl_steps += 1
@@ -378,6 +587,11 @@ def evaluate_baseline(
                 float(av_spawned_count) / float(num_avs) if num_avs > 0 else 0.0
             )
             mean_infer_ms = (1000.0 * infer_total_s / float(rl_steps)) if rl_steps > 0 else 0.0
+            sh_stats = (
+                policy.get_episode_shield_stats()
+                if hasattr(policy, "get_episode_shield_stats")
+                else {}
+            )
             record: dict[str, Any] = dict(ep_metrics)
             record["episode"] = ep_idx + 1
             record["seed"] = ep_seed
@@ -386,6 +600,9 @@ def evaluate_baseline(
             record["av_spawn_rate"] = av_spawn_rate
             record["mean_av_return"] = mean_av_ret
             record["mean_inference_ms"] = mean_infer_ms
+            record["shield_intervention_rate"] = float(sh_stats.get("shield_intervention_rate", 0.0))
+            record["visible_shield_rate"] = float(sh_stats.get("visible_shield_rate", 0.0))
+            record["belief_shield_rate"] = float(sh_stats.get("belief_shield_rate", 0.0))
             episode_records.append(record)
 
             if record.get("collision_occurred", False):
@@ -440,6 +657,23 @@ def evaluate_baseline(
     finally:
         bar.close()
         env.close()
+
+    if export_xai_path is not None and collect_xai:
+        x_path = Path(export_xai_path)
+        x_path.parent.mkdir(parents=True, exist_ok=True)
+        x_payload = {
+            "policy": policy_name,
+            "checkpoint": str(checkpoint_path) if checkpoint_path else None,
+            "scenario": str(scenario_cfg.get("name", "unknown")),
+            "episodes": episodes,
+            "seed": seed,
+            "belief_dim": xai_belief_dim,
+            "xai_max_frames": int(xai_max_frames),
+            "truncated": bool(xai_limit > 0 and len(xai_frames) >= xai_limit),
+            "action_names": list(env.action_names),
+            "frames": xai_frames,
+        }
+        x_path.write_text(json.dumps(x_payload, indent=2), encoding="utf-8")
 
     summary = aggregate_metrics(episode_records)
 
@@ -514,6 +748,30 @@ def evaluate_baseline(
                 "CycTTC<3s (%)",
                 _format_mean_std(
                     [100.0 * float(r.get("av_cyclist_ttc_risk_rate", 0.0)) for r in episode_records],
+                    precision=2,
+                    suffix="%",
+                ),
+            ),
+            (
+                "Max DRAC (m/s^2)",
+                _format_mean_std(
+                    [float(r.get("max_drac", 0.0)) for r in episode_records],
+                    precision=2,
+                    suffix=" m/s^2",
+                ),
+            ),
+            (
+                "Cyc Max DRAC (m/s^2)",
+                _format_mean_std(
+                    [float(r.get("av_cyclist_max_drac", 0.0)) for r in episode_records],
+                    precision=2,
+                    suffix=" m/s^2",
+                ),
+            ),
+            (
+                "Shield Intervention Rate (%)",
+                _format_mean_std(
+                    [100.0 * float(r.get("shield_intervention_rate", 0.0)) for r in episode_records],
                     precision=2,
                     suffix="%",
                 ),
@@ -655,6 +913,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         drain_cyclists=args.drain_cyclists,
         checkpoint_path=args.checkpoint,
         stochastic=args.stochastic,
+        export_xai_path=args.export_xai_json,
+        xai_max_frames=args.xai_max_frames,
         verbose=True,
         show_episodes=args.show_episodes,
         show_progress=args.progress,

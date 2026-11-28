@@ -1,6 +1,6 @@
 # 15. MDP v2 冻结规格书：部分可观遮挡环境、极坐标信念、Conformal 校准与阶段性门控
 
-> **版本定位**：本文档定义 `marl-decision` 在 Phase 1 v1 基线（提交 `e703ef8`，`53/228/7` 全可见）之上冻结的 **MDP v2（`92/228/7`）** 契约与工程门控规范。Phase 1 v1 接口通过 `cyclist_los_occlusion=false` 与 `include_neighbor_heading_accel=false` 默认值 100% 保留；**Gate G0 / G1 / G2 及 `Occluded-IDM` spike 全部验收前禁止修改 `src/marl_decision/algos/` 或铺开 Recurrent MAPPO 训练**。
+> **版本定位**：本文档定义 `marl-decision` 在 Phase 1 v1 基线（提交 `e703ef8`，`53/228/7` 全可见）之上冻结的 **MDP v2（`92/228/7`）** 契约与工程门控规范。Phase 1 v1 接口通过 `cyclist_los_occlusion=false` 与 `include_neighbor_heading_accel=false` 默认值 100% 保留；目前 Gate G1 / G2（选定 `18d`）及 `Occluded-IDM` spike 均已验收通过（见 `docs/audits/`）。
 
 ---
 
@@ -157,3 +157,18 @@ scenario:
 规则：主/次干道（`highway.primary/secondary/tertiary/trunk`）的 ≥5 m 混合边禁止自行车纵向骑行；任何存在平行 bike-only 侧道的 ≥5 m 混合边也禁止；仅允许 <5 m 的路口横穿 stub 与无平行专用道的 `highway.residential` 共享街。v1 `configs/env/utbm_*.yaml` 显式保留 `balanced_legacy`（旧 50:50 路线池），仅用于复现 Phase 1 v1 结果。
 
 详见 [17_cyclist_route_sidepath_policy.md](17_cyclist_route_sidepath_policy.md)。
+
+---
+
+## 附录 B：MDP v2 奖励校准与版本隔离规范（2026-11-28 起）
+
+针对 `curves_exp1128` 200k-step M1/M2 试跑诊断出的“高速冲撞期望收益漏洞”（原配置下不减速至撞车前累计速度奖励最高约 `+22`，超过 `-10.0` 单车碰撞惩罚），v1 与 v2 环境奖励与 checkpoint schema 按如下规则严格隔离：
+
+| 配置范围 | `w_collision` | `w_cyclist_collision` | `w_efficiency` | `w_goal_bonus` | 定位说明 |
+|---|---|---|---|---|---|
+| **Phase 1 v1 冻结配置**<br>（`base.yaml`、`utbm_{easy,medium,hard}.yaml`） | `-100.0` | `-200.0` | `1.0` | `20.0` | 保持绝对冻结，确保 Phase 1 历史单测与 v1 基线完全可复现 |
+| **MDP v2 校准配置**<br>（`base_v2.yaml`、`utbm_{easy,medium,hard}_v2.yaml`） | `-180.0` | `-300.0` | `0.45` | `30.0` | 令“高速直冲到撞毁”总回报严格为负，仅安全到达终点才能稳定拿到正高回报 |
+
+1. **审计兼容性**：Gate G1、Gate G2 与 `Occluded-IDM` spike 均由规则策略（`IDM / Occluded-IDM / Random`）采样，不依赖 RL 奖励权重，因此既有 100 种子审计 JSON（`docs/audits/*.json`）继续有效。
+2. **训练对照口径**：CALM-27 所有 RL 基线与消融配置（`IPPO`、`MAPPO-EntityAttn-GRU`、`Ours`、`w/o Belief`、`w/o Shield`、`Static IDM Calib`）统一在 MDP v2 校准奖励下训练和对比，严禁将旧 v2 奖励下的早先 RL 曲线混入同一对比表。
+3. **Checkpoint Schema 升级（`mdp_v2_2.0`）**：M3/M4 启用后保存的权重写入 `schema_version = "mdp_v2_2.0"`，加载器支持后向读取无信念/无 CostCritic 的 `"mdp_v2_1.0"` 历史基线权重，并对不匹配的 M3/M4 `"mdp_v2_1.0"` 元数据抛出显式 `ValueError`。

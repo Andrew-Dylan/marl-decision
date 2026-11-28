@@ -37,6 +37,9 @@ class RolloutBatch:
     old_values: torch.Tensor
     eff_masks: torch.Tensor
     belief_targets: torch.Tensor
+    cost_returns: torch.Tensor
+    cost_advantages: torch.Tensor
+    old_cost_values: torch.Tensor
 
 
 class RolloutBuffer:
@@ -275,6 +278,15 @@ class RolloutBuffer:
                 belief_targets=torch.as_tensor(
                     self.belief_targets[ts, ags], dtype=torch.float32, device=device
                 ),
+                cost_returns=torch.as_tensor(
+                    self.cost_returns[ts, ags], dtype=torch.float32, device=device
+                ),
+                cost_advantages=torch.as_tensor(
+                    self.cost_advantages[ts, ags], dtype=torch.float32, device=device
+                ),
+                old_cost_values=torch.as_tensor(
+                    self.cost_values[ts, ags], dtype=torch.float32, device=device
+                ),
             )
 
     def extract_active_chunks(
@@ -342,6 +354,10 @@ class RolloutBuffer:
             ret_b = np.zeros((bsz, s_len), dtype=np.float32)
             adv_b = np.zeros((bsz, s_len), dtype=np.float32)
             val_b = np.zeros((bsz, s_len), dtype=np.float32)
+            cost_ret_b = np.zeros((bsz, s_len), dtype=np.float32)
+            cost_adv_b = np.zeros((bsz, s_len), dtype=np.float32)
+            cost_val_b = np.zeros((bsz, s_len), dtype=np.float32)
+            bel_b = np.zeros((bsz, s_len, self.belief_dim), dtype=np.float32)
             mask_b = np.ones((bsz, s_len, self.num_actions), dtype=bool)
             valid_b = np.zeros((bsz, s_len), dtype=bool)
             init_rnn_b = np.zeros((bsz, self.rnn_hidden_dim), dtype=np.float32)
@@ -359,6 +375,10 @@ class RolloutBuffer:
                 ret_b[bi, :chunk_k] = self.returns[c_start:c_end, ag]
                 adv_b[bi, :chunk_k] = self.advantages[c_start:c_end, ag]
                 val_b[bi, :chunk_k] = self.reward_values[c_start:c_end, ag]
+                cost_ret_b[bi, :chunk_k] = self.cost_returns[c_start:c_end, ag]
+                cost_adv_b[bi, :chunk_k] = self.cost_advantages[c_start:c_end, ag]
+                cost_val_b[bi, :chunk_k] = self.cost_values[c_start:c_end, ag]
+                bel_b[bi, :chunk_k] = self.belief_targets[c_start:c_end, ag]
                 mask_b[bi, :chunk_k] = self.effective_mask[c_start:c_end, ag]
                 valid_b[bi, :chunk_k] = True
 
@@ -383,6 +403,10 @@ class RolloutBuffer:
                 "returns": torch.as_tensor(ret_b, dtype=torch.float32, device=device),
                 "advantages": torch.as_tensor(adv_b, dtype=torch.float32, device=device),
                 "old_values": torch.as_tensor(val_b, dtype=torch.float32, device=device),
+                "cost_returns": torch.as_tensor(cost_ret_b, dtype=torch.float32, device=device),
+                "cost_advantages": torch.as_tensor(cost_adv_b, dtype=torch.float32, device=device),
+                "old_cost_values": torch.as_tensor(cost_val_b, dtype=torch.float32, device=device),
+                "belief_targets": torch.as_tensor(bel_b, dtype=torch.float32, device=device),
                 "eff_masks": torch.as_tensor(mask_b, dtype=torch.bool, device=device),
                 "valid_mask": torch.as_tensor(valid_b, dtype=torch.bool, device=device),
                 "init_rnn": torch.as_tensor(init_rnn_b, dtype=torch.float32, device=device),

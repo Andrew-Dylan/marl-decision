@@ -6,7 +6,8 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
-SCHEMA_VERSION: str = "mdp_v2_1.0"
+SCHEMA_VERSION: str = "mdp_v2_2.0"
+COMPATIBLE_SCHEMA_VERSIONS: frozenset[str] = frozenset({"mdp_v2_1.0", "mdp_v2_2.0"})
 
 
 @dataclass
@@ -24,7 +25,21 @@ class AlgoConfig:
     use_belief: bool = False
     belief_dim: int = 18
     belief_loss_coef: float = 0.5
+    belief_pos_weight: float = 4.0
+    detach_belief_to_actor: bool = True
     use_shield: bool = False
+    shield_ttc_threshold: float = 2.5
+    shield_hard_ttc_threshold: float = 1.5
+    shield_min_headway_m: float = 3.5
+    shield_conformal_alpha: float = 0.10
+    shield_default_tau0: float = 0.25
+    shield_default_tau1: float = 0.10
+    shield_creep_speed_mps: float = 4.5
+    shield_calib_warmup_updates: int = 15
+    shield_recalib_interval_updates: int = 5
+    shield_calib_window_episodes: int = 40
+    shield_min_calib_episodes: int = 6
+    shield_static_calib: bool = False
     use_lagrangian: bool = False
 
     # Cost & Lagrangian hyperparameters (costs logged in M1+M2 without gradient updates)
@@ -37,6 +52,8 @@ class AlgoConfig:
 
     # Optimization & network hyperparameters
     lr: float = 3e-4
+    lr_anneal: bool = True
+    target_kl: float | None = 0.025
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_eps: float = 0.2
@@ -72,6 +89,8 @@ class AlgoConfig:
         if int(self.belief_dim) not in (18, 24):
             raise ValueError(f"Unsupported belief_dim={self.belief_dim}; expected 18 or 24.")
         self.belief_dim = int(self.belief_dim)
+        if self.target_kl is not None:
+            self.target_kl = float(self.target_kl)
         self.actor_hidden_dims = tuple(int(h) for h in self.actor_hidden_dims)
         self.critic_hidden_dims = tuple(int(h) for h in self.critic_hidden_dims)
         if not self.actor_hidden_dims or not self.critic_hidden_dims:
@@ -86,6 +105,8 @@ class AlgoConfig:
         default_critic = (
             legacy_hidden if (legacy_hidden is not None and algo == "ippo") else (256, 256)
         )
+        raw_target_kl = cfg.get("target_kl", 0.025)
+        target_kl = None if raw_target_kl is None else float(raw_target_kl)
         return cls(
             algo=algo,
             parameter_sharing=bool(cfg.get("parameter_sharing", True)),
@@ -98,7 +119,23 @@ class AlgoConfig:
             use_belief=bool(cfg.get("use_belief", False)),
             belief_dim=int(cfg.get("belief_dim", 18)),
             belief_loss_coef=float(cfg.get("belief_loss_coef", 0.5)),
+            belief_pos_weight=float(cfg.get("belief_pos_weight", 4.0)),
+            detach_belief_to_actor=bool(cfg.get("detach_belief_to_actor", True)),
             use_shield=bool(cfg.get("use_shield", False)),
+            shield_ttc_threshold=float(cfg.get("shield_ttc_threshold", 2.5)),
+            shield_hard_ttc_threshold=float(cfg.get("shield_hard_ttc_threshold", 1.5)),
+            shield_min_headway_m=float(cfg.get("shield_min_headway_m", 3.5)),
+            shield_conformal_alpha=float(cfg.get("shield_conformal_alpha", 0.10)),
+            shield_default_tau0=float(cfg.get("shield_default_tau0", 0.25)),
+            shield_default_tau1=float(cfg.get("shield_default_tau1", 0.10)),
+            shield_creep_speed_mps=float(cfg.get("shield_creep_speed_mps", 4.5)),
+            shield_calib_warmup_updates=int(cfg.get("shield_calib_warmup_updates", 15)),
+            shield_recalib_interval_updates=int(
+                cfg.get("shield_recalib_interval_updates", 5)
+            ),
+            shield_calib_window_episodes=int(cfg.get("shield_calib_window_episodes", 40)),
+            shield_min_calib_episodes=int(cfg.get("shield_min_calib_episodes", 6)),
+            shield_static_calib=bool(cfg.get("shield_static_calib", False)),
             use_lagrangian=bool(cfg.get("use_lagrangian", False)),
             cost_limit=float(cfg.get("cost_limit", 0.05)),
             lagrangian_lr=float(cfg.get("lagrangian_lr", 1e-2)),
@@ -107,6 +144,8 @@ class AlgoConfig:
             cost_ttc_weight=float(cfg.get("cost_ttc_weight", 0.1)),
             cost_ttc_threshold=float(cfg.get("cost_ttc_threshold", 2.0)),
             lr=float(cfg.get("lr", 3e-4)),
+            lr_anneal=bool(cfg.get("lr_anneal", True)),
+            target_kl=target_kl,
             gamma=float(cfg.get("gamma", 0.99)),
             gae_lambda=float(cfg.get("gae_lambda", 0.95)),
             clip_eps=float(cfg.get("clip_eps", 0.2)),

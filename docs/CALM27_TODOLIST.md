@@ -44,10 +44,10 @@
   - 验收：对比 `MLP` / `GRU` / `GRU-EntityAttn` / `GRU-NoBelief` 的 PR-AUC、Brier、区域 ECE 与 Mondrian 覆盖率，**最终拍板 M3 采用 `18d`（G2 通过，Mondrian y=1 覆盖 0.92）**。
 - [x] **1.4 提交刷新的 M0 审计 JSON**
   - `git add docs/audits/ && git commit -m "chore: record calibrated 100-seed G1/G2/spike audits"`（已提交 `935d9b7`）
-- [ ] **1.5 修复 `scripts/train.py` 断点续训与迁移学习逻辑**
-  - 拆开 `--resume`（断线续训，从已有 `best_model.pt` 恢复 `best_eval_score`，不覆盖更优权重）与 `--init-weights`（加载权重但重置 `total_env_steps = 0`，用于 Easy → Medium/Hard 课程微调）。
-- [ ] **1.6 跑通 1-seed RL Smoke 曲线**
-  - 在 `utbm_easy_v2` 和 `utbm_medium_v2` 上各跑 1 个种子（200k–300k steps）的 `MAPPO-EntityAttn-GRU`，确认奖励上涨、碰撞下降、无崩溃。
+- [x] **1.5 修复 `scripts/train.py` 断点续训与迁移学习逻辑**
+  - 拆开 `--resume`（断线续训，从已有 `best_model.pt` 恢复 `best_eval_score`，不覆盖更优权重）与 `--init-weights`（加载权重但重置 `total_env_steps = 0`，用于 Easy → Medium/Hard 课程微调），并加入 `lr_anneal`、`target_kl` 早停、安全加权 `best_model.pt` 选优及 MDP v2 奖励配比校准。
+- [x] **1.6 跑通 1-seed RL Smoke 曲线**
+  - 已在 Colab 跑通 `utbm_easy_v2` 和 `utbm_medium_v2` 200k-step `MAPPO-EntityAttn-GRU`（`curves_exp1128`），据此诊断出加速刷分漏洞、KL 尖峰与 `best_model.pt` 选优偏差并在 1.5 与 M3/M4 中修复。
 
 ---
 
@@ -55,19 +55,19 @@
 
 目标：替换 `src/marl_decision/algos/stubs.py` 占位符，把“极坐标盲区预测 + Mondrian Conformal 预采样掩码 + 可解释性导出”真正接进 RL 训练与评估。
 
-- [ ] **2.1 实装 M3 在线极坐标盲区信念模块（替换 `BeliefModuleStub`）**
-  - 在 `ActorCriticPolicy` 内接入 G2 选定的 `24d` 或 `18d` 极坐标信念头，输出每个盲区扇区的占用概率。
-  - 在 `RolloutBuffer` / `MAPPOTrainer` 中接入辅助监督 BCE 损失，让网络边开车边学习预测视线死角。
-- [ ] **2.2 实装 M4 Mondrian Conformal 预采样安全护盾（替换 `PreSamplingShieldStub`）**
-  - 基于校准集分位数阈值，在采样 7 个离散动作**之前**生成 `shield_mask`，与合法性掩码 `env_mask` 求交（`env_mask & shield_mask`），从源头屏蔽高危加速动作（避免后置投影的 action aliasing）。
-  - 实现**闭环重校准**（每隔固定更新轮次，用当前策略 rollout 样本混合刷新 Mondrian 分位数，解决策略更新导致的分布偏移）。
-  - 如需软约束辅助，同步接入 `LagrangianMultiplierStub` 对应 Cost Critic / 对偶更新。
-- [ ] **2.3 补齐核心评测指标统计**
-  - 在评估流水线与 `metrics` 中输出 **`Shield Intervention Rate (%)`**（护盾干预率）与 **`DRAC`**（避撞所需减速度 / 急刹强度）。
-- [ ] **2.4 实装 XAI 可解释性数据导出接口**
-  - 评估回放时支持按步导出：`belief_grid`（24d/18d 盲区热力图）、`EntityAttn` 注意力权重、`primary_occluder_id`（主遮挡车）、`env_mask` 与 `shield_mask`。
+- [x] **2.1 实装 M3 在线极坐标盲区信念模块（替换 `BeliefModuleStub`）**
+  - 在 `ActorCriticPolicy` 内接入 G2 选定的 `18d` 极坐标信念头（`src/marl_decision/algos/belief.py`），输出每个盲区扇区的占用概率。
+  - 在 `RolloutBuffer` / `MAPPOTrainer` 中接入加权 BCE 损失，让网络边开车边学习预测视线死角。
+- [x] **2.2 实装 M4 Mondrian Conformal 预采样安全护盾（替换 `PreSamplingShieldStub`）**
+  - 实现两层预采样掩码（`src/marl_decision/algos/shield.py`）：可见运动学/OBB-TTC 护盾 + 极坐标 Region-Mondrian Conformal 盲区护盾，在采样前与 `env_mask` 求交；保留蠕行速度避免冻结。
+  - 实现**闭环重校准**（每隔固定更新轮次，用当前策略 rollout 样本刷新 Mondrian 分位数，支持 `shield_static_calib: true` 消融对照）。
+  - 同步接入 `CostCritic` 与 `LagrangianMultiplier` 对偶更新。
+- [x] **2.3 补齐核心评测指标统计**
+  - 在 `MetricsTracker` 与 `scripts/run_baseline.py` 中输出 **`Shield Intervention Rate (%)`**（护盾干预率）与 **`DRAC`**（`max_drac` / `av_cyclist_max_drac` / `drac_risk_rate_pct`）。
+- [x] **2.4 实装 XAI 可解释性数据导出接口**
+  - 评估回放时支持 `--export-xai-json` 与 `CheckpointPolicy.explain_step()`，按步导出：`belief_probs`（18d 盲区热力图）、`EntityAttn` 注意力权重、`primary_occluder_id`（主遮挡车）、`env_mask` / `visible_shield_mask` / `belief_shield_mask` / `shield_mask` 与 `trigger_reason`。
 - [ ] **2.5 单元测试与单种子闭环验证**
-  - 补齐 M3/M4 单元测试并确保全部通过；跑通 1 seed `utbm_hard_v2` 完整版训练（确认 `shield_intervention_rate` 随训练趋于合理且碰撞率受控）。
+  - M3/M4 全套单元测试（`43/43`）已本机通过；下一步跑通 1 seed `utbm_hard_v2` 完整版训练（`configs/algo/mappo_belief_shield.yaml`），确认 `shield_intervention_rate` 随训练趋于合理且碰撞率受控。
 
 ---
 

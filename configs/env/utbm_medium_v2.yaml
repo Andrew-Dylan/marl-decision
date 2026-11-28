@@ -12,3 +12,9 @@ observation:
   include_neighbor_heading_accel: true
   los_min_vis_ratio: 0.30
   los_num_rays: 5
+
+reward:
+  w_collision: -180.0
+  w_cyclist_collision: -300.0
+  w_efficiency: 0.45
+  w_goal_bonus: 30.0

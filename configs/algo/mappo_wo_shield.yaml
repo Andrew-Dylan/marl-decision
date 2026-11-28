@@ -1,0 +1,4 @@
+# Ablation (3.2): Ours w/o M4 Conformal Pre-Sampling Shield (retains EntityAttn-GRU + 18d Polar Belief + Lagrangian)
+inherits: mappo_belief_shield.yaml
+
+use_shield: false

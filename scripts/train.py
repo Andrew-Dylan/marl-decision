@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import json
 from pathlib import Path
 import sys
@@ -22,6 +22,15 @@ from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
 from marl_decision.utils.config import load_config
 from marl_decision.utils.progress import ProgressBar
 from scripts.run_baseline import evaluate_baseline
+
+
+def compute_eval_selection_score(eval_summary: Mapping[str, Any]) -> float:
+    """Safety-weighted model selection score penalizing vehicle & cyclist collisions."""
+    ret = float(eval_summary.get("mean_av_return", {}).get("mean") or 0.0)
+    av_pass = float(eval_summary.get("av_passing_rate_pct", {}).get("mean") or 0.0)
+    coll = float(eval_summary.get("collision_rate_pct", {}).get("mean") or 0.0)
+    cyc_coll = float(eval_summary.get("cyclist_collision_rate_pct", {}).get("mean") or 0.0)
+    return ret + 0.10 * av_pass - 0.30 * coll - 0.50 * cyc_coll
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -50,7 +59,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=("libsumo", "traci"),
     )
     parser.add_argument("--run-dir", type=str, default=None)
-    parser.add_argument("--resume", type=str, default=None)
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Resume training from full checkpoint (restores optimizer, steps, and best_eval_score).",
+    )
+    parser.add_argument(
+        "--init-weights",
+        type=str,
+        default=None,
+        help="Initialize weights from checkpoint for curriculum fine-tuning with step counter reset to 0.",
+    )
     parser.add_argument("--eval-interval", type=int, default=None)
     parser.add_argument("--eval-episodes", type=int, default=None)
     parser.add_argument("--device", type=str, default=None)
@@ -72,6 +92,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def train(argv: Sequence[str] | None = None) -> Path:
     args = parse_args(argv)
+    if args.resume and args.init_weights:
+        raise ValueError("Cannot specify both --resume and --init-weights.")
     torch.set_num_threads(max(1, int(args.threads)))
     torch.manual_seed(int(args.seed))
     np.random.seed(int(args.seed))
@@ -100,6 +122,8 @@ def train(argv: Sequence[str] | None = None) -> Path:
         "algo_config_path": str(args.algo_config),
         "seed": int(args.seed),
         "backend": str(args.backend),
+        "resume": args.resume,
+        "init_weights": args.init_weights,
         "env": env_cfg,
         "algo": algo_cfg.to_dict(),
     }
@@ -134,13 +158,23 @@ def train(argv: Sequence[str] | None = None) -> Path:
         seed=int(args.seed),
     )
 
-    if args.resume:
-        trainer.load_checkpoint(args.resume)
-
     latest_ckpt = run_dir / "latest.pt"
     best_ckpt = run_dir / "best_model.pt"
     metrics_path = run_dir / "metrics.jsonl"
     best_eval_score = -float("inf")
+
+    if args.resume:
+        trainer.load_checkpoint(args.resume)
+        if best_ckpt.exists():
+            best_raw = torch.load(str(best_ckpt), map_location="cpu", weights_only=False)
+            extra_best = best_raw.get("extra", {})
+            if isinstance(extra_best, Mapping):
+                if "eval_score" in extra_best and extra_best["eval_score"] is not None:
+                    best_eval_score = float(extra_best["eval_score"])
+                elif "eval" in extra_best and isinstance(extra_best["eval"], Mapping):
+                    best_eval_score = compute_eval_selection_score(extra_best["eval"])
+    elif args.init_weights:
+        trainer.load_weights_only(args.init_weights)
 
     use_progress = bool(args.progress and not args.log_lines)
     bar = ProgressBar(
@@ -200,11 +234,19 @@ def train(argv: Sequence[str] | None = None) -> Path:
             ):
                 trainer.save_checkpoint(latest_ckpt, extra={"metrics": log_row})
 
+            extra_msg = ""
+            if algo_cfg.use_belief:
+                extra_msg += f" bel={stats['belief_loss']:.3f}"
+            if algo_cfg.use_shield:
+                extra_msg += f" shd={100.0 * stats['shield_intervention_rate']:.1f}%"
+            if algo_cfg.use_lagrangian:
+                extra_msg += f" lam={stats['lagrangian_lambda']:.2f}"
+
             if args.log_lines:
                 print(
                     f"[upd {trainer.update_count:4d} | steps {trainer.total_env_steps:7d}/{algo_cfg.total_timesteps}] "
                     f"fps={log_row['rollout_fps']:.0f} pg={stats['policy_loss']:.4f} vf={stats['value_loss']:.4f} "
-                    f"ent={stats['entropy']:.3f} kl={stats['approx_kl']:.4f} rew={stats['mean_step_reward']:.4f}"
+                    f"ent={stats['entropy']:.3f} kl={stats['approx_kl']:.4f} rew={stats['mean_step_reward']:.4f}{extra_msg}"
                 )
             elif use_progress:
                 bar.set_current(
@@ -212,7 +254,7 @@ def train(argv: Sequence[str] | None = None) -> Path:
                     postfix=(
                         f"upd={trainer.update_count} pg={stats['policy_loss']:.3f} "
                         f"vf={stats['value_loss']:.3f} ent={stats['entropy']:.2f} "
-                        f"kl={stats['approx_kl']:.4f} rew={stats['mean_step_reward']:.3f}"
+                        f"kl={stats['approx_kl']:.4f} rew={stats['mean_step_reward']:.3f}{extra_msg}"
                     ),
                 )
 
@@ -235,24 +277,48 @@ def train(argv: Sequence[str] | None = None) -> Path:
                     verbose=False,
                 )
                 log_row["eval"] = eval_summary
-                eval_score = float(eval_summary["mean_av_return"]["mean"])
+                eval_score = compute_eval_selection_score(eval_summary)
+                log_row["eval_score"] = round(eval_score, 4)
                 if eval_score >= best_eval_score:
                     best_eval_score = eval_score
-                    trainer.save_checkpoint(best_ckpt, extra={"eval": eval_summary})
+                    trainer.save_checkpoint(
+                        best_ckpt,
+                        extra={"eval": eval_summary, "eval_score": eval_score},
+                    )
                 if writer is not None:
                     writer.add_scalar(
                         "eval/mean_av_return",
-                        float(eval_summary["mean_av_return"]["mean"]),
+                        float(eval_summary["mean_av_return"]["mean"] or 0.0),
+                        trainer.total_env_steps,
+                    )
+                    writer.add_scalar(
+                        "eval/selection_score",
+                        eval_score,
                         trainer.total_env_steps,
                     )
                     writer.add_scalar(
                         "eval/av_passing_rate",
-                        float(eval_summary["av_passing_rate_pct"]["mean"]),
+                        float(eval_summary["av_passing_rate_pct"]["mean"] or 0.0),
                         trainer.total_env_steps,
                     )
                     writer.add_scalar(
                         "eval/collision_rate_pct",
-                        float(eval_summary["collision_rate_pct"]["mean"]),
+                        float(eval_summary["collision_rate_pct"]["mean"] or 0.0),
+                        trainer.total_env_steps,
+                    )
+                    writer.add_scalar(
+                        "eval/cyclist_collision_rate_pct",
+                        float(eval_summary["cyclist_collision_rate_pct"]["mean"] or 0.0),
+                        trainer.total_env_steps,
+                    )
+                    writer.add_scalar(
+                        "eval/max_drac_mps2",
+                        float(eval_summary["max_drac_mps2"]["mean"] or 0.0),
+                        trainer.total_env_steps,
+                    )
+                    writer.add_scalar(
+                        "eval/shield_intervention_rate_pct",
+                        float(eval_summary["shield_intervention_rate_pct"]["mean"] or 0.0),
                         trainer.total_env_steps,
                     )
                 if trainer.total_env_steps < algo_cfg.total_timesteps:
@@ -266,7 +332,10 @@ def train(argv: Sequence[str] | None = None) -> Path:
                     f"[eval @ {trainer.total_env_steps}/{algo_cfg.total_timesteps}] "
                     f"AVPass={eval_summary['av_passing_rate_pct']['mean']:.1f}% "
                     f"Coll={eval_summary['collision_rate_pct']['mean']:.1f}% "
-                    f"Ret={eval_score:.2f}"
+                    f"CycC={eval_summary['cyclist_collision_rate_pct']['mean']:.1f}% "
+                    f"DRAC={eval_summary['max_drac_mps2']['mean']:.2f} "
+                    f"Shd={eval_summary['shield_intervention_rate_pct']['mean']:.1f}% "
+                    f"Ret={eval_summary['mean_av_return']['mean']:.2f} Score={eval_score:.2f}"
                 )
                 if use_progress:
                     bar.write(eval_msg)
@@ -278,7 +347,7 @@ def train(argv: Sequence[str] | None = None) -> Path:
 
         trainer.save_checkpoint(latest_ckpt)
         if not best_ckpt.exists():
-            trainer.save_checkpoint(best_ckpt)
+            trainer.save_checkpoint(best_ckpt, extra={"eval_score": best_eval_score})
     finally:
         bar.close()
         env.close()

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -11,19 +11,36 @@ import torch
 import torch.nn as nn
 from torch.distributions import Categorical
 
-from marl_decision.algos.buffer import RolloutBuffer, compute_step_safety_cost
-from marl_decision.algos.config import SCHEMA_VERSION, AlgoConfig
-from marl_decision.algos.networks import ActorCriticPolicy
-from marl_decision.algos.stubs import (
-    BeliefModuleStub,
-    LagrangianMultiplierStub,
-    PreSamplingShieldStub,
-    ensure_feasible_mask_np,
+from marl_decision.algos.belief import (
+    compute_batch_belief_targets,
+    compute_masked_belief_loss,
 )
+from marl_decision.algos.buffer import RolloutBuffer, compute_step_safety_cost
+from marl_decision.algos.config import (
+    COMPATIBLE_SCHEMA_VERSIONS,
+    SCHEMA_VERSION,
+    AlgoConfig,
+)
+from marl_decision.algos.networks import ActorCriticPolicy
+from marl_decision.algos.shield import LagrangianMultiplier, PreSamplingShield
+from marl_decision.algos.stubs import ensure_feasible_mask_np
+
+
+def _validate_ckpt_schema(ckpt_schema: str, algo_cfg: AlgoConfig) -> str:
+    """Validate checkpoint schema compatibility across M1/M2 (v1.0) and M3/M4 (v2.0)."""
+    if ckpt_schema not in COMPATIBLE_SCHEMA_VERSIONS:
+        raise ValueError(
+            f"Checkpoint schema_version mismatch: got '{ckpt_schema}', expected one of {sorted(COMPATIBLE_SCHEMA_VERSIONS)}."
+        )
+    if ckpt_schema == "mdp_v2_1.0" and (algo_cfg.use_belief or algo_cfg.use_lagrangian):
+        raise ValueError(
+            "Legacy mdp_v2_1.0 checkpoint predates M3/M4 belief/cost_critic modules."
+        )
+    return ckpt_schema
 
 
 class CheckpointPolicy:
-    """Inference wrapper for trained IPPO/MAPPO checkpoints (MLP, GRU, or EntityAttn-GRU)."""
+    """Inference wrapper for trained IPPO/MAPPO checkpoints (MLP, GRU, EntityAttn-GRU, M3+M4)."""
 
     name: str = "checkpoint"
     control_mode: str = "rl"
@@ -42,6 +59,7 @@ class CheckpointPolicy:
         schema_version: str = SCHEMA_VERSION,
         stochastic: bool = False,
         device: str = "cpu",
+        shield_state: Mapping[str, Any] | None = None,
     ) -> None:
         self.policy = policy.to(device)
         self.policy.eval()
@@ -55,7 +73,21 @@ class CheckpointPolicy:
         self.schema_version = str(schema_version)
         self.stochastic = bool(stochastic)
         self.device = torch.device(device)
+        self.shield = PreSamplingShield(
+            algo_cfg,
+            obs_dim=self.obs_dim,
+            num_actions=self.num_actions,
+            ego_dim=self.ego_dim,
+            max_cyclists=self.max_cyclists,
+            max_vehicles=self.max_vehicles,
+        )
+        if shield_state is not None:
+            self.shield.load_state_dict(shield_state)
         self._rnn_states: dict[str, torch.Tensor] = {}
+        self._ep_active_decisions: int = 0
+        self._ep_shield_interventions: int = 0
+        self._ep_vis_shield_triggers: int = 0
+        self._ep_bel_shield_triggers: int = 0
 
     @classmethod
     def from_path(
@@ -67,12 +99,8 @@ class CheckpointPolicy:
     ) -> CheckpointPolicy:
         """Load and validate a saved ``.pt`` checkpoint."""
         ckpt = torch.load(str(checkpoint_path), map_location=device, weights_only=False)
-        ckpt_schema = str(ckpt.get("schema_version", ""))
-        if ckpt_schema != SCHEMA_VERSION:
-            raise ValueError(
-                f"Checkpoint schema_version mismatch: got '{ckpt_schema}', expected '{SCHEMA_VERSION}'."
-            )
         algo_cfg = AlgoConfig.from_dict(ckpt["algo_config"])
+        ckpt_schema = _validate_ckpt_schema(str(ckpt.get("schema_version", "")), algo_cfg)
         env_meta = ckpt["env_meta"]
         obs_dim = int(env_meta["obs_dim"])
         state_dim = int(env_meta["state_dim"])
@@ -103,6 +131,7 @@ class CheckpointPolicy:
             schema_version=ckpt_schema,
             stochastic=stochastic,
             device=device,
+            shield_state=ckpt.get("shield_state"),
         )
 
     def configure_env(self, env: Any) -> None:
@@ -137,11 +166,169 @@ class CheckpointPolicy:
                     "EntityAttn slot layout mismatch between checkpoint and environment config."
                 )
 
+        self.shield.max_speed = float(getattr(env, "max_speed", self.shield.max_speed))
+        self.shield.perception_range = float(env.obs_config.perception_range)
+        self.shield.ttc_horizon = float(env.obs_config.ttc_horizon)
+
     def reset(self, seed: int | None = None) -> None:
-        """Clear recurrent hidden states for a new episode."""
+        """Clear recurrent hidden states and episode shield statistics."""
         if seed is not None:
             torch.manual_seed(int(seed))
         self._rnn_states.clear()
+        self._ep_active_decisions = 0
+        self._ep_shield_interventions = 0
+        self._ep_vis_shield_triggers = 0
+        self._ep_bel_shield_triggers = 0
+
+    def get_episode_shield_stats(self) -> dict[str, float]:
+        """Return per-episode shield intervention rates."""
+        denom = float(max(self._ep_active_decisions, 1))
+        has_dec = self._ep_active_decisions > 0
+        return {
+            "shield_intervention_rate": (
+                float(self._ep_shield_interventions) / denom if has_dec else 0.0
+            ),
+            "visible_shield_rate": (
+                float(self._ep_vis_shield_triggers) / denom if has_dec else 0.0
+            ),
+            "belief_shield_rate": (
+                float(self._ep_bel_shield_triggers) / denom if has_dec else 0.0
+            ),
+        }
+
+    def _step_internal(
+        self,
+        obs: np.ndarray,
+        action_mask: np.ndarray | None = None,
+        *,
+        agent_id: str = "default",
+        active: bool = True,
+        return_xai: bool = False,
+        action_names: Sequence[str] | None = None,
+    ) -> tuple[int, dict[str, Any] | None]:
+        if not active:
+            self._rnn_states[agent_id] = self.policy.init_rnn_state(1, self.device)[0]
+            if action_mask is not None:
+                eff = ensure_feasible_mask_np(action_mask)
+                act = int(np.flatnonzero(eff)[0])
+            else:
+                eff = np.ones((self.num_actions,), dtype=bool)
+                act = 0
+            if not return_xai:
+                return act, None
+            return act, {
+                "active": False,
+                "action": act,
+                "chosen_action": act,
+                "shield_intervened": False,
+                "trigger_reason": "inactive",
+                "effective_mask": eff.tolist(),
+            }
+
+        rnn_in = self._rnn_states.get(agent_id)
+        if rnn_in is None:
+            rnn_in = self.policy.init_rnn_state(1, self.device)[0]
+
+        obs_np = np.asarray(obs, dtype=np.float32)
+        env_mask_np = (
+            np.ones((self.num_actions,), dtype=bool)
+            if action_mask is None
+            else np.asarray(action_mask, dtype=bool)
+        )
+        obs_t = torch.as_tensor(obs_np, dtype=torch.float32, device=self.device).unsqueeze(0)
+        feat_t, next_rnn_t, b_logits_t, attn_t = self.policy.encode_actor_step(
+            obs_t,
+            rnn_in.unsqueeze(0),
+            return_attn=return_xai,
+        )
+        belief_probs_np = (
+            torch.sigmoid(b_logits_t[0]).cpu().numpy() if b_logits_t is not None else None
+        )
+        shield_mask_np, vis_mask_np, bel_mask_np = self.shield.evaluate_masks(
+            obs_np,
+            env_mask_np,
+            belief_probs=belief_probs_np,
+        )
+        env_mask_t = torch.as_tensor(env_mask_np, dtype=torch.bool, device=self.device).unsqueeze(0)
+        shield_mask_t = (
+            torch.as_tensor(shield_mask_np, dtype=torch.bool, device=self.device).unsqueeze(0)
+            if self.shield.enabled
+            else None
+        )
+        masked_logits_t, raw_argmax_t, eff_mask_t, env_masked_logits_t = (
+            self.policy.logits_from_features(
+                feat_t,
+                b_logits_t,
+                env_mask=env_mask_t,
+                shield_mask=shield_mask_t,
+            )
+        )
+        self._rnn_states[agent_id] = next_rnn_t[0].detach()
+        if self.stochastic:
+            action = int(Categorical(logits=masked_logits_t).sample().item())
+        else:
+            action = int(masked_logits_t.argmax(dim=-1).item())
+
+        raw_act = int(raw_argmax_t[0].item())
+        intervened = bool(self.shield.enabled and (not bool(shield_mask_np[raw_act])))
+        vis_trig = bool(self.shield.enabled and (not bool(vis_mask_np[raw_act])))
+        bel_trig = bool(self.shield.enabled and (not bool(bel_mask_np[raw_act])))
+
+        self._ep_active_decisions += 1
+        if intervened:
+            self._ep_shield_interventions += 1
+        if vis_trig:
+            self._ep_vis_shield_triggers += 1
+        if bel_trig:
+            self._ep_bel_shield_triggers += 1
+
+        if not return_xai:
+            return action, None
+
+        eff_mask_np = eff_mask_t[0].cpu().numpy()
+        if vis_trig and bel_trig:
+            reason = "both"
+        elif vis_trig:
+            reason = "visible_kinematic"
+        elif bel_trig:
+            reason = "conformal_belief"
+        elif intervened:
+            reason = "shield_other"
+        else:
+            reason = "none"
+
+        names = list(action_names) if action_names is not None else [str(i) for i in range(self.num_actions)]
+        xai = {
+            "active": True,
+            "action": action,
+            "chosen_action": action,
+            "chosen_action_name": names[action] if 0 <= action < len(names) else str(action),
+            "unshielded_argmax": raw_act,
+            "unshielded_argmax_name": names[raw_act] if 0 <= raw_act < len(names) else str(raw_act),
+            "shield_intervened": intervened,
+            "trigger_reason": reason,
+            "attn_weights": (
+                attn_t[0].cpu().numpy().tolist() if attn_t is not None else None
+            ),
+            "belief_probs": (
+                belief_probs_np.tolist() if belief_probs_np is not None else None
+            ),
+            "region_max_probs": (
+                self.shield.region_max_probs(belief_probs_np)
+                if belief_probs_np is not None
+                else None
+            ),
+            "shield_tau0_by_region": dict(self.shield.tau0_by_region),
+            "shield_tau1_by_region": dict(self.shield.tau1_by_region),
+            "env_mask": env_mask_np.astype(bool).tolist(),
+            "visible_shield_mask": vis_mask_np.astype(bool).tolist(),
+            "belief_shield_mask": bel_mask_np.astype(bool).tolist(),
+            "shield_mask": shield_mask_np.astype(bool).tolist(),
+            "effective_mask": eff_mask_np.astype(bool).tolist(),
+            "raw_policy_probs": torch.softmax(env_masked_logits_t[0], dim=-1).cpu().numpy().tolist(),
+            "shielded_policy_probs": torch.softmax(masked_logits_t[0], dim=-1).cpu().numpy().tolist(),
+        }
+        return action, xai
 
     @torch.no_grad()
     def select_action(
@@ -152,32 +339,36 @@ class CheckpointPolicy:
         agent_id: str = "default",
         active: bool = True,
     ) -> int:
-        if not active:
-            self._rnn_states[agent_id] = self.policy.init_rnn_state(1, self.device)[0]
-            if action_mask is not None:
-                eff = ensure_feasible_mask_np(action_mask)
-                return int(np.flatnonzero(eff)[0])
-            return 0
-
-        rnn_in = self._rnn_states.get(agent_id)
-        if rnn_in is None:
-            rnn_in = self.policy.init_rnn_state(1, self.device)[0]
-
-        obs_t = torch.as_tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
-        mask_t = (
-            torch.as_tensor(action_mask, dtype=torch.bool, device=self.device).unsqueeze(0)
-            if action_mask is not None
-            else None
+        action, _ = self._step_internal(
+            obs,
+            action_mask,
+            agent_id=agent_id,
+            active=active,
+            return_xai=False,
         )
-        logits, next_rnn, _, _ = self.policy.forward_actor_step(
-            obs_t,
-            rnn_in.unsqueeze(0),
-            env_mask=mask_t,
+        return action
+
+    @torch.no_grad()
+    def explain_step(
+        self,
+        obs: np.ndarray,
+        action_mask: np.ndarray | None = None,
+        *,
+        agent_id: str = "default",
+        active: bool = True,
+        action_names: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Select action while returning full ante-hoc XAI trace (attention, belief, masks)."""
+        _, xai = self._step_internal(
+            obs,
+            action_mask,
+            agent_id=agent_id,
+            active=active,
+            return_xai=True,
+            action_names=action_names,
         )
-        self._rnn_states[agent_id] = next_rnn[0].detach()
-        if self.stochastic:
-            return int(Categorical(logits=logits).sample().item())
-        return int(logits.argmax(dim=-1).item())
+        assert xai is not None
+        return xai
 
     def select_actions(
         self,
@@ -194,7 +385,7 @@ class CheckpointPolicy:
 
 
 class MAPPOTrainer:
-    """Single-process synchronous IPPO/MAPPO trainer supporting MLP, GRU, and EntityAttn-GRU."""
+    """Single-process synchronous IPPO/MAPPO trainer with EntityAttn-GRU, M3 Belief, and M4 Shield."""
 
     def __init__(
         self,
@@ -222,13 +413,20 @@ class MAPPOTrainer:
         self.device = torch.device(algo_cfg.device)
         self.rng = np.random.default_rng(seed)
 
-        # Validate M3/M4 stubs at init so disabled flags incur zero cost & enabled flags fail cleanly
-        self.belief_stub = BeliefModuleStub(
-            enabled=algo_cfg.use_belief, belief_dim=algo_cfg.belief_dim
+        self.shield = PreSamplingShield(
+            algo_cfg,
+            obs_dim=self.obs_dim,
+            num_actions=self.num_actions,
+            ego_dim=self.ego_dim,
+            max_cyclists=self.max_cyclists,
+            max_vehicles=self.max_vehicles,
         )
-        self.shield_stub = PreSamplingShieldStub(enabled=algo_cfg.use_shield)
-        self.lagrangian_stub = LagrangianMultiplierStub(
-            enabled=algo_cfg.use_lagrangian, lambda_init=algo_cfg.lambda_init
+        self.lagrangian = LagrangianMultiplier(
+            enabled=algo_cfg.use_lagrangian,
+            lambda_init=algo_cfg.lambda_init,
+            lr=algo_cfg.lagrangian_lr,
+            cost_limit=algo_cfg.cost_limit,
+            lambda_max=algo_cfg.lambda_max,
         )
 
         self.policy = ActorCriticPolicy(
@@ -261,11 +459,34 @@ class MAPPOTrainer:
         self._cur_ep_returns: dict[str, float] = {}
         self._cur_ep_cost_sum: float = 0.0
         self._cur_ep_active_agent_steps: int = 0
+        self._ep_belief_preds: dict[int, list[np.ndarray]] = {
+            i: [] for i in range(self.num_agents)
+        }
+        self._ep_belief_targets: dict[int, list[np.ndarray]] = {
+            i: [] for i in range(self.num_agents)
+        }
 
         self.total_env_steps: int = 0
         self.total_agent_steps: int = 0
         self.update_count: int = 0
         self.completed_episodes: list[dict[str, Any]] = []
+
+    def _flush_belief_episode(self, agent_idx: int) -> None:
+        preds = self._ep_belief_preds.get(agent_idx)
+        targs = self._ep_belief_targets.get(agent_idx)
+        if preds and targs and self.shield.enabled and (not self.shield.static_calib):
+            self.shield.record_episode(
+                np.stack(preds, axis=0),
+                np.stack(targs, axis=0),
+            )
+        if preds is not None:
+            preds.clear()
+        if targs is not None:
+            targs.clear()
+
+    def _flush_all_belief_episodes(self) -> None:
+        for i in range(self.num_agents):
+            self._flush_belief_episode(i)
 
     def reset_rollout_cursor(self) -> None:
         """Reset cached rollout cursor (call before recreating a fresh train env)."""
@@ -276,8 +497,12 @@ class MAPPOTrainer:
         self._cur_ep_returns = {}
         self._cur_ep_cost_sum = 0.0
         self._cur_ep_active_agent_steps = 0
+        for i in range(self.num_agents):
+            self._ep_belief_preds[i].clear()
+            self._ep_belief_targets[i].clear()
 
     def _start_episode(self, env: Any) -> None:
+        self._flush_all_belief_episodes()
         ep_seed = int(self.rng.integers(0, 2**31 - 1))
         obs, infos = env.reset(seed=ep_seed)
         self._cur_obs = obs
@@ -290,9 +515,13 @@ class MAPPOTrainer:
         self._cur_ep_active_agent_steps = 0
 
     def collect_rollout(self, env: Any) -> RolloutBuffer:
-        """Collect ``config.rollout_steps`` synchronous transitions and compute GAE."""
+        """Collect ``config.rollout_steps`` synchronous transitions and compute reward/cost GAE."""
         self.policy.eval()
         self.buffer.reset()
+
+        self.shield.max_speed = float(getattr(env, "max_speed", self.shield.max_speed))
+        self.shield.perception_range = float(env.obs_config.perception_range)
+        self.shield.ttc_horizon = float(env.obs_config.ttc_horizon)
 
         if self._cur_obs is None or not env.agents:
             self._start_episode(env)
@@ -312,9 +541,22 @@ class MAPPOTrainer:
                     env_mask_arr[i] = np.asarray(info["action_mask"], dtype=bool)
                 was_active_arr[i] = bool(info.get("active", False))
 
-            shield_mask_arr = self.shield_stub.get_shield_mask(env_mask_arr)
-            rnn_in_np = self._cur_rnn.copy()
+            if self.config.use_belief:
+                step_belief_targets = compute_batch_belief_targets(
+                    getattr(env, "_last_snapshot", None),
+                    self.agent_ids,
+                    perception_range=float(env.obs_config.perception_range),
+                    cyclist_vclass=env.obs_config.cyclist_vclass,
+                    min_vis_ratio=float(env.obs_config.los_min_vis_ratio),
+                    num_rays=int(env.obs_config.los_num_rays),
+                    grid_dim=self.config.belief_dim,
+                )
+            else:
+                step_belief_targets = np.zeros(
+                    (self.num_agents, self.config.belief_dim), dtype=np.float32
+                )
 
+            rnn_in_np = self._cur_rnn.copy()
             obs_t = torch.as_tensor(obs_arr, dtype=torch.float32, device=self.device)
             g_state_t = torch.as_tensor(
                 np.broadcast_to(g_state[None, :], (self.num_agents, self.state_dim)).copy(),
@@ -323,22 +565,48 @@ class MAPPOTrainer:
             )
             rnn_t = torch.as_tensor(rnn_in_np, dtype=torch.float32, device=self.device)
             env_mask_t = torch.as_tensor(env_mask_arr, dtype=torch.bool, device=self.device)
-            shield_mask_t = torch.as_tensor(shield_mask_arr, dtype=torch.bool, device=self.device)
 
-            acts_t, logp_t, val_t, next_rnn_t, eff_mask_t, intervened_t = (
-                self.policy.act_and_value(
-                    obs_t,
-                    g_state_t if self.config.centralized_critic else None,
-                    rnn_t,
-                    env_mask=env_mask_t,
-                    shield_mask=shield_mask_t,
-                    deterministic=False,
+            with torch.no_grad():
+                feat_t, next_rnn_t, b_logits_t, _ = self.policy.encode_actor_step(obs_t, rnn_t)
+                belief_probs_np = (
+                    torch.sigmoid(b_logits_t).cpu().numpy()
+                    if b_logits_t is not None
+                    else np.zeros((self.num_agents, self.config.belief_dim), dtype=np.float32)
                 )
-            )
+                shield_mask_arr = self.shield.get_shield_mask(
+                    obs_arr,
+                    env_mask_arr,
+                    belief_probs=belief_probs_np if b_logits_t is not None else None,
+                    active_mask=was_active_arr,
+                )
+                shield_mask_t = torch.as_tensor(shield_mask_arr, dtype=torch.bool, device=self.device)
+                logits_t, raw_argmax_t, eff_mask_t, _ = self.policy.logits_from_features(
+                    feat_t,
+                    b_logits_t,
+                    env_mask=env_mask_t,
+                    shield_mask=shield_mask_t if self.shield.enabled else None,
+                )
+                dist = Categorical(logits=logits_t)
+                acts_t = dist.sample()
+                logp_t = dist.log_prob(acts_t)
+                critic_gs = g_state_t if self.config.centralized_critic else None
+                val_t = self.policy.forward_value(obs_t, critic_gs)
+                if self.config.use_lagrangian:
+                    cost_val_t = self.policy.forward_cost_value(obs_t, critic_gs)
+                else:
+                    cost_val_t = torch.zeros(
+                        (self.num_agents,), dtype=torch.float32, device=self.device
+                    )
+                intervened_t = (
+                    ~shield_mask_t.gather(-1, raw_argmax_t.unsqueeze(-1)).squeeze(-1)
+                    if self.shield.enabled
+                    else torch.zeros_like(acts_t, dtype=torch.bool)
+                )
 
             acts_np = acts_t.cpu().numpy()
             logp_np = logp_t.cpu().numpy()
             val_np = val_t.cpu().numpy()
+            cost_val_np = cost_val_t.cpu().numpy()
             next_rnn_np = next_rnn_t.cpu().numpy()
             eff_mask_np = eff_mask_t.cpu().numpy()
             intervened_np = intervened_t.cpu().numpy()
@@ -376,6 +644,10 @@ class MAPPOTrainer:
                 trunc_arr[i] = bool(truncs.get(aid, False))
                 post_active_arr[i] = bool(n_info.get("active", False))
 
+                if was_active_arr[i] and self.config.use_belief:
+                    self._ep_belief_preds[i].append(belief_probs_np[i].copy())
+                    self._ep_belief_targets[i].append(step_belief_targets[i].copy())
+
                 if pre_active:
                     c_val = compute_step_safety_cost(
                         n_info,
@@ -390,7 +662,9 @@ class MAPPOTrainer:
                     intervened_np[i] = False
 
             trunc_boot_arr = np.zeros((self.num_agents,), dtype=np.float32)
-            if np.any(trunc_arr & pre_active_arr):
+            trunc_cost_boot_arr = np.zeros((self.num_agents,), dtype=np.float32)
+            trunc_mask = trunc_arr & pre_active_arr
+            if np.any(trunc_mask):
                 with torch.no_grad():
                     n_obs_t = torch.as_tensor(next_obs_arr, dtype=torch.float32, device=self.device)
                     n_gs_t = torch.as_tensor(
@@ -398,17 +672,12 @@ class MAPPOTrainer:
                         dtype=torch.float32,
                         device=self.device,
                     )
-                    boot_v = (
-                        self.policy.forward_value(
-                            n_obs_t,
-                            n_gs_t if self.config.centralized_critic else None,
-                        )
-                        .cpu()
-                        .numpy()
-                    )
-                    trunc_boot_arr = np.where(trunc_arr & pre_active_arr, boot_v, 0.0).astype(
-                        np.float32
-                    )
+                    n_critic_gs = n_gs_t if self.config.centralized_critic else None
+                    boot_v = self.policy.forward_value(n_obs_t, n_critic_gs).cpu().numpy()
+                    trunc_boot_arr = np.where(trunc_mask, boot_v, 0.0).astype(np.float32)
+                    if self.config.use_lagrangian:
+                        boot_cv = self.policy.forward_cost_value(n_obs_t, n_critic_gs).cpu().numpy()
+                        trunc_cost_boot_arr = np.where(trunc_mask, boot_cv, 0.0).astype(np.float32)
 
             self.buffer.add(
                 obs=obs_arr,
@@ -420,11 +689,12 @@ class MAPPOTrainer:
                 rewards=rew_arr,
                 costs=cost_arr,
                 reward_values=val_np,
-                cost_values=np.zeros((self.num_agents,), dtype=np.float32),
+                cost_values=cost_val_np,
                 terminated=term_arr,
                 truncated=trunc_arr,
                 pre_step_active=pre_active_arr,
                 trunc_bootstrap_values=trunc_boot_arr,
+                trunc_cost_bootstrap_values=trunc_cost_boot_arr,
                 env_action_mask=env_mask_arr,
                 shield_mask=shield_mask_arr,
                 effective_mask=eff_mask_np,
@@ -432,12 +702,17 @@ class MAPPOTrainer:
                 rnn_states=rnn_in_np,
                 episode_id=self._episode_id,
                 step_id=self._step_in_ep,
-                belief_targets=self.belief_stub.zero_targets(self.num_agents),
+                belief_targets=step_belief_targets,
+                belief_preds=belief_probs_np,
             )
 
             self.total_env_steps += 1
             self.total_agent_steps += int(np.sum(pre_active_arr))
             self._step_in_ep += 1
+
+            for i in range(self.num_agents):
+                if term_arr[i] or trunc_arr[i]:
+                    self._flush_belief_episode(i)
 
             # Keep RNN state only for still-active continuing agents; zero all others
             keep_rnn = post_active_arr & (~term_arr) & (~trunc_arr)
@@ -462,8 +737,9 @@ class MAPPOTrainer:
                 self._cur_obs = next_obs
                 self._cur_infos = next_infos
 
-        # Compute bootstrap value for rollout tail
+        # Compute reward and cost bootstrap values for rollout tail
         last_boot = np.zeros((self.num_agents,), dtype=np.float32)
+        last_cost_boot = np.zeros((self.num_agents,), dtype=np.float32)
         assert self._cur_obs is not None
         tail_obs = np.zeros((self.num_agents, self.obs_dim), dtype=np.float32)
         tail_active = np.zeros((self.num_agents,), dtype=bool)
@@ -480,26 +756,36 @@ class MAPPOTrainer:
                     dtype=torch.float32,
                     device=self.device,
                 )
-                v_tail = (
-                    self.policy.forward_value(
-                        t_obs_t, t_gs_t if self.config.centralized_critic else None
-                    )
-                    .cpu()
-                    .numpy()
-                )
+                t_critic_gs = t_gs_t if self.config.centralized_critic else None
+                v_tail = self.policy.forward_value(t_obs_t, t_critic_gs).cpu().numpy()
                 last_boot = np.where(tail_active, v_tail, 0.0).astype(np.float32)
+                if self.config.use_lagrangian:
+                    cv_tail = self.policy.forward_cost_value(t_obs_t, t_critic_gs).cpu().numpy()
+                    last_cost_boot = np.where(tail_active, cv_tail, 0.0).astype(np.float32)
 
         self.buffer.compute_returns_and_advantages(
             last_boot,
             gamma=self.config.gamma,
             gae_lambda=self.config.gae_lambda,
+            last_cost_bootstrap_values=last_cost_boot,
         )
         return self.buffer
 
     def update(self, buffer: RolloutBuffer | None = None) -> dict[str, float]:
-        """Run PPO/MAPPO optimization epochs over active rollout transitions."""
+        """Run PPO/MAPPO optimization epochs with optional belief BCE, cost critic, KL early-stop, and calibration."""
         buf = self.buffer if buffer is None else buffer
         self.policy.train()
+
+        cur_lr = float(self.config.lr)
+        if self.config.lr_anneal:
+            frac = max(
+                0.05,
+                1.0 - float(self.total_env_steps) / float(max(self.config.total_timesteps, 1)),
+            )
+            cur_lr = float(self.config.lr) * frac
+        for pg in self.optimizer.param_groups:
+            pg["lr"] = cur_lr
+
         t_len = buf.ptr
         active_mask = buf.pre_step_active[:t_len]
         active_count = int(np.sum(active_mask))
@@ -507,6 +793,8 @@ class MAPPOTrainer:
             return {
                 "policy_loss": 0.0,
                 "value_loss": 0.0,
+                "cost_value_loss": 0.0,
+                "belief_loss": 0.0,
                 "entropy": 0.0,
                 "approx_kl": 0.0,
                 "clip_fraction": 0.0,
@@ -516,11 +804,20 @@ class MAPPOTrainer:
                 "mean_step_reward": 0.0,
                 "mean_step_cost": float(np.mean(buf.costs[:t_len])) if t_len else 0.0,
                 "shield_intervention_rate": 0.0,
+                "lr": cur_lr,
+                "epochs_ran": 0.0,
+                "lagrangian_lambda": float(self.lagrangian.value),
+                "shield_recalib_count": float(self.shield.recalib_count),
+                "shield_tau0_front_near": float(self.shield.tau0_by_region.get("front_near", 0.0)),
             }
 
-        pg_losses, vf_losses, entropies, kls, clip_fracs, g_norms = [], [], [], [], [], []
+        pg_losses, vf_losses, cvf_losses, bel_losses, entropies, kls, clip_fracs, g_norms = (
+            [], [], [], [], [], [], [], []
+        )
+        epochs_ran = 0
 
         for _ in range(self.config.update_epochs):
+            epoch_kls: list[float] = []
             if self.config.use_recurrent:
                 for mb in buf.iter_sequence_minibatches(
                     seq_len=self.config.seq_len,
@@ -529,12 +826,13 @@ class MAPPOTrainer:
                     rng=self.rng,
                     device=self.device,
                 ):
-                    logits_seq, _ = self.policy.forward_actor_seq(
+                    logits_seq, _, b_logits_seq = self.policy.forward_actor_seq(
                         mb["obs"],
                         mb["init_rnn"],
                         eff_mask_seq=mb["eff_masks"],
                         burn_in_obs=mb["burn_in_obs"],
                         burn_in_valid=mb["burn_in_valid"],
+                        return_belief=True,
                     )
                     dist = Categorical(logits=logits_seq)
                     new_logp = dist.log_prob(mb["actions"])
@@ -554,7 +852,9 @@ class MAPPOTrainer:
 
                     logratio = new_logp - mb["old_logprobs"]
                     ratio = torch.exp(logratio)
-                    adv = mb["advantages"]
+                    adv = self.lagrangian.combine_advantages(
+                        mb["advantages"], mb["cost_advantages"]
+                    )
                     pg1 = -adv * ratio
                     pg2 = -adv * torch.clamp(ratio, 1.0 - self.config.clip_eps, 1.0 + self.config.clip_eps)
                     pg_loss = (torch.maximum(pg1, pg2) * valid).sum() / denom
@@ -574,7 +874,40 @@ class MAPPOTrainer:
                     vf_loss = 0.5 * (v_loss_raw * valid).sum() / denom
                     ent_loss = (entropy * valid).sum() / denom
 
-                    loss = pg_loss + self.config.value_coef * vf_loss - self.config.entropy_coef * ent_loss
+                    loss = (
+                        pg_loss
+                        + self.config.value_coef * vf_loss
+                        - self.config.entropy_coef * ent_loss
+                    )
+
+                    if self.config.use_belief and b_logits_seq is not None:
+                        b_loss = compute_masked_belief_loss(
+                            b_logits_seq,
+                            mb["belief_targets"],
+                            valid_mask=mb["valid_mask"],
+                            pos_weight=self.config.belief_pos_weight,
+                        )
+                        loss = loss + self.config.belief_loss_coef * b_loss
+                        bel_losses.append(float(b_loss.item()))
+
+                    if self.config.use_lagrangian:
+                        new_cval = self.policy.forward_cost_value(obs_flat, gs_flat).reshape(bsz, slen)
+                        if self.config.clip_value_loss:
+                            cv_clipped = mb["old_cost_values"] + torch.clamp(
+                                new_cval - mb["old_cost_values"],
+                                -self.config.clip_eps,
+                                self.config.clip_eps,
+                            )
+                            cv_loss_raw = torch.maximum(
+                                (new_cval - mb["cost_returns"]) ** 2,
+                                (cv_clipped - mb["cost_returns"]) ** 2,
+                            )
+                        else:
+                            cv_loss_raw = (new_cval - mb["cost_returns"]) ** 2
+                        cvf_loss = 0.5 * (cv_loss_raw * valid).sum() / denom
+                        loss = loss + self.config.value_coef * cvf_loss
+                        cvf_losses.append(float(cvf_loss.item()))
+
                     self.optimizer.zero_grad()
                     loss.backward()
                     gn = float(
@@ -588,10 +921,12 @@ class MAPPOTrainer:
                             ((torch.abs(ratio - 1.0) > self.config.clip_eps).float() * valid).sum()
                             / denom
                         )
+                    kl_val = float(approx_kl.item())
                     pg_losses.append(float(pg_loss.item()))
                     vf_losses.append(float(vf_loss.item()))
                     entropies.append(float(ent_loss.item()))
-                    kls.append(float(approx_kl.item()))
+                    kls.append(kl_val)
+                    epoch_kls.append(kl_val)
                     clip_fracs.append(float(clip_f.item()))
                     g_norms.append(gn)
             else:
@@ -600,22 +935,22 @@ class MAPPOTrainer:
                     self.rng,
                     device=self.device,
                 ):
-                    logits, _, _, _ = self.policy.forward_actor_step(
+                    logits, _, _, _, aux = self.policy.forward_actor_step(
                         mb.obs,
                         env_mask=mb.eff_masks,
+                        return_aux=True,
                     )
                     dist = Categorical(logits=logits)
                     new_logp = dist.log_prob(mb.actions)
                     entropy = dist.entropy().mean()
-                    new_val = self.policy.forward_value(
-                        mb.obs,
-                        mb.global_states if self.config.centralized_critic else None,
-                    )
+                    critic_gs = mb.global_states if self.config.centralized_critic else None
+                    new_val = self.policy.forward_value(mb.obs, critic_gs)
 
                     logratio = new_logp - mb.old_logprobs
                     ratio = torch.exp(logratio)
-                    pg1 = -mb.advantages * ratio
-                    pg2 = -mb.advantages * torch.clamp(
+                    adv = self.lagrangian.combine_advantages(mb.advantages, mb.cost_advantages)
+                    pg1 = -adv * ratio
+                    pg2 = -adv * torch.clamp(
                         ratio, 1.0 - self.config.clip_eps, 1.0 + self.config.clip_eps
                     )
                     pg_loss = torch.maximum(pg1, pg2).mean()
@@ -633,7 +968,39 @@ class MAPPOTrainer:
                     else:
                         vf_loss = 0.5 * ((new_val - mb.returns) ** 2).mean()
 
-                    loss = pg_loss + self.config.value_coef * vf_loss - self.config.entropy_coef * entropy
+                    loss = (
+                        pg_loss
+                        + self.config.value_coef * vf_loss
+                        - self.config.entropy_coef * entropy
+                    )
+
+                    b_logits = aux.get("belief_logits")
+                    if self.config.use_belief and b_logits is not None:
+                        b_loss = compute_masked_belief_loss(
+                            b_logits,
+                            mb.belief_targets,
+                            pos_weight=self.config.belief_pos_weight,
+                        )
+                        loss = loss + self.config.belief_loss_coef * b_loss
+                        bel_losses.append(float(b_loss.item()))
+
+                    if self.config.use_lagrangian:
+                        new_cval = self.policy.forward_cost_value(mb.obs, critic_gs)
+                        if self.config.clip_value_loss:
+                            cv_clipped = mb.old_cost_values + torch.clamp(
+                                new_cval - mb.old_cost_values,
+                                -self.config.clip_eps,
+                                self.config.clip_eps,
+                            )
+                            cvf_loss = 0.5 * torch.maximum(
+                                (new_cval - mb.cost_returns) ** 2,
+                                (cv_clipped - mb.cost_returns) ** 2,
+                            ).mean()
+                        else:
+                            cvf_loss = 0.5 * ((new_cval - mb.cost_returns) ** 2).mean()
+                        loss = loss + self.config.value_coef * cvf_loss
+                        cvf_losses.append(float(cvf_loss.item()))
+
                     self.optimizer.zero_grad()
                     loss.backward()
                     gn = float(
@@ -644,14 +1011,36 @@ class MAPPOTrainer:
                     with torch.no_grad():
                         approx_kl = ((ratio - 1.0) - logratio).mean()
                         clip_f = (torch.abs(ratio - 1.0) > self.config.clip_eps).float().mean()
+                    kl_val = float(approx_kl.item())
                     pg_losses.append(float(pg_loss.item()))
                     vf_losses.append(float(vf_loss.item()))
                     entropies.append(float(entropy.item()))
-                    kls.append(float(approx_kl.item()))
+                    kls.append(kl_val)
+                    epoch_kls.append(kl_val)
                     clip_fracs.append(float(clip_f.item()))
                     g_norms.append(gn)
 
+            epochs_ran += 1
+            if (
+                self.config.target_kl is not None
+                and epoch_kls
+                and float(np.mean(epoch_kls)) > float(self.config.target_kl)
+            ):
+                break
+
         self.update_count += 1
+        mean_step_cost = float(np.mean(buf.costs[:t_len][active_mask]))
+        self.lagrangian.update(mean_step_cost)
+
+        if (
+            self.config.use_shield
+            and self.config.use_belief
+            and (not self.config.shield_static_calib)
+            and (self.update_count >= max(1, int(self.config.shield_calib_warmup_updates)))
+            and (self.update_count % max(1, int(self.config.shield_recalib_interval_updates)) == 0)
+        ):
+            self.shield.recalibrate(self.rng)
+
         y_pred = buf.reward_values[:t_len][active_mask]
         y_true = buf.returns[:t_len][active_mask]
         var_y = float(np.var(y_true))
@@ -660,6 +1049,8 @@ class MAPPOTrainer:
         return {
             "policy_loss": float(np.mean(pg_losses)) if pg_losses else 0.0,
             "value_loss": float(np.mean(vf_losses)) if vf_losses else 0.0,
+            "cost_value_loss": float(np.mean(cvf_losses)) if cvf_losses else 0.0,
+            "belief_loss": float(np.mean(bel_losses)) if bel_losses else 0.0,
             "entropy": float(np.mean(entropies)) if entropies else 0.0,
             "approx_kl": float(np.mean(kls)) if kls else 0.0,
             "clip_fraction": float(np.mean(clip_fracs)) if clip_fracs else 0.0,
@@ -667,10 +1058,15 @@ class MAPPOTrainer:
             "explained_variance": float(explained_var),
             "active_steps": float(active_count),
             "mean_step_reward": float(np.mean(buf.rewards[:t_len][active_mask])),
-            "mean_step_cost": float(np.mean(buf.costs[:t_len][active_mask])),
+            "mean_step_cost": mean_step_cost,
             "shield_intervention_rate": float(
                 np.mean(buf.shield_intervened[:t_len][active_mask])
             ),
+            "lr": cur_lr,
+            "epochs_ran": float(epochs_ran),
+            "lagrangian_lambda": float(self.lagrangian.value),
+            "shield_recalib_count": float(self.shield.recalib_count),
+            "shield_tau0_front_near": float(self.shield.tau0_by_region.get("front_near", 0.0)),
         }
 
     def save_checkpoint(self, path: str | Path, *, extra: Mapping[str, Any] | None = None) -> Path:
@@ -689,6 +1085,8 @@ class MAPPOTrainer:
             },
             "model_state_dict": self.policy.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
+            "shield_state": self.shield.state_dict(),
+            "lagrangian_state": self.lagrangian.state_dict(),
             "total_env_steps": self.total_env_steps,
             "total_agent_steps": self.total_agent_steps,
             "update_count": self.update_count,
@@ -700,14 +1098,28 @@ class MAPPOTrainer:
 
     def load_checkpoint(self, path: str | Path) -> dict[str, Any]:
         ckpt = torch.load(str(path), map_location=self.device, weights_only=False)
-        if str(ckpt.get("schema_version", "")) != SCHEMA_VERSION:
-            raise ValueError(
-                f"Incompatible checkpoint schema_version: {ckpt.get('schema_version')}"
-            )
+        _validate_ckpt_schema(str(ckpt.get("schema_version", "")), self.config)
         self.policy.load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" in ckpt:
             self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        if "shield_state" in ckpt and isinstance(ckpt["shield_state"], Mapping):
+            self.shield.load_state_dict(ckpt["shield_state"])
+        if "lagrangian_state" in ckpt and isinstance(ckpt["lagrangian_state"], Mapping):
+            self.lagrangian.load_state_dict(ckpt["lagrangian_state"])
         self.total_env_steps = int(ckpt.get("total_env_steps", 0))
         self.total_agent_steps = int(ckpt.get("total_agent_steps", 0))
         self.update_count = int(ckpt.get("update_count", 0))
+        return ckpt
+
+    def load_weights_only(self, path: str | Path) -> dict[str, Any]:
+        """Load model (and shield thresholds if non-static) for curriculum transfer with step=0."""
+        ckpt = torch.load(str(path), map_location=self.device, weights_only=False)
+        _validate_ckpt_schema(str(ckpt.get("schema_version", "")), self.config)
+        self.policy.load_state_dict(ckpt["model_state_dict"])
+        if (
+            not self.shield.static_calib
+            and "shield_state" in ckpt
+            and isinstance(ckpt["shield_state"], Mapping)
+        ):
+            self.shield.load_state_dict(ckpt["shield_state"])
         return ckpt

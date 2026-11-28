@@ -1,9 +1,19 @@
-"""PyTorch MARL algorithms (IPPO, MAPPO-MLP, MAPPO-GRU, MAPPO-EntityAttn-GRU) and M3/M4 stubs."""
+"""PyTorch MARL algorithms (IPPO, MAPPO, EntityAttn-GRU, M3 Polar Belief, M4 Conformal Shield)."""
 
+from marl_decision.algos.belief import (
+    BeliefModule,
+    compute_batch_belief_targets,
+    compute_masked_belief_loss,
+)
 from marl_decision.algos.buffer import RolloutBatch, RolloutBuffer, compute_step_safety_cost
-from marl_decision.algos.config import SCHEMA_VERSION, AlgoConfig
+from marl_decision.algos.config import (
+    COMPATIBLE_SCHEMA_VERSIONS,
+    SCHEMA_VERSION,
+    AlgoConfig,
+)
 from marl_decision.algos.networks import ActorCriticPolicy, EntityAttnEncoder, MLPEncoder
 from marl_decision.algos.ppo import CheckpointPolicy, MAPPOTrainer
+from marl_decision.algos.shield import LagrangianMultiplier, PreSamplingShield
 from marl_decision.algos.stubs import (
     BeliefModuleStub,
     LagrangianMultiplierStub,
@@ -14,10 +24,16 @@ from marl_decision.algos.stubs import (
 
 __all__ = [
     "SCHEMA_VERSION",
+    "COMPATIBLE_SCHEMA_VERSIONS",
     "AlgoConfig",
     "ActorCriticPolicy",
     "EntityAttnEncoder",
     "MLPEncoder",
+    "BeliefModule",
+    "compute_batch_belief_targets",
+    "compute_masked_belief_loss",
+    "PreSamplingShield",
+    "LagrangianMultiplier",
     "RolloutBatch",
     "RolloutBuffer",
     "compute_step_safety_cost",
