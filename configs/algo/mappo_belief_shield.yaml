@@ -13,20 +13,21 @@ shield_ttc_threshold: 3.0
 shield_hard_ttc_threshold: 1.8
 shield_min_headway_m: 4.0
 shield_conformal_alpha: 0.10
-shield_default_tau0: 0.25
-shield_default_tau1: 0.10
+shield_default_tau0: 0.32
+shield_default_tau1: 0.16
 shield_creep_speed_mps: 4.5
 shield_calib_warmup_updates: 15
 shield_recalib_interval_updates: 5
 shield_calib_window_episodes: 40
-shield_min_calib_episodes: 6
+shield_min_calib_episodes: 20
 shield_static_calib: false
+shield_imitation_coef: 0.05
 
 use_lagrangian: true
-cost_limit: 0.0025
-lagrangian_lr: 5.0e-2
+cost_limit: 0.0006
+lagrangian_lr: 4.0
 lambda_init: 0.0
-lambda_max: 10.0
+lambda_max: 3.0
 
 lr_anneal: true
 target_kl: 0.025

@@ -350,9 +350,11 @@ class ActorCriticPolicy(nn.Module):
         init_rnn_state: torch.Tensor,
         *,
         eff_mask_seq: torch.Tensor | None = None,
+        env_mask_seq: torch.Tensor | None = None,
         burn_in_obs: torch.Tensor | None = None,
         burn_in_valid: torch.Tensor | None = None,
         return_belief: bool = False,
+        return_raw_logits: bool = False,
     ) -> tuple[Any, ...]:
         """Sequence actor forward pass with optional masked no-grad burn-in prefix."""
         h = init_rnn_state
@@ -383,12 +385,23 @@ class ActorCriticPolicy(nn.Module):
         belief_logits_seq = (
             self.belief_module(feat_seq) if self.belief_module is not None else None
         )
-        logits = self.actor_head(self._actor_input(feat_seq, belief_logits_seq))
+        raw_logits = self.actor_head(self._actor_input(feat_seq, belief_logits_seq))
+        if env_mask_seq is not None and self.config.use_action_mask:
+            env_safe = ensure_feasible_mask_torch(env_mask_seq)
+            env_masked_logits = raw_logits.masked_fill(~env_safe, -1e9)
+        else:
+            env_masked_logits = raw_logits
         if eff_mask_seq is not None and self.config.use_action_mask:
             safe_mask = ensure_feasible_mask_torch(eff_mask_seq)
-            logits = logits.masked_fill(~safe_mask, -1e9)
+            logits = raw_logits.masked_fill(~safe_mask, -1e9)
+        else:
+            logits = raw_logits
+        if return_belief and return_raw_logits:
+            return logits, final_rnn, belief_logits_seq, env_masked_logits
         if return_belief:
             return logits, final_rnn, belief_logits_seq
+        if return_raw_logits:
+            return logits, final_rnn, env_masked_logits
         return logits, final_rnn
 
     def forward_value(

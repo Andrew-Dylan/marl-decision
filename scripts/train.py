@@ -25,12 +25,13 @@ from scripts.run_baseline import evaluate_baseline
 
 
 def compute_eval_selection_score(eval_summary: Mapping[str, Any]) -> float:
-    """Safety-weighted model selection score penalizing vehicle & cyclist collisions."""
+    """Safety-first model selection score penalizing collisions and timeout stalls."""
     ret = float(eval_summary.get("mean_av_return", {}).get("mean") or 0.0)
     av_pass = float(eval_summary.get("av_passing_rate_pct", {}).get("mean") or 0.0)
     coll = float(eval_summary.get("collision_rate_pct", {}).get("mean") or 0.0)
     cyc_coll = float(eval_summary.get("cyclist_collision_rate_pct", {}).get("mean") or 0.0)
-    return ret + 0.10 * av_pass - 0.30 * coll - 0.50 * cyc_coll
+    timeout = float(eval_summary.get("av_timeout_rate_pct", {}).get("mean") or 0.0)
+    return ret + 0.25 * av_pass - 1.20 * coll - 2.50 * cyc_coll - 0.25 * timeout
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:

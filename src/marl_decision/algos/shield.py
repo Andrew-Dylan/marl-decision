@@ -16,7 +16,14 @@ from marl_decision.envs.observation import (
     compute_obb_distance,
     compute_obb_ttc,
 )
-from marl_decision.envs.visibility import POLAR_BELIEF_DIM, get_polar_region_masks
+from marl_decision.envs.visibility import (
+    POLAR_ACTIONABLE_SECTORS_18,
+    POLAR_ANGULAR_SECTORS_24,
+    POLAR_BELIEF_DIM,
+    POLAR_BELIEF_DIM_24,
+    POLAR_RADIAL_RINGS,
+    get_polar_region_masks,
+)
 
 
 class LagrangianMultiplier:
@@ -134,9 +141,23 @@ class PreSamplingShield:
         self.min_calib_episodes = max(1, int(cfg.shield_min_calib_episodes))
         self.static_calib = bool(cfg.shield_static_calib)
 
-        self.region_masks = get_polar_region_masks(
-            self.belief_dim if self.belief_dim in (18, 24) else POLAR_BELIEF_DIM
+        grid_dim = self.belief_dim if self.belief_dim in (18, 24) else POLAR_BELIEF_DIM
+        self.region_masks = get_polar_region_masks(grid_dim)
+        active_sectors = (
+            tuple(range(POLAR_ANGULAR_SECTORS_24))
+            if grid_dim == POLAR_BELIEF_DIM_24
+            else POLAR_ACTIONABLE_SECTORS_18
         )
+        stride = len(active_sectors)
+        self.left_lateral_mask = np.zeros(grid_dim, dtype=bool)
+        self.right_lateral_mask = np.zeros(grid_dim, dtype=bool)
+        for ring_idx in range(min(2, POLAR_RADIAL_RINGS)):
+            for local_s_idx, s8 in enumerate(active_sectors):
+                cell = ring_idx * stride + local_s_idx
+                if s8 == 2:
+                    self.left_lateral_mask[cell] = True
+                elif s8 in (5, 6):
+                    self.right_lateral_mask[cell] = True
         base_t0 = float(cfg.shield_default_tau0)
         base_t1 = float(cfg.shield_default_tau1)
         scale_t0 = {
@@ -156,8 +177,8 @@ class PreSamplingShield:
         self.tau0_by_region: dict[str, float] = {}
         self.tau1_by_region: dict[str, float] = {}
         for r_name in self.region_masks:
-            t1 = float(np.clip(base_t1 * scale_t1.get(r_name, 1.0), 0.03, 0.60))
-            t0 = float(np.clip(max(base_t0 * scale_t0.get(r_name, 1.0), t1 + 0.05), 0.08, 0.90))
+            t1 = float(np.clip(base_t1 * scale_t1.get(r_name, 1.0), 0.08, 0.60))
+            t0 = float(np.clip(max(base_t0 * scale_t0.get(r_name, 1.0), t1 + 0.06), 0.18, 0.90))
             self.tau1_by_region[r_name] = t1
             self.tau0_by_region[r_name] = t0
 
@@ -170,6 +191,39 @@ class PreSamplingShield:
         for a in action_indices:
             if 0 <= a < self.num_actions:
                 mask_row[a] = False
+
+    def _apply_belief_speed_gate(
+        self,
+        mask_row: np.ndarray,
+        p_reg: float,
+        tau0: float,
+        tau1: float,
+        ego_speed: float,
+    ) -> None:
+        """Apply two-tier Region-Mondrian conformal speed/lane gating for a high-risk belief sector."""
+        if p_reg >= tau0:
+            self._block(
+                mask_row,
+                (
+                    self.ACT_ACCEL,
+                    self.ACT_STRONG_ACCEL,
+                    self.ACT_LANE_LEFT,
+                    self.ACT_LANE_RIGHT,
+                ),
+            )
+            if ego_speed > self.creep_speed_mps:
+                self._block(mask_row, (self.ACT_KEEP,))
+            if ego_speed > (self.creep_speed_mps + 3.0):
+                self._block(mask_row, (self.ACT_DECEL,))
+        elif p_reg >= tau1 and ego_speed > (self.creep_speed_mps + 1.5):
+            self._block(
+                mask_row,
+                (
+                    self.ACT_STRONG_ACCEL,
+                    self.ACT_LANE_LEFT,
+                    self.ACT_LANE_RIGHT,
+                ),
+            )
 
     def evaluate_masks(
         self,
@@ -242,6 +296,18 @@ class PreSamplingShield:
                 length=4.5,
                 width=1.8,
             )
+            v_strong = min(self.max_speed, max(ego_speed + 2.6, 2.2))
+            ego_strong = VehicleState(
+                "ego_sa",
+                0.0,
+                0.0,
+                speed=v_strong,
+                angle_deg=0.0,
+                vx=0.0,
+                vy=v_strong,
+                length=4.5,
+                width=1.8,
+            )
 
             # Speed-aware stopping thresholds: keep moderate-speed behavior aligned with
             # (hard_ttc_threshold, +0.5s) while extending braking runway at higher speeds.
@@ -305,6 +371,9 @@ class PreSamplingShield:
                 ttc_s = compute_obb_ttc(
                     ego_surge, cyc_vs, margin=0.45, horizon=self.ttc_horizon
                 )
+                ttc_sa = compute_obb_ttc(
+                    ego_strong, cyc_vs, margin=0.45, horizon=self.ttc_horizon
+                )
                 ttc_c = min(
                     ttc_cyc,
                     compute_obb_ttc(
@@ -320,6 +389,8 @@ class PreSamplingShield:
                     or (c_long > -1.0 and math.hypot(c_long, c_lat) < 22.0 and ttc_s < 2.6)
                 ):
                     self._block(vis_mask[i], act_accel)
+                elif c_long > -1.0 and math.hypot(c_long, c_lat) < 28.0 and ttc_sa < 3.2:
+                    self._block(vis_mask[i], (self.ACT_STRONG_ACCEL,))
                 if ego_speed > 0.02 and (standstill_blocked or ttc_c < t_mod):
                     self._block(vis_mask[i], act_mod)
                 if ego_speed > 0.35 and (d_obb < 1.8 or ttc_c < t_hard):
@@ -396,6 +467,12 @@ class PreSamplingShield:
                     eff_gap = max(0.2, gap - 2.0)
                     a_req = (v_close * v_close) / (2.0 * eff_gap) + 0.35 * ldr_brake
                     d_warn = (v_close * v_close) / 4.2 + ego_speed * 1.05 + self.min_headway_m
+                    d_strong = (
+                        (v_close * v_close) / 3.8
+                        + ego_speed * 1.35
+                        + self.min_headway_m
+                        + 1.5
+                    )
                     d_mod = (
                         (v_close * v_close) / 5.0
                         + ego_speed * 0.50
@@ -403,6 +480,8 @@ class PreSamplingShield:
                     )
                     if gap < (self.min_headway_m - 0.3) or gap < d_warn or ttc_long < t_warn:
                         self._block(vis_mask[i], act_accel)
+                    elif gap < d_strong or ttc_long < (t_warn + 0.6):
+                        self._block(vis_mask[i], (self.ACT_STRONG_ACCEL,))
                     if ego_speed > 0.02 and (gap < 2.6 or gap < d_mod or ttc_long < t_mod):
                         self._block(vis_mask[i], (self.ACT_KEEP, self.ACT_ACCEL, self.ACT_STRONG_ACCEL))
                     if ego_speed > 0.35 and (a_req > 1.5 or gap < 2.0 or ttc_long < t_hard):
@@ -414,6 +493,9 @@ class PreSamplingShield:
                     )
                     ttc_srg = compute_obb_ttc(
                         ego_surge, veh_vs, margin=0.35, horizon=self.ttc_horizon
+                    )
+                    ttc_sa_v = compute_obb_ttc(
+                        ego_strong, veh_vs, margin=0.35, horizon=self.ttc_horizon
                     )
                     if (in_junc or dist_junc <= 10.0) and (turn_l or turn_r):
                         ang_turn = -22.0 if turn_l else 22.0
@@ -433,6 +515,23 @@ class PreSamplingShield:
                             ttc_srg,
                             compute_obb_ttc(
                                 ego_turn, veh_vs, margin=0.35, horizon=self.ttc_horizon
+                            ),
+                        )
+                        ego_tsa = VehicleState(
+                            "ego_tsa",
+                            0.0,
+                            0.0,
+                            speed=v_strong,
+                            angle_deg=ang_turn,
+                            vx=v_strong * math.sin(rad_t),
+                            vy=v_strong * math.cos(rad_t),
+                            length=4.5,
+                            width=1.8,
+                        )
+                        ttc_sa_v = min(
+                            ttc_sa_v,
+                            compute_obb_ttc(
+                                ego_tsa, veh_vs, margin=0.35, horizon=self.ttc_horizon
                             ),
                         )
                         if ego_speed > 0.2:
@@ -461,6 +560,8 @@ class PreSamplingShield:
                         or ((in_junc or dist_junc <= 25.0) and ttc_srg < 2.6)
                     ):
                         self._block(vis_mask[i], act_accel)
+                    elif (in_junc or dist_junc <= 28.0) and ttc_sa_v < 3.2:
+                        self._block(vis_mask[i], (self.ACT_STRONG_ACCEL,))
                     if ego_speed > 0.02 and (blocking_ahead or ttc_cur < t_mod):
                         self._block(vis_mask[i], act_mod)
                     if ego_speed > 0.35 and (
@@ -468,38 +569,46 @@ class PreSamplingShield:
                     ):
                         self._block(vis_mask[i], act_hard)
 
-            # Layer 2: Occlusion conformal belief gate (strictly predicted belief + obs context)
+            # Layer 2: Occlusion conformal belief gate (turn-aware for lateral blind spots)
             if bel_2d is not None and (in_junc or dist_junc <= 28.0) and has_occluder_35m:
                 b_row = bel_2d[i]
-                for r_name in self.ACTIONABLE_REGIONS:
+                for r_name in ("front_near", "front_mid"):
                     r_mask = self.region_masks.get(r_name)
                     if r_mask is None or not np.any(r_mask):
                         continue
-                    p_reg = float(np.max(b_row[r_mask]))
-                    tau0 = float(self.tau0_by_region.get(r_name, 0.25))
-                    tau1 = float(self.tau1_by_region.get(r_name, 0.10))
-                    if p_reg >= tau0:
-                        self._block(
+                    self._apply_belief_speed_gate(
+                        bel_mask[i],
+                        float(np.max(b_row[r_mask])),
+                        float(self.tau0_by_region.get(r_name, 0.25)),
+                        float(self.tau1_by_region.get(r_name, 0.14)),
+                        ego_speed,
+                    )
+
+                if "right_hook_lateral" in self.region_masks:
+                    tau0_lat = float(self.tau0_by_region.get("right_hook_lateral", 0.25))
+                    tau1_lat = float(self.tau1_by_region.get("right_hook_lateral", 0.14))
+                    p_left = (
+                        float(np.max(b_row[self.left_lateral_mask]))
+                        if np.any(self.left_lateral_mask)
+                        else 0.0
+                    )
+                    p_right = (
+                        float(np.max(b_row[self.right_lateral_mask]))
+                        if np.any(self.right_lateral_mask)
+                        else 0.0
+                    )
+                    if p_left >= tau1_lat:
+                        self._block(bel_mask[i], (self.ACT_LANE_LEFT,))
+                    if p_right >= tau1_lat:
+                        self._block(bel_mask[i], (self.ACT_LANE_RIGHT,))
+                    if turn_l or turn_r:
+                        p_turn = max(p_left if turn_l else 0.0, p_right if turn_r else 0.0)
+                        self._apply_belief_speed_gate(
                             bel_mask[i],
-                            (
-                                self.ACT_ACCEL,
-                                self.ACT_STRONG_ACCEL,
-                                self.ACT_LANE_LEFT,
-                                self.ACT_LANE_RIGHT,
-                            ),
-                        )
-                        if ego_speed > self.creep_speed_mps:
-                            self._block(bel_mask[i], (self.ACT_KEEP,))
-                        if ego_speed > (self.creep_speed_mps + 3.0):
-                            self._block(bel_mask[i], (self.ACT_DECEL,))
-                    elif p_reg >= tau1 and ego_speed > (self.creep_speed_mps + 1.5):
-                        self._block(
-                            bel_mask[i],
-                            (
-                                self.ACT_STRONG_ACCEL,
-                                self.ACT_LANE_LEFT,
-                                self.ACT_LANE_RIGHT,
-                            ),
+                            p_turn,
+                            tau0_lat,
+                            tau1_lat,
+                            ego_speed,
                         )
 
             # Invariant: emergency yield_stop (-3.5 m/s^2) always permitted in shield_mask
@@ -564,6 +673,7 @@ class PreSamplingShield:
             return dict(self.tau0_by_region)
 
         gen = rng if rng is not None else np.random.default_rng(0)
+        min_samples = max(3, self.min_calib_episodes // 2)
         for r_name, r_mask in self.region_masks.items():
             if not np.any(r_mask):
                 continue
@@ -575,33 +685,32 @@ class PreSamplingShield:
                 pos_idx = np.flatnonzero(y_reg)
                 neg_idx = np.flatnonzero(~y_reg)
                 if pos_idx.size > 0:
-                    pick = int(pos_idx[int(gen.integers(pos_idx.size))])
-                    pos_scores.append(1.0 - float(p_reg[pick]))
+                    pos_scores.append(1.0 - float(np.quantile(p_reg[pos_idx], 0.50)))
                 if neg_idx.size > 0:
                     pick_n = int(neg_idx[int(gen.integers(neg_idx.size))])
                     neg_scores.append(float(p_reg[pick_n]))
 
-            if len(pos_scores) >= 3:
+            if len(pos_scores) >= min_samples:
                 arr_p = np.asarray(pos_scores, dtype=np.float64)
                 lvl_p = min(1.0, math.ceil((len(arr_p) + 1) * (1.0 - self.alpha)) / float(len(arr_p)))
                 q1 = float(np.quantile(arr_p, lvl_p, method="higher"))
-                new_t1 = float(np.clip(1.0 - q1, 0.03, 0.60))
+                new_t1 = float(np.clip(1.0 - q1, 0.14, 0.55))
                 self.tau1_by_region[r_name] = 0.5 * self.tau1_by_region[r_name] + 0.5 * new_t1
 
-            if len(neg_scores) >= 3:
+            if len(neg_scores) >= min_samples:
                 arr_n = np.asarray(neg_scores, dtype=np.float64)
                 lvl_n = min(1.0, math.ceil((len(arr_n) + 1) * (1.0 - self.alpha)) / float(len(arr_n)))
                 q0 = float(np.quantile(arr_n, lvl_n, method="higher"))
-                new_t0 = float(np.clip(q0, 0.10, 0.85))
+                new_t0 = float(np.clip(q0, 0.24, 0.85))
                 blended_t0 = 0.5 * self.tau0_by_region[r_name] + 0.5 * new_t0
                 self.tau0_by_region[r_name] = float(
-                    np.clip(max(blended_t0, self.tau1_by_region[r_name] + 0.03), 0.10, 0.85)
+                    np.clip(max(blended_t0, self.tau1_by_region[r_name] + 0.06), 0.24, 0.85)
                 )
             else:
                 self.tau0_by_region[r_name] = float(
                     np.clip(
-                        max(self.tau0_by_region[r_name], self.tau1_by_region[r_name] + 0.03),
-                        0.10,
+                        max(self.tau0_by_region[r_name], self.tau1_by_region[r_name] + 0.06),
+                        0.24,
                         0.85,
                     )
                 )

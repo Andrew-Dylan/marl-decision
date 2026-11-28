@@ -40,6 +40,7 @@ class RolloutBatch:
     cost_returns: torch.Tensor
     cost_advantages: torch.Tensor
     old_cost_values: torch.Tensor
+    env_masks: torch.Tensor | None = None
 
 
 class RolloutBuffer:
@@ -287,6 +288,9 @@ class RolloutBuffer:
                 old_cost_values=torch.as_tensor(
                     self.cost_values[ts, ags], dtype=torch.float32, device=device
                 ),
+                env_masks=torch.as_tensor(
+                    self.env_action_mask[ts, ags], dtype=torch.bool, device=device
+                ),
             )
 
     def extract_active_chunks(
@@ -359,6 +363,7 @@ class RolloutBuffer:
             cost_val_b = np.zeros((bsz, s_len), dtype=np.float32)
             bel_b = np.zeros((bsz, s_len, self.belief_dim), dtype=np.float32)
             mask_b = np.ones((bsz, s_len, self.num_actions), dtype=bool)
+            env_mask_b = np.ones((bsz, s_len, self.num_actions), dtype=bool)
             valid_b = np.zeros((bsz, s_len), dtype=bool)
             init_rnn_b = np.zeros((bsz, self.rnn_hidden_dim), dtype=np.float32)
 
@@ -380,6 +385,7 @@ class RolloutBuffer:
                 cost_val_b[bi, :chunk_k] = self.cost_values[c_start:c_end, ag]
                 bel_b[bi, :chunk_k] = self.belief_targets[c_start:c_end, ag]
                 mask_b[bi, :chunk_k] = self.effective_mask[c_start:c_end, ag]
+                env_mask_b[bi, :chunk_k] = self.env_action_mask[c_start:c_end, ag]
                 valid_b[bi, :chunk_k] = True
 
                 b_start = max(run_start, c_start - b_len)
@@ -408,6 +414,7 @@ class RolloutBuffer:
                 "old_cost_values": torch.as_tensor(cost_val_b, dtype=torch.float32, device=device),
                 "belief_targets": torch.as_tensor(bel_b, dtype=torch.float32, device=device),
                 "eff_masks": torch.as_tensor(mask_b, dtype=torch.bool, device=device),
+                "env_masks": torch.as_tensor(env_mask_b, dtype=torch.bool, device=device),
                 "valid_mask": torch.as_tensor(valid_b, dtype=torch.bool, device=device),
                 "init_rnn": torch.as_tensor(init_rnn_b, dtype=torch.float32, device=device),
                 "burn_in_obs": torch.as_tensor(burn_obs_b, dtype=torch.float32, device=device),

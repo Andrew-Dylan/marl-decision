@@ -2,3 +2,5 @@
 inherits: mappo_belief_shield.yaml
 
 use_shield: false
+shield_imitation_coef: 0.0
+lagrangian_lr: 0.8

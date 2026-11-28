@@ -246,6 +246,41 @@ class TestM3M4BeliefShield(unittest.TestCase):
         self.assertFalse(bool(bel_creep[1] or bel_creep[2] or bel_creep[5] or bel_creep[6]))
         self.assertTrue(bool(shd_creep[0]))
 
+        # 2e. Turn-aware right_hook_lateral gate: straight only blocks lane_right(6), right-turn blocks speed
+        obs_turn_hook = np.zeros((92,), dtype=np.float32)
+        obs_turn_hook[0] = 8.0 / 13.89
+        obs_turn_hook[4] = 20.0 / 60.0
+        obs_turn_hook[6:9] = np.array([0.0, 1.0, 0.0], dtype=np.float32)  # straight
+        obs_turn_hook[47] = 1.0
+        obs_turn_hook[48] = 12.0 / 60.0
+        obs_turn_hook[49] = 3.0 / 60.0
+        obs_turn_hook[53] = 1.0
+        b_right = np.zeros((18,), dtype=np.float32)
+        b_right[shield.right_lateral_mask] = 0.70
+
+        shd_st, _, bel_st = shield.evaluate_masks(obs_turn_hook, env_mask, belief_probs=b_right)
+        self.assertTrue(bool(bel_st[0] and bel_st[1] and shd_st[0] and shd_st[1]))
+        self.assertFalse(bool(bel_st[6] or shd_st[6]))
+
+        obs_turn_r = obs_turn_hook.copy()
+        obs_turn_r[6:9] = np.array([0.0, 0.0, 1.0], dtype=np.float32)  # right turn
+        shd_rt, _, bel_rt = shield.evaluate_masks(obs_turn_r, env_mask, belief_probs=b_right)
+        self.assertFalse(bool(bel_rt[0] or bel_rt[1] or bel_rt[2]))
+        self.assertFalse(bool(shd_rt[0] or shd_rt[1] or shd_rt[2]))
+
+        # 2f. Strong-accel (+3.0 m/s^2) surge guard blocks strong_accel(2) before accel(1)/keep(0)
+        obs_sa = np.zeros((92,), dtype=np.float32)
+        obs_sa[0] = 4.0 / 13.89
+        obs_sa[4] = 20.0 / 60.0
+        obs_sa[11] = 1.0
+        obs_sa[12] = 21.0 / 60.0
+        obs_sa[14] = -4.0 / 15.0
+        obs_sa[16] = 4.35 / 5.0
+        obs_sa[17] = 1.0
+        shd_sa, _, _ = shield.evaluate_masks(obs_sa, env_mask)
+        self.assertTrue(bool(shd_sa[0] and shd_sa[1]))
+        self.assertFalse(bool(shd_sa[2]))
+
     def test_closed_loop_mondrian_recalibration_vs_static_calib(self) -> None:
         cfg_dyn = AlgoConfig(
             use_recurrent=True,
@@ -280,6 +315,17 @@ class TestM3M4BeliefShield(unittest.TestCase):
         self.assertNotEqual(dyn_shd.tau0_by_region["front_near"], init_tau0["front_near"])
         for r_name in dyn_shd.region_masks:
             self.assertGreater(dyn_shd.tau0_by_region[r_name], dyn_shd.tau1_by_region[r_name])
+
+        # Verify conformal floors hold (>=0.14 / >=0.24) even under noisy low positive probabilities (0.05)
+        noisy_shd = PreSamplingShield(cfg_dyn)
+        for _ in range(10):
+            noisy_shd.record_episode(
+                np.full((20, 18), 0.05, dtype=np.float32),
+                np.ones((20, 18), dtype=np.float32),
+            )
+        noisy_shd.recalibrate(np.random.default_rng(2))
+        self.assertGreaterEqual(noisy_shd.tau1_by_region["front_near"], 0.14)
+        self.assertGreaterEqual(noisy_shd.tau0_by_region["front_near"], 0.24)
 
         # Checkpoint roundtrip preserves recalibrated tau0_by_region & recalib_count
         trainer = MAPPOTrainer(
@@ -368,12 +414,15 @@ class TestM3M4BeliefShield(unittest.TestCase):
         for t in range(8):
             bt = np.zeros((1, 18), dtype=np.float32)
             bt[0, t % 6] = 1.0
+            shd_m = np.ones((1, 7), dtype=bool)
+            if t % 2 == 0:
+                shd_m[0, 2] = False
             buf.add(
                 obs=rng.normal(0.0, 0.5, size=(1, 92)).astype(np.float32),
                 next_obs=np.zeros((1, 92), dtype=np.float32),
                 global_state=np.zeros(228, dtype=np.float32),
                 next_global_state=np.zeros(228, dtype=np.float32),
-                actions=np.array([t % 5], dtype=np.int64),
+                actions=np.array([t % 2], dtype=np.int64),
                 logprobs=np.array([-1.9], dtype=np.float32),
                 rewards=np.array([float(t) * 0.2], dtype=np.float32),
                 costs=np.array([0.25], dtype=np.float32),
@@ -384,9 +433,9 @@ class TestM3M4BeliefShield(unittest.TestCase):
                 pre_step_active=np.array([True]),
                 trunc_bootstrap_values=np.array([0.0], dtype=np.float32),
                 env_action_mask=np.ones((1, 7), dtype=bool),
-                shield_mask=np.ones((1, 7), dtype=bool),
-                effective_mask=np.ones((1, 7), dtype=bool),
-                shield_intervened=np.array([False]),
+                shield_mask=shd_m,
+                effective_mask=shd_m,
+                shield_intervened=np.array([t % 2 == 0]),
                 rnn_states=np.zeros((1, 128), dtype=np.float32),
                 episode_id=1,
                 step_id=t,
@@ -403,6 +452,13 @@ class TestM3M4BeliefShield(unittest.TestCase):
         self.assertAlmostEqual(float(belief_grp[0]["lr"]), 5e-4, places=6)
         self.assertLess(stats["epochs_ran"], 6.0)
         self.assertGreater(stats["belief_loss"], 0.0)
+        self.assertGreaterEqual(stats["shield_imitation_loss"], 0.0)
+        self.assertTrue(
+            all(
+                p.grad is not None and bool(torch.isfinite(p.grad).all().item())
+                for p in trainer.policy.actor_head.parameters()
+            )
+        )
         self.assertGreaterEqual(stats["cost_value_loss"], 0.0)
         self.assertGreater(stats["lagrangian_lambda"], 0.0)
 

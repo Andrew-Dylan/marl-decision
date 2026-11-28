@@ -32,14 +32,15 @@ class AlgoConfig:
     shield_hard_ttc_threshold: float = 1.8
     shield_min_headway_m: float = 4.0
     shield_conformal_alpha: float = 0.10
-    shield_default_tau0: float = 0.25
-    shield_default_tau1: float = 0.10
+    shield_default_tau0: float = 0.32
+    shield_default_tau1: float = 0.16
     shield_creep_speed_mps: float = 4.5
     shield_calib_warmup_updates: int = 15
     shield_recalib_interval_updates: int = 5
     shield_calib_window_episodes: int = 40
-    shield_min_calib_episodes: int = 6
+    shield_min_calib_episodes: int = 20
     shield_static_calib: bool = False
+    shield_imitation_coef: float = 0.05
     use_lagrangian: bool = False
 
     # Cost & Lagrangian hyperparameters (costs logged in M1+M2 without gradient updates)
@@ -127,16 +128,17 @@ class AlgoConfig:
             shield_hard_ttc_threshold=float(cfg.get("shield_hard_ttc_threshold", 1.8)),
             shield_min_headway_m=float(cfg.get("shield_min_headway_m", 4.0)),
             shield_conformal_alpha=float(cfg.get("shield_conformal_alpha", 0.10)),
-            shield_default_tau0=float(cfg.get("shield_default_tau0", 0.25)),
-            shield_default_tau1=float(cfg.get("shield_default_tau1", 0.10)),
+            shield_default_tau0=float(cfg.get("shield_default_tau0", 0.32)),
+            shield_default_tau1=float(cfg.get("shield_default_tau1", 0.16)),
             shield_creep_speed_mps=float(cfg.get("shield_creep_speed_mps", 4.5)),
             shield_calib_warmup_updates=int(cfg.get("shield_calib_warmup_updates", 15)),
             shield_recalib_interval_updates=int(
                 cfg.get("shield_recalib_interval_updates", 5)
             ),
             shield_calib_window_episodes=int(cfg.get("shield_calib_window_episodes", 40)),
-            shield_min_calib_episodes=int(cfg.get("shield_min_calib_episodes", 6)),
+            shield_min_calib_episodes=int(cfg.get("shield_min_calib_episodes", 20)),
             shield_static_calib=bool(cfg.get("shield_static_calib", False)),
+            shield_imitation_coef=float(cfg.get("shield_imitation_coef", 0.05)),
             use_lagrangian=bool(cfg.get("use_lagrangian", False)),
             cost_limit=float(cfg.get("cost_limit", 0.05)),
             lagrangian_lr=float(cfg.get("lagrangian_lr", 1e-2)),

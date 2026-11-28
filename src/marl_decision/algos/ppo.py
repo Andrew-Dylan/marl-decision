@@ -21,9 +21,26 @@ from marl_decision.algos.config import (
     SCHEMA_VERSION,
     AlgoConfig,
 )
-from marl_decision.algos.networks import ActorCriticPolicy
+from marl_decision.algos.networks import ActorCriticPolicy, ensure_feasible_mask_torch
 from marl_decision.algos.shield import LagrangianMultiplier, PreSamplingShield
 from marl_decision.algos.stubs import ensure_feasible_mask_np
+
+
+def _compute_shield_imitation_loss(
+    env_masked_logits: torch.Tensor,
+    eff_masks: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Distill the shield's safe subset back into raw actor logits (-log P_raw(a in eff_mask))."""
+    safe_m = ensure_feasible_mask_torch(eff_masks)
+    safe_only = env_masked_logits.masked_fill(~safe_m, -1e9)
+    nll = (
+        torch.logsumexp(env_masked_logits, dim=-1) - torch.logsumexp(safe_only, dim=-1)
+    ).clamp_min(0.0)
+    if valid_mask is not None:
+        vf = valid_mask.float()
+        return (nll * vf).sum() / vf.sum().clamp_min(1.0)
+    return nll.mean()
 
 
 def _validate_ckpt_schema(ckpt_schema: str, algo_cfg: AlgoConfig) -> str:
@@ -847,6 +864,7 @@ class MAPPOTrainer:
                 "mean_step_reward": 0.0,
                 "mean_step_cost": float(np.mean(buf.costs[:t_len])) if t_len else 0.0,
                 "shield_intervention_rate": 0.0,
+                "shield_imitation_loss": 0.0,
                 "lr": cur_lr,
                 "epochs_ran": 0.0,
                 "lagrangian_lambda": float(self.lagrangian.value),
@@ -854,8 +872,8 @@ class MAPPOTrainer:
                 "shield_tau0_front_near": float(self.shield.tau0_by_region.get("front_near", 0.0)),
             }
 
-        pg_losses, vf_losses, cvf_losses, bel_losses, entropies, kls, clip_fracs, g_norms = (
-            [], [], [], [], [], [], [], []
+        pg_losses, vf_losses, cvf_losses, bel_losses, shd_imit_losses, entropies, kls, clip_fracs, g_norms = (
+            [], [], [], [], [], [], [], [], []
         )
         epochs_ran = 0
 
@@ -869,13 +887,15 @@ class MAPPOTrainer:
                     rng=self.rng,
                     device=self.device,
                 ):
-                    logits_seq, _, b_logits_seq = self.policy.forward_actor_seq(
+                    logits_seq, _, b_logits_seq, env_logits_seq = self.policy.forward_actor_seq(
                         mb["obs"],
                         mb["init_rnn"],
                         eff_mask_seq=mb["eff_masks"],
+                        env_mask_seq=mb.get("env_masks"),
                         burn_in_obs=mb["burn_in_obs"],
                         burn_in_valid=mb["burn_in_valid"],
                         return_belief=True,
+                        return_raw_logits=True,
                     )
                     dist = Categorical(logits=logits_seq)
                     new_logp = dist.log_prob(mb["actions"])
@@ -922,6 +942,15 @@ class MAPPOTrainer:
                         + self.config.value_coef * vf_loss
                         - self.config.entropy_coef * ent_loss
                     )
+
+                    if self.config.use_shield and self.config.shield_imitation_coef > 0.0:
+                        shd_loss = _compute_shield_imitation_loss(
+                            env_logits_seq,
+                            mb["eff_masks"],
+                            valid_mask=mb["valid_mask"],
+                        )
+                        loss = loss + self.config.shield_imitation_coef * shd_loss
+                        shd_imit_losses.append(float(shd_loss.item()))
 
                     if self.config.use_belief and b_logits_seq is not None:
                         b_loss = compute_masked_belief_loss(
@@ -990,7 +1019,8 @@ class MAPPOTrainer:
                 ):
                     logits, _, _, _, aux = self.policy.forward_actor_step(
                         mb.obs,
-                        env_mask=mb.eff_masks,
+                        env_mask=mb.env_masks if mb.env_masks is not None else mb.eff_masks,
+                        shield_mask=mb.eff_masks,
                         return_aux=True,
                     )
                     dist = Categorical(logits=logits)
@@ -1026,6 +1056,14 @@ class MAPPOTrainer:
                         + self.config.value_coef * vf_loss
                         - self.config.entropy_coef * entropy
                     )
+
+                    if self.config.use_shield and self.config.shield_imitation_coef > 0.0:
+                        shd_loss = _compute_shield_imitation_loss(
+                            aux["env_masked_logits"],
+                            mb.eff_masks,
+                        )
+                        loss = loss + self.config.shield_imitation_coef * shd_loss
+                        shd_imit_losses.append(float(shd_loss.item()))
 
                     b_logits = aux.get("belief_logits")
                     if self.config.use_belief and b_logits is not None:
@@ -1125,6 +1163,7 @@ class MAPPOTrainer:
             "shield_intervention_rate": float(
                 np.mean(buf.shield_intervened[:t_len][active_mask])
             ),
+            "shield_imitation_loss": float(np.mean(shd_imit_losses)) if shd_imit_losses else 0.0,
             "lr": cur_lr,
             "epochs_ran": float(epochs_ran),
             "lagrangian_lambda": float(self.lagrangian.value),
