@@ -8,7 +8,7 @@
       "control_mode": "idm",
       "cyclist_los_occlusion": true,
       "episodes": 100,
-      "elapsed_s": 53.11,
+      "elapsed_s": 54.8,
       "collision_ep_pct": 0.0,
       "total_collisions": {
         "mean": 0.0,
@@ -54,7 +54,7 @@
       "control_mode": "occluded_idm",
       "cyclist_los_occlusion": true,
       "episodes": 100,
-      "elapsed_s": 55.19,
+      "elapsed_s": 56.29,
       "collision_ep_pct": 0.0,
       "total_collisions": {
         "mean": 0.0,
@@ -100,7 +100,7 @@
       "control_mode": "idm",
       "cyclist_los_occlusion": true,
       "episodes": 100,
-      "elapsed_s": 122.58,
+      "elapsed_s": 122.23,
       "collision_ep_pct": 0.0,
       "total_collisions": {
         "mean": 0.0,
@@ -146,7 +146,7 @@
       "control_mode": "occluded_idm",
       "cyclist_los_occlusion": true,
       "episodes": 100,
-      "elapsed_s": 125.87,
+      "elapsed_s": 126.69,
       "collision_ep_pct": 1.0,
       "total_collisions": {
         "mean": 0.01,
@@ -192,7 +192,7 @@
       "control_mode": "idm",
       "cyclist_los_occlusion": true,
       "episodes": 100,
-      "elapsed_s": 226.61,
+      "elapsed_s": 228.43,
       "collision_ep_pct": 0.0,
       "total_collisions": {
         "mean": 0.0,
@@ -238,7 +238,7 @@
       "control_mode": "occluded_idm",
       "cyclist_los_occlusion": true,
       "episodes": 100,
-      "elapsed_s": 230.93,
+      "elapsed_s": 235.79,
       "collision_ep_pct": 5.0,
       "total_collisions": {
         "mean": 0.05,
@@ -286,7 +286,7 @@
       "control_mode": "idm",
       "cyclist_los_occlusion": true,
       "episodes": 20,
-      "elapsed_s": 43.6,
+      "elapsed_s": 45.2,
       "collision_ep_pct": 0.0,
       "total_collisions": {
         "mean": 0.0,
@@ -332,7 +332,7 @@
       "control_mode": "occluded_idm",
       "cyclist_los_occlusion": false,
       "episodes": 20,
-      "elapsed_s": 42.38,
+      "elapsed_s": 44.62,
       "collision_ep_pct": 0.0,
       "total_collisions": {
         "mean": 0.0,
@@ -378,7 +378,7 @@
       "control_mode": "rl",
       "cyclist_los_occlusion": true,
       "episodes": 30,
-      "elapsed_s": 71.3,
+      "elapsed_s": 75.8,
       "collision_ep_pct": 76.67,
       "total_collisions": {
         "mean": 1.1667,

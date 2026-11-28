@@ -19,7 +19,7 @@
         0,
         99
       ],
-      "elapsed_s": 55.22,
+      "elapsed_s": 56.31,
       "safety_and_efficiency": {
         "collision_ep_rate_pct": 0.0,
         "total_collisions": {
@@ -164,7 +164,7 @@
         0,
         99
       ],
-      "elapsed_s": 58.23,
+      "elapsed_s": 58.41,
       "safety_and_efficiency": {
         "collision_ep_rate_pct": 0.0,
         "total_collisions": {
@@ -309,7 +309,7 @@
         0,
         99
       ],
-      "elapsed_s": 65.31,
+      "elapsed_s": 64.23,
       "safety_and_efficiency": {
         "collision_ep_rate_pct": 57.0,
         "total_collisions": {
@@ -454,7 +454,7 @@
         0,
         99
       ],
-      "elapsed_s": 129.18,
+      "elapsed_s": 131.5,
       "safety_and_efficiency": {
         "collision_ep_rate_pct": 0.0,
         "total_collisions": {
@@ -599,7 +599,7 @@
         0,
         99
       ],
-      "elapsed_s": 134.16,
+      "elapsed_s": 137.06,
       "safety_and_efficiency": {
         "collision_ep_rate_pct": 1.0,
         "total_collisions": {
@@ -744,7 +744,7 @@
         0,
         99
       ],
-      "elapsed_s": 111.84,
+      "elapsed_s": 114.41,
       "safety_and_efficiency": {
         "collision_ep_rate_pct": 98.0,
         "total_collisions": {
@@ -889,7 +889,7 @@
         0,
         99
       ],
-      "elapsed_s": 250.97,
+      "elapsed_s": 260.45,
       "safety_and_efficiency": {
         "collision_ep_rate_pct": 0.0,
         "total_collisions": {
@@ -1039,7 +1039,7 @@
         0,
         99
       ],
-      "elapsed_s": 238.55,
+      "elapsed_s": 256.87,
       "safety_and_efficiency": {
         "collision_ep_rate_pct": 5.0,
         "total_collisions": {
@@ -1184,7 +1184,7 @@
         0,
         99
       ],
-      "elapsed_s": 166.8,
+      "elapsed_s": 177.76,
       "safety_and_efficiency": {
         "collision_ep_rate_pct": 100.0,
         "total_collisions": {
