@@ -7,7 +7,7 @@ use_action_mask: true
 use_recurrent: false
 use_entity_attn: false
 use_belief: false
-belief_dim: 24
+belief_dim: 18
 use_shield: false
 use_lagrangian: false
 

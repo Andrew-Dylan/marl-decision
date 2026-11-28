@@ -32,6 +32,7 @@ Track_1/map.xml
 # Local caches and scratch (OSM tiles, figure drafts)
 .cache/
 .tmp/
+.tmp.driveupload/
 
 # OS & IDE
 .DS_Store

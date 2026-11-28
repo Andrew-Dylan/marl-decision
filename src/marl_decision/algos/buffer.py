@@ -51,7 +51,7 @@ class RolloutBuffer:
         state_dim: int,
         num_actions: int,
         rnn_hidden_dim: int,
-        belief_dim: int = 24,
+        belief_dim: int = 18,
     ) -> None:
         self.rollout_steps = int(rollout_steps)
         self.num_agents = int(num_agents)

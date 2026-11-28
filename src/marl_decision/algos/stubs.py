@@ -65,7 +65,7 @@ def ensure_feasible_mask_torch(
 class BeliefModuleStub:
     """M3 interface stub: zero-overhead placeholder when ``use_belief=False``."""
 
-    def __init__(self, *, enabled: bool = False, belief_dim: int = 24) -> None:
+    def __init__(self, *, enabled: bool = False, belief_dim: int = 18) -> None:
         if int(belief_dim) not in (18, 24):
             raise ValueError(f"Unsupported belief_dim={belief_dim}; expected 18 or 24.")
         self.enabled = bool(enabled)

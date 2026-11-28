@@ -30,20 +30,20 @@
 
 目标：跑出新 `sidepath_aware` 路线池口径的非 RL 基准数据，修好训练脚本断点续训问题，验证 M1/M2 基础 RL 能稳定收敛。
 
-- [ ] **1.1 运行 G1 遮挡暴露度审计（100 seeds × 3 档 × 3 策略）**
+- [x] **1.1 运行 G1 遮挡暴露度审计（100 seeds × 3 档 × 3 策略）**
   - 命令：`python -u scripts/audit_occlusion_exposure.py`
   - 产出：覆盖更新 `docs/audits/mdp_v2_exposure_audit.json` 与 `outputs/v2/audit_occlusion_exposure.json`
   - 验收：G1 门控全绿，确认 92 维观测槽位不漏掉关键遮挡车。
-- [ ] **1.2 运行 Occluded-IDM 100 种子基线对比（Spike）**
+- [x] **1.2 运行 Occluded-IDM 100 种子基线对比（Spike）**
   - 命令：`python -u scripts/spike_occluded_idm.py --episodes 100`
   - 产出：更新 `outputs/v2/spike_occluded_idm.json`（及同步 `docs/audits/`）
   - 验收：拿到 `Oracle-IDM` 与 `Occluded-IDM` 在 Easy/Medium/Hard 的碰撞率、通行率、盲区步数基准。
-- [ ] **1.3 运行 G2 盲区信念可行性实验（`24d` vs `18d`）**
+- [x] **1.3 运行 G2 盲区信念可行性实验（`24d` vs `18d`）**
   - 命令：`python -u scripts/pilot_belief_g2.py --epochs 10 --batch-size 1024 --lr 0.002 --threads 1`（i7/Colab GPU）或 `--threads 4`（Mac）
   - 产出：覆盖更新 `docs/audits/mdp_v2_belief_pilot_g2.json`
-  - 验收：对比 `MLP` / `GRU` / `GRU-EntityAttn` / `GRU-NoBelief` 的 PR-AUC、Brier、区域 ECE 与 Mondrian 覆盖率，**最终拍板 M3 采用 `24d` 还是 `18d`**。
-- [ ] **1.4 提交刷新的 M0 审计 JSON**
-  - `git add docs/audits/ && git commit -m "chore: record calibrated 100-seed G1/G2/spike audits"`
+  - 验收：对比 `MLP` / `GRU` / `GRU-EntityAttn` / `GRU-NoBelief` 的 PR-AUC、Brier、区域 ECE 与 Mondrian 覆盖率，**最终拍板 M3 采用 `18d`（G2 通过，Mondrian y=1 覆盖 0.92）**。
+- [x] **1.4 提交刷新的 M0 审计 JSON**
+  - `git add docs/audits/ && git commit -m "chore: record calibrated 100-seed G1/G2/spike audits"`（已提交 `935d9b7`）
 - [ ] **1.5 修复 `scripts/train.py` 断点续训与迁移学习逻辑**
   - 拆开 `--resume`（断线续训，从已有 `best_model.pt` 恢复 `best_eval_score`，不覆盖更优权重）与 `--init-weights`（加载权重但重置 `total_env_steps = 0`，用于 Easy → Medium/Hard 课程微调）。
 - [ ] **1.6 跑通 1-seed RL Smoke 曲线**

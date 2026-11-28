@@ -27,7 +27,7 @@ POLAR_DISTANCE_EDGES_M: tuple[float, float, float, float] = (0.0, 15.0, 35.0, 60
 POLAR_RADIAL_RINGS: int = len(POLAR_DISTANCE_EDGES_M) - 1
 POLAR_BELIEF_DIM_24: int = POLAR_ANGULAR_SECTORS_24 * POLAR_RADIAL_RINGS  # 24
 POLAR_BELIEF_DIM_18: int = len(POLAR_ACTIONABLE_SECTORS_18) * POLAR_RADIAL_RINGS  # 18
-POLAR_BELIEF_DIM: int = POLAR_BELIEF_DIM_24
+POLAR_BELIEF_DIM: int = POLAR_BELIEF_DIM_18
 
 
 @dataclass(frozen=True)
@@ -403,7 +403,7 @@ def polar_bin_index(
     rel_lat: float,
     *,
     perception_range: float = 60.0,
-    grid_dim: int = POLAR_BELIEF_DIM_24,
+    grid_dim: int = POLAR_BELIEF_DIM,
 ) -> int | None:
     """Map ego-centric ``(rel_long, rel_lat)`` into ``[0, grid_dim)`` for ``24`` or ``18`` grid."""
     sr = polar_sector_and_ring(rel_long, rel_lat, perception_range=perception_range)
@@ -420,7 +420,7 @@ def polar_bin_index(
     raise ValueError(f"Unsupported grid_dim={grid_dim}; expected 24 or 18.")
 
 
-def get_polar_region_masks(grid_dim: int = POLAR_BELIEF_DIM_24) -> dict[str, np.ndarray]:
+def get_polar_region_masks(grid_dim: int = POLAR_BELIEF_DIM) -> dict[str, np.ndarray]:
     """Return disjoint boolean region masks partitioning the ``24`` or ``18`` polar belief grid.
 
     Regions:
@@ -475,7 +475,7 @@ def compute_polar_hidden_belief_target(
     cyclist_vclass: str = "bicycle",
     min_vis_ratio: float = DEFAULT_LOS_MIN_VIS_RATIO,
     num_rays: int = DEFAULT_LOS_NUM_RAYS,
-    grid_dim: int = POLAR_BELIEF_DIM_24,
+    grid_dim: int = POLAR_BELIEF_DIM,
     prepared_occluders: tuple[PreparedOccluder, ...] | None = None,
 ) -> np.ndarray:
     """Build ``24``- or ``18``-dim binary indicator of currently occluded cyclists per ego-polar cell."""

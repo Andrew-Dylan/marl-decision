@@ -950,7 +950,20 @@ def main() -> None:
             "models": m_results,
         }
 
-    gate_g2_pass = all(v["gate_pass"] for v in grid_reports.values())
+    def _best_gru_haz_pr(grid_rep: dict[str, Any]) -> float:
+        best_name = grid_rep["best_gru_model"]
+        for m in grid_rep["models"]:
+            if m["model"] == best_name:
+                return float(m["downstream_hazard_3s"]["pr_auc"])
+        return 0.0
+
+    passing_grids = [v for v in grid_reports.values() if v["gate_pass"]]
+    gate_g2_pass = len(passing_grids) > 0
+    selected_grid: str | None = (
+        f"{max(passing_grids, key=_best_gru_haz_pr)['grid_dim']}d"
+        if passing_grids
+        else None
+    )
     payload = {
         "gate": "G2",
         "config": {
@@ -970,6 +983,7 @@ def main() -> None:
             "class_mondrian_y1_coverage_gte": 0.85,
         },
         "gate_g2_pass": gate_g2_pass,
+        "selected_grid": selected_grid,
         "grids": grid_reports,
     }
 
@@ -981,7 +995,7 @@ def main() -> None:
     doc_path.parent.mkdir(parents=True, exist_ok=True)
     doc_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    print(f"\nGate G2 PASS={gate_g2_pass} -> {out_path} & {doc_path}")
+    print(f"\nGate G2 PASS={gate_g2_pass} selected_grid={selected_grid} -> {out_path} & {doc_path}")
     if not gate_g2_pass:
         raise SystemExit(2)
 

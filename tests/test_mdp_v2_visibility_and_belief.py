@@ -22,6 +22,7 @@ from marl_decision.envs.observation import (
     _clamp,
 )
 from marl_decision.envs.visibility import (
+    POLAR_BELIEF_DIM,
     POLAR_BELIEF_DIM_18,
     POLAR_BELIEF_DIM_24,
     compute_cyclist_visibility,
@@ -420,6 +421,11 @@ class TestMDPV2Spec(unittest.TestCase):
         self.assertEqual(float(b24[12]), 1.0)
         self.assertEqual(float(b18.sum()), 1.0)  # only front actionable bin (6) kept in 18d
         self.assertEqual(float(b18[6]), 1.0)
+
+        # Default polar dimension must match Gate G2 selected 18d grid
+        self.assertEqual(POLAR_BELIEF_DIM, 18)
+        self.assertEqual(get_polar_region_masks()["front_near"].shape, (18,))
+        self.assertEqual(compute_polar_hidden_belief_target(snap, "av_0").shape, (18,))
 
     def test_prepared_visibility_matches_independent_reference(self) -> None:
         rng = np.random.default_rng(17)

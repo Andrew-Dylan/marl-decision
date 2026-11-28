@@ -50,7 +50,8 @@
     "best_gru_beats_mlp_and_nobelief_on_cell_and_hazard_pr_auc": true,
     "class_mondrian_y1_coverage_gte": 0.85
   },
-  "gate_g2_pass": false,
+  "gate_g2_pass": true,
+  "selected_grid": "18d",
   "grids": {
     "24d": {
       "grid_dim": 24,

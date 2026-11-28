@@ -22,7 +22,7 @@ class AlgoConfig:
     use_recurrent: bool = False
     use_entity_attn: bool = False
     use_belief: bool = False
-    belief_dim: int = 24
+    belief_dim: int = 18
     belief_loss_coef: float = 0.5
     use_shield: bool = False
     use_lagrangian: bool = False
@@ -96,7 +96,7 @@ class AlgoConfig:
             use_recurrent=bool(cfg.get("use_recurrent", False)),
             use_entity_attn=bool(cfg.get("use_entity_attn", False)),
             use_belief=bool(cfg.get("use_belief", False)),
-            belief_dim=int(cfg.get("belief_dim", 24)),
+            belief_dim=int(cfg.get("belief_dim", 18)),
             belief_loss_coef=float(cfg.get("belief_loss_coef", 0.5)),
             use_shield=bool(cfg.get("use_shield", False)),
             use_lagrangian=bool(cfg.get("use_lagrangian", False)),

@@ -22,6 +22,7 @@ from marl_decision.algos import (
     ensure_feasible_mask_np,
     ensure_feasible_mask_torch,
 )
+from marl_decision.algos.stubs import BeliefModuleStub
 from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
 from marl_decision.utils.config import load_config
 from scripts.run_baseline import evaluate_baseline
@@ -266,6 +267,10 @@ class TestRLAlgosM1M2(unittest.TestCase):
         self.assertTrue(bool(interv.all()))
 
     def test_m3_m4_stubs_and_safety_cost(self) -> None:
+        self.assertEqual(AlgoConfig().belief_dim, 18)
+        self.assertEqual(BeliefModuleStub().belief_dim, 18)
+        self.assertEqual(load_config(REPO_ROOT / "configs" / "algo" / "mappo.yaml")["belief_dim"], 18)
+        self.assertEqual(load_config(REPO_ROOT / "configs" / "algo" / "ippo.yaml")["belief_dim"], 18)
         self.assertAlmostEqual(
             compute_step_safety_cost({"collided": False, "reward_breakdown": {"min_ttc": 1.0}}),
             0.05,
