@@ -28,6 +28,7 @@
 
 ## 关联工程文档
 
+- CALM-27 会议 6 页论文推进 Todo List：[CALM27_TODOLIST.md](../CALM27_TODOLIST.md)
 - 架构与冻结契约：[ARCHITECTURE.md](../ARCHITECTURE.md)
 - 环境搭建与命令行实验手册：[EXPERIMENT_GUIDE.md](../EXPERIMENT_GUIDE.md)
 - GitHub 同步与 `i7-9750H + GTX 1660 Ti`（CUDA）运行指南：[GITHUB_AND_CUDA_RUN_GUIDE.md](../GITHUB_AND_CUDA_RUN_GUIDE.md)
