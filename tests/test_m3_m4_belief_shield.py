@@ -281,6 +281,38 @@ class TestM3M4BeliefShield(unittest.TestCase):
         self.assertTrue(bool(shd_sa[0] and shd_sa[1]))
         self.assertFalse(bool(shd_sa[2]))
 
+        # 2g. Contested junction speed cap (11 m/s -> yield_stop, 5 m/s -> keep allowed) & stationary zero-deadlock
+        obs_junc_fast = np.zeros((92,), dtype=np.float32)
+        obs_junc_fast[0] = 11.0 / 13.89
+        obs_junc_fast[4] = 12.0 / 60.0
+        obs_junc_fast[47] = 1.0
+        obs_junc_fast[48] = 10.0 / 60.0
+        obs_junc_fast[49] = -6.0 / 60.0
+        obs_junc_fast[50] = (6.0 * 0.4359 - 11.0) / 15.0
+        obs_junc_fast[51] = 5.4 / 15.0
+        obs_junc_fast[53] = 0.4359
+        obs_junc_fast[54] = 0.9
+        shd_jf, _, _ = shield.evaluate_masks(obs_junc_fast, env_mask)
+        self.assertFalse(bool(shd_jf[0] or shd_jf[1] or shd_jf[2] or shd_jf[3]))
+        self.assertTrue(bool(shd_jf[4]))
+
+        obs_junc_slow = obs_junc_fast.copy()
+        obs_junc_slow[0] = 5.0 / 13.89
+        obs_junc_slow[50] = (6.0 * 0.4359 - 5.0) / 15.0
+        shd_js, _, _ = shield.evaluate_masks(obs_junc_slow, env_mask)
+        self.assertTrue(bool(shd_js[0]))
+
+        obs_junc_stat = np.zeros((92,), dtype=np.float32)
+        obs_junc_stat[0] = 0.0
+        obs_junc_stat[5] = 1.0
+        obs_junc_stat[47] = 1.0
+        obs_junc_stat[48] = 2.0 / 60.0
+        obs_junc_stat[49] = 4.0 / 60.0
+        obs_junc_stat[53] = 0.0
+        obs_junc_stat[54] = 1.0
+        shd_jstat, _, _ = shield.evaluate_masks(obs_junc_stat, env_mask)
+        self.assertTrue(bool(shd_jstat[1]))
+
     def test_closed_loop_mondrian_recalibration_vs_static_calib(self) -> None:
         cfg_dyn = AlgoConfig(
             use_recurrent=True,

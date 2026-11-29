@@ -40,7 +40,7 @@ class AlgoConfig:
     shield_calib_window_episodes: int = 40
     shield_min_calib_episodes: int = 20
     shield_static_calib: bool = False
-    shield_imitation_coef: float = 0.05
+    shield_imitation_coef: float = 0.002
     use_lagrangian: bool = False
 
     # Cost & Lagrangian hyperparameters (costs logged in M1+M2 without gradient updates)
@@ -138,7 +138,7 @@ class AlgoConfig:
             shield_calib_window_episodes=int(cfg.get("shield_calib_window_episodes", 40)),
             shield_min_calib_episodes=int(cfg.get("shield_min_calib_episodes", 20)),
             shield_static_calib=bool(cfg.get("shield_static_calib", False)),
-            shield_imitation_coef=float(cfg.get("shield_imitation_coef", 0.05)),
+            shield_imitation_coef=float(cfg.get("shield_imitation_coef", 0.002)),
             use_lagrangian=bool(cfg.get("use_lagrangian", False)),
             cost_limit=float(cfg.get("cost_limit", 0.05)),
             lagrangian_lr=float(cfg.get("lagrangian_lr", 1e-2)),

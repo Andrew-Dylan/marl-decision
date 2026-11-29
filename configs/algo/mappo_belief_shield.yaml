@@ -21,11 +21,11 @@ shield_recalib_interval_updates: 5
 shield_calib_window_episodes: 40
 shield_min_calib_episodes: 20
 shield_static_calib: false
-shield_imitation_coef: 0.05
+shield_imitation_coef: 0.002
 
 use_lagrangian: true
-cost_limit: 0.0006
-lagrangian_lr: 4.0
+cost_limit: 0.0004
+lagrangian_lr: 6.0
 lambda_init: 0.0
 lambda_max: 3.0
 

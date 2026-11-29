@@ -272,42 +272,29 @@ class PreSamplingShield:
             in_junc = float(row[5]) > 0.5
             turn_l = (self.ego_dim >= 9) and (float(row[6]) > 0.5)
             turn_r = (self.ego_dim >= 9) and (float(row[8]) > 0.5)
+            near_junc = in_junc or (dist_junc <= 22.0)
+            has_junc_foe = False
+            has_tight_foe = False
 
-            ego_cur = VehicleState(
-                "ego",
-                0.0,
-                0.0,
-                speed=ego_speed,
-                angle_deg=0.0,
-                vx=0.0,
-                vy=ego_speed,
-                length=4.5,
-                width=1.8,
-            )
+            def _ego_heading_state(tag: str, spd: float, ang_deg: float) -> VehicleState:
+                rad = math.radians(ang_deg)
+                return VehicleState(
+                    tag,
+                    0.0,
+                    0.0,
+                    speed=spd,
+                    angle_deg=ang_deg,
+                    vx=spd * math.sin(rad),
+                    vy=spd * math.cos(rad),
+                    length=4.5,
+                    width=1.8,
+                )
+
+            ego_cur = _ego_heading_state("ego", ego_speed, 0.0)
             v_surge = min(self.max_speed, max(ego_speed + 1.6, 1.2))
-            ego_surge = VehicleState(
-                "ego_s",
-                0.0,
-                0.0,
-                speed=v_surge,
-                angle_deg=0.0,
-                vx=0.0,
-                vy=v_surge,
-                length=4.5,
-                width=1.8,
-            )
+            ego_surge = _ego_heading_state("ego_s", v_surge, 0.0)
             v_strong = min(self.max_speed, max(ego_speed + 2.6, 2.2))
-            ego_strong = VehicleState(
-                "ego_sa",
-                0.0,
-                0.0,
-                speed=v_strong,
-                angle_deg=0.0,
-                vx=0.0,
-                vy=v_strong,
-                length=4.5,
-                width=1.8,
-            )
+            ego_strong = _ego_heading_state("ego_sa", v_strong, 0.0)
 
             # Speed-aware stopping thresholds: keep moderate-speed behavior aligned with
             # (hard_ttc_threshold, +0.5s) while extending braking runway at higher speeds.
@@ -356,11 +343,18 @@ class PreSamplingShield:
                 )
                 vx_c = -c_dvlat
                 vy_c = ego_speed + c_dvlong
+                c_dist = math.hypot(c_long, c_lat)
+                c_spd = math.hypot(vx_c, vy_c)
+                if near_junc and c_long > -1.0 and c_dist <= 24.0 and abs(c_lat) <= 14.0:
+                    has_junc_foe = True
+                    if c_dist <= 14.0:
+                        has_tight_foe = True
+
                 cyc_vs = VehicleState(
                     "cyc",
                     -c_lat,
                     c_long,
-                    speed=math.hypot(vx_c, vy_c),
+                    speed=c_spd,
                     angle_deg=c_ang,
                     vx=vx_c,
                     vy=vy_c,
@@ -386,10 +380,10 @@ class PreSamplingShield:
                 if (
                     standstill_blocked
                     or ttc_c < t_warn
-                    or (c_long > -1.0 and math.hypot(c_long, c_lat) < 22.0 and ttc_s < 2.6)
+                    or (c_long > -1.0 and c_dist < 22.0 and ttc_s < 2.6)
                 ):
                     self._block(vis_mask[i], act_accel)
-                elif c_long > -1.0 and math.hypot(c_long, c_lat) < 28.0 and ttc_sa < 3.2:
+                elif c_long > -1.0 and c_dist < 28.0 and ttc_sa < 3.2:
                     self._block(vis_mask[i], (self.ACT_STRONG_ACCEL,))
                 if ego_speed > 0.02 and (standstill_blocked or ttc_c < t_mod):
                     self._block(vis_mask[i], act_mod)
@@ -400,6 +394,24 @@ class PreSamplingShield:
                         self._block(vis_mask[i], (self.ACT_LANE_LEFT,))
                     if -4.5 <= c_lat <= -1.0:
                         self._block(vis_mask[i], (self.ACT_LANE_RIGHT,))
+                if (
+                    in_junc
+                    and c_long > -0.5
+                    and c_dist <= 15.0
+                    and (ego_speed > 2.5 or c_spd > 0.8)
+                    and ego_speed > 1.5
+                ):
+                    for ang in (-22.0, 22.0):
+                        tc = compute_obb_ttc(
+                            _ego_heading_state("ec", ego_speed, ang),
+                            cyc_vs,
+                            margin=0.45,
+                            horizon=self.ttc_horizon,
+                        )
+                        if tc < t_hard:
+                            self._block(vis_mask[i], act_hard)
+                        elif tc < t_mod:
+                            self._block(vis_mask[i], act_mod)
 
             # Layer 1b: Visible motorized vehicles (exact OBB distance/TTC + occluder proxy)
             has_occluder_35m = False
@@ -433,11 +445,27 @@ class PreSamplingShield:
 
                 vx_o = -v_dvlat
                 vy_o = ego_speed + v_dvlong
+                v_spd = math.hypot(vx_o, vy_o)
+                is_pure_opp = (cos_dt < -0.94) and (abs(sin_dt) < 0.12) and (abs(v_lat) > 2.5)
+                if (
+                    near_junc
+                    and not (v_long < -1.5 and abs(v_lat) < 2.2 and cos_dt > 0.7)
+                    and v_long > -1.0
+                    and v_dist <= 26.0
+                    and not is_pure_opp
+                ):
+                    if (abs(sin_dt) > 0.18 and v_spd > 0.5) or (
+                        cos_dt < -0.5 and abs(v_lat) <= 10.0 and v_spd > 1.0
+                    ):
+                        has_junc_foe = True
+                        if v_dist <= 16.0:
+                            has_tight_foe = True
+
                 veh_vs = VehicleState(
                     "veh",
                     -v_lat,
                     v_long,
-                    speed=math.hypot(vx_o, vy_o),
+                    speed=v_spd,
                     angle_deg=v_ang,
                     vx=vx_o,
                     vy=vy_o,
@@ -499,57 +527,32 @@ class PreSamplingShield:
                     )
                     if (in_junc or dist_junc <= 10.0) and (turn_l or turn_r):
                         ang_turn = -22.0 if turn_l else 22.0
-                        rad_t = math.radians(ang_turn)
-                        ego_turn = VehicleState(
-                            "ego_t",
-                            0.0,
-                            0.0,
-                            speed=v_surge,
-                            angle_deg=ang_turn,
-                            vx=v_surge * math.sin(rad_t),
-                            vy=v_surge * math.cos(rad_t),
-                            length=4.5,
-                            width=1.8,
-                        )
                         ttc_srg = min(
                             ttc_srg,
                             compute_obb_ttc(
-                                ego_turn, veh_vs, margin=0.35, horizon=self.ttc_horizon
+                                _ego_heading_state("ego_t", v_surge, ang_turn),
+                                veh_vs,
+                                margin=0.35,
+                                horizon=self.ttc_horizon,
                             ),
-                        )
-                        ego_tsa = VehicleState(
-                            "ego_tsa",
-                            0.0,
-                            0.0,
-                            speed=v_strong,
-                            angle_deg=ang_turn,
-                            vx=v_strong * math.sin(rad_t),
-                            vy=v_strong * math.cos(rad_t),
-                            length=4.5,
-                            width=1.8,
                         )
                         ttc_sa_v = min(
                             ttc_sa_v,
                             compute_obb_ttc(
-                                ego_tsa, veh_vs, margin=0.35, horizon=self.ttc_horizon
+                                _ego_heading_state("ego_tsa", v_strong, ang_turn),
+                                veh_vs,
+                                margin=0.35,
+                                horizon=self.ttc_horizon,
                             ),
                         )
                         if ego_speed > 0.2:
-                            ego_tcur = VehicleState(
-                                "ego_tc",
-                                0.0,
-                                0.0,
-                                speed=ego_speed,
-                                angle_deg=ang_turn,
-                                vx=ego_speed * math.sin(rad_t),
-                                vy=ego_speed * math.cos(rad_t),
-                                length=4.5,
-                                width=1.8,
-                            )
                             ttc_cur = min(
                                 ttc_cur,
                                 compute_obb_ttc(
-                                    ego_tcur, veh_vs, margin=0.35, horizon=self.ttc_horizon
+                                    _ego_heading_state("ego_tc", ego_speed, ang_turn),
+                                    veh_vs,
+                                    margin=0.35,
+                                    horizon=self.ttc_horizon,
                                 ),
                             )
 
@@ -568,6 +571,65 @@ class PreSamplingShield:
                         (blocking_ahead and d_obb < 1.8) or ttc_cur < t_hard
                     ):
                         self._block(vis_mask[i], act_hard)
+
+                if in_junc and v_long > -0.5 and v_dist <= 20.0 and not is_pure_opp:
+                    closing = (v_long * v_dvlong + v_lat * v_dvlat) < -0.3
+                    if (
+                        v_long > 1.5
+                        and abs(v_lat) < 2.8
+                        and abs(sin_dt) > 0.22
+                        and d_obb < 3.4
+                        and (closing or d_obb < 2.0)
+                    ):
+                        self._block(vis_mask[i], act_accel)
+                        if ego_speed > 0.02:
+                            self._block(vis_mask[i], act_mod)
+                        if ego_speed > 0.35 and d_obb < 2.4:
+                            self._block(vis_mask[i], act_hard)
+
+                    if (abs(sin_dt) > 0.15 or (cos_dt < -0.5 and abs(v_lat) < 4.5)) and (
+                        ego_speed > 2.5 or v_spd > 1.0
+                    ):
+                        for ang in (-20.0, 20.0):
+                            if ego_speed > 2.5:
+                                t_es = compute_obb_ttc(
+                                    _ego_heading_state("es", v_surge, ang),
+                                    veh_vs,
+                                    margin=0.35,
+                                    horizon=self.ttc_horizon,
+                                )
+                                if t_es < 2.2:
+                                    self._block(vis_mask[i], act_accel)
+                            if ego_speed > 2.0:
+                                tc = compute_obb_ttc(
+                                    _ego_heading_state("ec", ego_speed, ang),
+                                    veh_vs,
+                                    margin=0.35,
+                                    horizon=self.ttc_horizon,
+                                )
+                                if tc < t_hard and ego_speed > 2.8:
+                                    self._block(vis_mask[i], act_hard)
+                                elif tc < t_mod and ego_speed > 2.2:
+                                    self._block(vis_mask[i], act_mod)
+                            elif v_spd > 1.5 and v_long > 1.0:
+                                t_es = compute_obb_ttc(
+                                    _ego_heading_state("es", v_surge, ang),
+                                    veh_vs,
+                                    margin=0.35,
+                                    horizon=self.ttc_horizon,
+                                )
+                                if t_es < 1.8:
+                                    self._block(vis_mask[i], act_accel)
+
+            # Smooth junction-entry speed cap when turning or actively contested
+            if near_junc and (turn_l or turn_r or has_junc_foe):
+                v_cap = 5.5 if (turn_l or turn_r or has_tight_foe) else 7.0
+                if ego_speed > v_cap - 0.3:
+                    self._block(vis_mask[i], act_accel)
+                if ego_speed > v_cap + 1.2:
+                    self._block(vis_mask[i], act_mod)
+                if ego_speed > v_cap + 2.6:
+                    self._block(vis_mask[i], act_hard)
 
             # Layer 2: Occlusion conformal belief gate (turn-aware for lateral blind spots)
             if bel_2d is not None and (in_junc or dist_junc <= 28.0) and has_occluder_35m:
