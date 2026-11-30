@@ -1,0 +1,369 @@
+"""Static SUMO ``.net.xml`` multi-junction motorized right-of-way (RoW) table.
+
+Parses SUMO's native ``<junction><request index="..." response="..." foes="..."/>``
+tables once at environment initialization so the low-level motorized controller can:
+
+1. Look ahead across 0.2m–2.2m cycleway micro-junctions (where TraCI's
+   ``getJunctionFoes`` stops early) into the main unsignalized priority junction.
+2. Map each connection's ``via`` lane using ``intLanes.index(via_lane_id)`` (never
+   relying on numeric suffixes like ``_16_0``) and decode SUMO's LSB-0 bitstrings
+   (``response[N - 1 - k]`` / ``foes[N - 1 - k]``).
+3. Detect short connector edges (``edge_len < max(veh.length, 6.0)``) whose upstream
+   node is a conflict junction so vehicles with ``lane_pos < veh.length`` (whose rear
+   overhangs the upstream junction box, e.g. ``29278782`` / ``-29278782``) are treated
+   as occupying the junction box.
+
+Strictly map-static and vehicle-class-agnostic: callers MUST filter out cyclists
+(``other.vclass == cyclist_vclass``) before querying foes so cyclists retain zero
+privileged handling in the environment controller.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+from marl_decision.envs.observation import VehicleState
+
+
+@dataclass(frozen=True)
+class StaticJunctionLink:
+    """One internal link (one ``intLanes`` entry / ``<request>`` row) of a junction."""
+
+    junction_id: str
+    junction_type: str
+    link_index: int
+    via_lane: str
+    all_via_lanes: frozenset[str]
+    from_edge: str
+    from_lane: int
+    to_edge: str
+    resp_indices: frozenset[int]
+    foe_indices: frozenset[int]
+
+
+@dataclass
+class StaticJunctionRowTable:
+    """Precomputed static junction RoW & short-edge overhang table for a SUMO net."""
+
+    junction_links: dict[str, tuple[StaticJunctionLink, ...]]
+    junction_types: dict[str, str]
+    via_to_link: dict[str, tuple[str, int]]
+    conn_lane_to_link: dict[tuple[str, int, str], tuple[str, int]]
+    conn_edge_to_links: dict[tuple[str, str], tuple[tuple[str, int], ...]]
+    internal_lane_to_to_edge: dict[str, str]
+    all_conn_via_lengths: dict[tuple[str, str], float]
+    edge_lengths: dict[str, float]
+    lane_lengths: dict[str, float]
+    edge_from_node: dict[str, str]
+    conflict_junctions: frozenset[str]
+
+    def get_link_by_via(self, via_lane_id: str) -> StaticJunctionLink | None:
+        """Return the ``StaticJunctionLink`` for a junction ``via`` lane ID, if any."""
+        hit = self.via_to_link.get(via_lane_id)
+        if hit is None:
+            return None
+        jid, lidx = hit
+        return self.junction_links[jid][lidx]
+
+    def is_tail_in_upstream_junction(self, veh: VehicleState) -> bool:
+        """Return True iff ``veh`` sits on a short connector edge whose tail overhangs an upstream conflict junction.
+
+        Requires all three guards so normal long-edge starts are never flagged:
+        1. ``edge_length < max(veh.length, 6.0)`` (e.g. 0.2m median stubs ``29278782`` / ``-29278782``).
+        2. ``veh.lane_pos < veh.length`` (rear bumper still physically inside upstream junction).
+        3. Upstream node of ``veh.road_id`` is a conflict junction in ``self.conflict_junctions``.
+        """
+        if veh.is_in_junction or not veh.road_id:
+            return False
+        edge_len = float(self.edge_lengths.get(veh.road_id, float(veh.lane_length)))
+        veh_len = max(0.0, float(veh.length))
+        if edge_len >= max(veh_len, 6.0):
+            return False
+        if float(veh.lane_pos) >= veh_len:
+            return False
+        up_node = self.edge_from_node.get(veh.road_id, "")
+        return up_node in self.conflict_junctions
+
+    def _lookup_edge_pair_link(
+        self, from_edge: str, lane_index: int, to_edge: str
+    ) -> tuple[str, int] | None:
+        exact = self.conn_lane_to_link.get((from_edge, int(lane_index), to_edge))
+        if exact is not None:
+            return exact
+        candidates = self.conn_edge_to_links.get((from_edge, to_edge))
+        if not candidates:
+            return None
+        # Pick the candidate whose from_lane is closest to lane_index
+        best = candidates[0]
+        best_diff = abs(self.junction_links[best[0]][best[1]].from_lane - int(lane_index))
+        for cand in candidates[1:]:
+            diff = abs(self.junction_links[cand[0]][cand[1]].from_lane - int(lane_index))
+            if diff < best_diff:
+                best = cand
+                best_diff = diff
+        return best
+
+    def upcoming_links(
+        self,
+        veh: VehicleState,
+        *,
+        max_dist: float = 45.0,
+    ) -> list[tuple[str, int, float, bool]]:
+        """Return ``(junction_id, link_index, dist_to_entry, in_box)`` along ``veh.route``.
+
+        Walks past micro-junctions and short connector stubs up to ``max_dist`` meters so
+        both ego and approaching motorized foes resolve their exact upcoming conflict link
+        at main priority intersections (e.g. ``322634672`` past ``:9873830132``/``:9873830134``).
+        """
+        results: list[tuple[str, int, float, bool]] = []
+        seen_jids: set[str] = set()
+
+        # 1. If vehicle is currently on an internal junction lane, record it as in_box=True
+        if veh.is_in_junction and veh.lane_id:
+            cur_hit = self.via_to_link.get(veh.lane_id)
+            if cur_hit is not None:
+                results.append((cur_hit[0], cur_hit[1], 0.0, True))
+                seen_jids.add(cur_hit[0])
+
+        route = veh.route
+        if not route:
+            return results
+
+        n_route = len(route)
+        r_idx = max(0, min(int(veh.route_index), n_route - 1))
+        rem_on_lane = max(0.0, float(veh.lane_length) - float(veh.lane_pos))
+
+        if veh.is_in_junction:
+            # Locate the outgoing edge right after the current internal lane
+            next_edge = self.internal_lane_to_to_edge.get(veh.lane_id, "")
+            start_i: int | None = None
+            if next_edge:
+                for cand_i in range(max(0, r_idx), min(n_route, r_idx + 4)):
+                    if route[cand_i] == next_edge:
+                        start_i = cand_i
+                        break
+            if start_i is None:
+                start_i = r_idx + 1 if r_idx + 1 < n_route else n_route
+            if start_i >= n_route:
+                return results
+            dist = rem_on_lane + float(self.edge_lengths.get(route[start_i], 0.0))
+            cur_i = start_i
+            use_exact_lane = False
+        else:
+            cur_i = r_idx
+            if veh.road_id and route[cur_i] != veh.road_id:
+                for cand_i in range(max(0, r_idx - 1), min(n_route, r_idx + 3)):
+                    if route[cand_i] == veh.road_id:
+                        cur_i = cand_i
+                        break
+            dist = rem_on_lane
+            use_exact_lane = True
+
+        while cur_i + 1 < n_route and dist <= max_dist:
+            e_from = route[cur_i]
+            e_to = route[cur_i + 1]
+            lane_idx = int(veh.lane_index) if use_exact_lane else 0
+            hit = self._lookup_edge_pair_link(e_from, lane_idx, e_to)
+            if hit is not None:
+                jid, lidx = hit
+                if jid not in seen_jids:
+                    results.append((jid, lidx, float(dist), False))
+                    seen_jids.add(jid)
+                via_lane = self.junction_links[jid][lidx].via_lane
+                dist += float(self.lane_lengths.get(via_lane, 0.0))
+            else:
+                dist += float(self.all_conn_via_lengths.get((e_from, e_to), 0.0))
+            dist += float(self.edge_lengths.get(e_to, 0.0))
+            cur_i += 1
+            use_exact_lane = False
+
+        return results
+
+
+def _decode_sumo_bitstring(bits: str, num_links: int) -> frozenset[int]:
+    """Decode SUMO ``<request>`` LSB-0 bitstring (index 0 is the rightmost char)."""
+    n = min(len(bits), int(num_links))
+    return frozenset(k for k in range(n) if bits[len(bits) - 1 - k] == "1")
+
+
+def build_static_junction_row_table(net_path: str | Path) -> StaticJunctionRowTable:
+    """Parse a SUMO ``.net.xml`` file into a :class:`StaticJunctionRowTable`."""
+    tree = ET.parse(str(net_path))
+    root = tree.getroot()
+
+    edge_lengths: dict[str, float] = {}
+    lane_lengths: dict[str, float] = {}
+    edge_from_node: dict[str, str] = {}
+
+    for edge_el in root.findall("edge"):
+        eid = str(edge_el.attrib.get("id", ""))
+        if not eid:
+            continue
+        is_internal = eid.startswith(":") or edge_el.attrib.get("function") == "internal"
+        first_len: float | None = None
+        for lane_el in edge_el.findall("lane"):
+            lid = str(lane_el.attrib.get("id", ""))
+            try:
+                llen = max(0.0, float(lane_el.attrib.get("length", "0.0")))
+            except ValueError:
+                llen = 0.0
+            if lid:
+                lane_lengths[lid] = llen
+            if first_len is None:
+                first_len = llen
+        if not is_internal:
+            edge_lengths[eid] = first_len if first_len is not None else 0.0
+            from_node = str(edge_el.attrib.get("from", ""))
+            if from_node:
+                edge_from_node[eid] = from_node
+
+    # Collect raw connections so we can map both 1-stage and 2-stage internal via lanes
+    raw_conns: list[tuple[str, int, str, str]] = []
+    internal_cont_via: dict[str, str] = {}  # internal_edge_id -> continuation via_lane_id
+    internal_lane_to_to_edge: dict[str, str] = {}
+    all_conn_via_lengths: dict[tuple[str, str], float] = {}
+
+    for conn_el in root.findall("connection"):
+        c_from = str(conn_el.attrib.get("from", ""))
+        c_to = str(conn_el.attrib.get("to", ""))
+        c_via = str(conn_el.attrib.get("via", ""))
+        try:
+            c_fl = int(conn_el.attrib.get("fromLane", "0"))
+        except ValueError:
+            c_fl = 0
+        if not c_from or not c_to:
+            continue
+        if c_via and not c_to.startswith(":"):
+            internal_lane_to_to_edge[c_via] = c_to
+        if c_from.startswith(":"):
+            if c_via:
+                internal_cont_via[c_from] = c_via
+            continue
+        raw_conns.append((c_from, c_fl, c_to, c_via))
+        if c_via:
+            v_len = float(lane_lengths.get(c_via, 0.0))
+            via_edge = c_via.rsplit("_", 1)[0]
+            cont = internal_cont_via.get(via_edge)
+            if cont:
+                v_len += float(lane_lengths.get(cont, 0.0))
+            all_conn_via_lengths.setdefault((c_from, c_to), v_len)
+
+    # Second pass in case internal continuation connections appeared after primary ones
+    for c_from, _c_fl, c_to, c_via in raw_conns:
+        if c_via:
+            via_edge = c_via.rsplit("_", 1)[0]
+            cont = internal_cont_via.get(via_edge)
+            if cont:
+                v_len = float(lane_lengths.get(c_via, 0.0)) + float(lane_lengths.get(cont, 0.0))
+                all_conn_via_lengths[(c_from, c_to)] = v_len
+                if cont in internal_lane_to_to_edge:
+                    internal_lane_to_to_edge[c_via] = internal_lane_to_to_edge[cont]
+
+    # Map final via_lane -> (from_edge, from_lane, to_edge, all_via_lanes)
+    via_meta: dict[str, tuple[str, int, str, set[str]]] = {}
+    for c_from, c_fl, c_to, c_via in raw_conns:
+        if not c_via:
+            continue
+        via_edge = c_via.rsplit("_", 1)[0]
+        cont = internal_cont_via.get(via_edge)
+        final_via = cont if cont else c_via
+        via_set = {c_via, final_via}
+        prev = via_meta.get(final_via)
+        if prev is None:
+            via_meta[final_via] = (c_from, c_fl, c_to, via_set)
+        else:
+            prev[3].update(via_set)
+
+    junction_links: dict[str, tuple[StaticJunctionLink, ...]] = {}
+    junction_types: dict[str, str] = {}
+    via_to_link: dict[str, tuple[str, int]] = {}
+    conn_lane_to_link: dict[tuple[str, int, str], tuple[str, int]] = {}
+    conn_edge_to_links_mut: dict[tuple[str, str], list[tuple[str, int]]] = {}
+    conflict_junctions: set[str] = set()
+
+    for j_el in root.findall("junction"):
+        jid = str(j_el.attrib.get("id", ""))
+        jtype = str(j_el.attrib.get("type", ""))
+        if not jid or jid.startswith(":"):
+            continue
+        int_lanes = [tok for tok in str(j_el.attrib.get("intLanes", "")).split() if tok]
+        reqs = j_el.findall("request")
+        if len(int_lanes) < 2 or len(reqs) != len(int_lanes):
+            continue
+
+        num_links = len(int_lanes)
+        req_by_idx: dict[int, ET.Element] = {}
+        for pos, req_el in enumerate(reqs):
+            try:
+                r_idx = int(req_el.attrib.get("index", str(pos)))
+            except ValueError:
+                r_idx = pos
+            req_by_idx[r_idx] = req_el
+
+        links_list: list[StaticJunctionLink] = []
+        has_conflict = False
+        for via_lane in int_lanes:
+            # Rule 1: ALWAYS index by intLanes.index(via_lane), never numeric lane suffix
+            link_idx = int_lanes.index(via_lane)
+            req_el = req_by_idx.get(link_idx, reqs[link_idx])
+            resp_set = _decode_sumo_bitstring(str(req_el.attrib.get("response", "")), num_links)
+            foe_set = _decode_sumo_bitstring(str(req_el.attrib.get("foes", "")), num_links)
+            if resp_set or foe_set:
+                has_conflict = True
+
+            meta = via_meta.get(via_lane)
+            if meta is not None:
+                c_from, c_fl, c_to, all_vias = meta
+            else:
+                c_from, c_fl, c_to, all_vias = "", 0, "", {via_lane}
+
+            link_obj = StaticJunctionLink(
+                junction_id=jid,
+                junction_type=jtype,
+                link_index=link_idx,
+                via_lane=via_lane,
+                all_via_lanes=frozenset(all_vias),
+                from_edge=c_from,
+                from_lane=c_fl,
+                to_edge=c_to,
+                resp_indices=resp_set,
+                foe_indices=foe_set,
+            )
+            links_list.append(link_obj)
+
+        if not has_conflict:
+            continue
+
+        junction_links[jid] = tuple(links_list)
+        junction_types[jid] = jtype
+        conflict_junctions.add(jid)
+
+        for link_obj in links_list:
+            for v_lane in link_obj.all_via_lanes:
+                via_to_link[v_lane] = (jid, link_obj.link_index)
+            if link_obj.from_edge and link_obj.to_edge:
+                conn_lane_to_link[(link_obj.from_edge, link_obj.from_lane, link_obj.to_edge)] = (
+                    jid,
+                    link_obj.link_index,
+                )
+                conn_edge_to_links_mut.setdefault((link_obj.from_edge, link_obj.to_edge), []).append(
+                    (jid, link_obj.link_index)
+                )
+
+    conn_edge_to_links = {k: tuple(v) for k, v in conn_edge_to_links_mut.items()}
+
+    return StaticJunctionRowTable(
+        junction_links=junction_links,
+        junction_types=junction_types,
+        via_to_link=via_to_link,
+        conn_lane_to_link=conn_lane_to_link,
+        conn_edge_to_links=conn_edge_to_links,
+        internal_lane_to_to_edge=internal_lane_to_to_edge,
+        all_conn_via_lengths=all_conn_via_lengths,
+        edge_lengths=edge_lengths,
+        lane_lengths=lane_lengths,
+        edge_from_node=edge_from_node,
+        conflict_junctions=frozenset(conflict_junctions),
+    )

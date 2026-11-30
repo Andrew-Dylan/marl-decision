@@ -21,17 +21,22 @@ shield_recalib_interval_updates: 5
 shield_calib_window_episodes: 40
 shield_min_calib_episodes: 20
 shield_static_calib: false
+shield_ordered_projection: true
 shield_imitation_coef: 0.002
+shield_motor_vehicle_gating: false
+shield_hysteresis_steps: 2
 
 use_lagrangian: true
-cost_limit: 0.0004
-lagrangian_lr: 6.0
+cost_limit: 0.14
+lagrangian_lr: 0.5
 lambda_init: 0.0
 lambda_max: 3.0
 
 lr_anneal: true
 target_kl: 0.025
 rollout_steps: 2048
-eval_interval_updates: 10
-eval_episodes: 20
+eval_interval_updates: 20
+eval_episodes: 100
+eval_seed: 1000
+eval_min_steps: 40960
 save_interval_updates: 10

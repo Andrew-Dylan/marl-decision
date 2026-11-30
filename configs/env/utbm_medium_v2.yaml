@@ -13,6 +13,10 @@ observation:
   los_min_vis_ratio: 0.30
   los_num_rays: 5
 
+action:
+  motorized_row_guard: true
+  smooth_accel_alpha: 0.55
+
 reward:
   w_collision: -180.0
   w_cyclist_collision: -300.0

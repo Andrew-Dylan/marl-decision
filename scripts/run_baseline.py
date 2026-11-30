@@ -8,10 +8,18 @@ import copy
 import json
 import math
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
 import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from marl_decision.algos.ppo import CheckpointPolicy
 from marl_decision.baselines.idm_policy import IDMPolicy
@@ -130,6 +138,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Max XAI frames exported to --export-xai-json (0 = unlimited).",
     )
     parser.add_argument(
+        "--shield-motor-gating",
+        type=str,
+        choices=("auto", "true", "false"),
+        default="auto",
+        help="Optional override for PreSamplingShield motor-vehicle longitudinal gating ('auto' uses checkpoint config).",
+    )
+    parser.add_argument(
         "--show-episodes",
         action="store_true",
         help="Print the full per-episode table instead of a compact single-line progress bar.",
@@ -167,12 +182,14 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
     def _stats(vals: Sequence[float]) -> dict[str, float | int | None]:
         arr = np.asarray(vals, dtype=np.float64)
         if arr.size == 0:
-            return {"mean": None, "std": None, "min": None, "max": None, "count": 0}
+            return {"mean": None, "std": None, "min": None, "max": None, "p50": None, "p95": None, "count": 0}
         return {
             "mean": float(np.mean(arr)),
             "std": float(np.std(arr)),
             "min": float(np.min(arr)),
             "max": float(np.max(arr)),
+            "p50": float(np.percentile(arr, 50)),
+            "p95": float(np.percentile(arr, 95)),
             "count": int(arr.size),
         }
 
@@ -226,31 +243,75 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
     shield_interv_rate = [
         100.0 * float(r.get("shield_intervention_rate", 0.0)) for r in episode_records
     ]
+    non_timeout_records = [r for r in episode_records if not r.get("av_timeout", False)]
+    non_timeout_av_pass = [
+        100.0 * float(r["av_passing_rate"]) for r in non_timeout_records
+    ]
+    av_in_junc_stop_time = [
+        float(r.get("av_in_junction_stop_time", 0.0)) for r in episode_records
+    ]
+    av_stopline_stop_time = [
+        float(r.get("av_stopline_stop_time", 0.0)) for r in episode_records
+    ]
+    pair_keys = (
+        "av_av",
+        "av_hdv",
+        "av_cyclist",
+        "hdv_hdv",
+        "hdv_cyclist",
+        "cyclist_cyclist",
+        "other",
+    )
+    collision_pair_totals: dict[str, int] = {k: 0 for k in pair_keys}
+    av_involved_coll_rate: list[float] = []
+    for r in episode_records:
+        pc = r.get("collision_pair_counts")
+        if isinstance(pc, dict):
+            for k in pair_keys:
+                collision_pair_totals[k] += int(pc.get(k, 0))
+            av_inv = int(pc.get("av_av", 0)) + int(pc.get("av_hdv", 0)) + int(pc.get("av_cyclist", 0))
+            av_involved_coll_rate.append(100.0 if av_inv > 0 else 0.0)
+        else:
+            av_involved_coll_rate.append(100.0 if r.get("collision_occurred", False) else 0.0)
+
+    max_drac_stats = _stats(max_drac)
+    if max_drac:
+        max_drac_stats["cap_share_pct"] = float(
+            100.0 * sum(1 for v in max_drac if v >= 19.99) / len(max_drac)
+        )
+    else:
+        max_drac_stats["cap_share_pct"] = None
 
     return {
         "av_spawned": _stats(av_spawned),
         "av_spawn_rate_pct": _stats(av_spawn_rate),
         "collision_rate_pct": _stats(collision_rate),
+        "av_involved_collision_rate_pct": _stats(av_involved_coll_rate),
         "cyclist_collision_rate_pct": _stats(cyclist_collision_rate),
         "total_collisions": _stats(total_collisions),
         "cyclist_collisions": _stats(cyclist_collisions),
+        "collision_pair_totals": collision_pair_totals,
         "min_ttc_s": _stats(finite_ttcs),
         "ttc_risk_rate_pct": _stats(ttc_risk_rate),
         "av_cyclist_min_ttc_s": _stats(finite_cyc_ttcs),
         "av_cyclist_ttc_risk_rate_pct": _stats(av_cyclist_ttc_risk_rate),
-        "max_drac_mps2": _stats(max_drac),
+        "max_drac_mps2": max_drac_stats,
         "av_cyclist_max_drac_mps2": _stats(av_cyc_max_drac),
         "drac_risk_rate_pct": _stats(drac_risk_rate),
         "shield_intervention_rate_pct": _stats(shield_interv_rate),
         "av_passing_rate_pct": _stats(av_passing_rate),
+        "av_passing_rate_non_timeout_pct": _stats(non_timeout_av_pass),
         "cyclist_passing_rate_pct": _stats(cyclist_passing_rate),
         "av_mean_speed_mps": _stats(av_mean_speed),
         "cyclist_mean_speed_mps": _stats(cyclist_mean_speed),
         "av_mean_stop_time_s": _stats(av_mean_stop_time),
+        "av_in_junction_stop_time_s": _stats(av_in_junc_stop_time),
+        "av_stopline_stop_time_s": _stats(av_stopline_stop_time),
         "av_timeout_rate_pct": _stats(av_timeout_rate),
         "cyclist_drain_censored_pct": _stats(cyclist_drain_censored_rate),
         "gridlock_rate_pct": _stats(gridlock_rate),
         "valid_episode_count": len(valid_records),
+        "non_timeout_episode_count": len(non_timeout_records),
         "av_passing_rate_valid_pct": _stats(valid_av_passing_rate),
         "cyclist_passing_rate_valid_pct": _stats(valid_cyclist_passing_rate),
         "mean_inference_ms": _stats(mean_inference_ms),
@@ -410,6 +471,7 @@ def evaluate_baseline(
     drain_cyclists: bool = True,
     checkpoint_path: str | Path | None = None,
     stochastic: bool = False,
+    shield_motor_vehicle_gating: bool | None = None,
     export_xai_path: str | Path | None = None,
     xai_max_frames: int = 2000,
     verbose: bool = True,
@@ -452,7 +514,11 @@ def evaluate_baseline(
         if not checkpoint_path:
             env.close()
             raise ValueError("--checkpoint path is required when --policy checkpoint is used.")
-        policy = CheckpointPolicy.from_path(checkpoint_path, stochastic=stochastic)
+        policy = CheckpointPolicy.from_path(
+            checkpoint_path,
+            stochastic=stochastic,
+            shield_motor_vehicle_gating=shield_motor_vehicle_gating,
+        )
     else:
         env.close()
         raise ValueError(
@@ -727,12 +793,26 @@ def evaluate_baseline(
                 ),
             ),
             (
+                "AV-Involved Collision Rate (%)",
+                f"{summary.get('av_involved_collision_rate_pct', {}).get('mean', 0.0):.2f} ± "
+                f"{summary.get('av_involved_collision_rate_pct', {}).get('std', 0.0):.2f}%",
+            ),
+            (
                 "Cyclist Collision Rate (%)",
                 _format_mean_std(
                     [100.0 if r["cyclist_collision_occurred"] else 0.0 for r in episode_records],
                     precision=2,
                     suffix="%",
                 ),
+            ),
+            (
+                "Collision Pair Counts",
+                ", ".join(
+                    f"{k}={v}"
+                    for k, v in summary.get("collision_pair_totals", {}).items()
+                    if v > 0
+                )
+                or "none",
             ),
             ("Min TTC (s)", min_ttc_str),
             (
@@ -817,12 +897,22 @@ def evaluate_baseline(
                 ),
             ),
             (
+                "AV In-Junction / Stopline Stop (s)",
+                f"{_format_mean_std([float(r.get('av_in_junction_stop_time', 0.0)) for r in episode_records], precision=2, suffix=' s')} / "
+                f"{_format_mean_std([float(r.get('av_stopline_stop_time', 0.0)) for r in episode_records], precision=2, suffix=' s')}",
+            ),
+            (
                 "AV Timeout Rate (%)",
                 _format_mean_std(
                     [100.0 if r.get("av_timeout", False) else 0.0 for r in episode_records],
                     precision=2,
                     suffix="%",
                 ),
+            ),
+            (
+                "AVPass (non-timeout)",
+                f"{_format_mean_std([100.0 * float(r['av_passing_rate']) for r in episode_records if not r.get('av_timeout', False)], precision=2, suffix='%')} "
+                f"({sum(1 for r in episode_records if not r.get('av_timeout', False))}/{len(episode_records)})",
             ),
             (
                 "Cyclist Drain Censored (%)",
@@ -898,6 +988,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     if not cfg_path.exists():
         raise FileNotFoundError(f"Environment config not found: {cfg_path}")
 
+    sh_motor_override: bool | None = None
+    if args.shield_motor_gating == "true":
+        sh_motor_override = True
+    elif args.shield_motor_gating == "false":
+        sh_motor_override = False
+
     env_cfg = load_config(cfg_path)
     episode_records, summary = evaluate_baseline(
         env_config=env_cfg,
@@ -913,6 +1009,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         drain_cyclists=args.drain_cyclists,
         checkpoint_path=args.checkpoint,
         stochastic=args.stochastic,
+        shield_motor_vehicle_gating=sh_motor_override,
         export_xai_path=args.export_xai_json,
         xai_max_frames=args.xai_max_frames,
         verbose=True,

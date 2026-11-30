@@ -88,29 +88,33 @@ scenario:
 
 ---
 
-## 3. 实测结果（2026-11-27，M5 + libsumo）
+## 3. 实测结果（2026-11-29 刷新，M5 + libsumo，协调 TLS + 收紧 `sidepath_aware`）
 
 ### 3.1 路线池
 
-| 地图 | legacy 50:50 | sidepath_aware | dedicated_only |
+| 地图 | legacy 50:50 | `sidepath_aware` | `dedicated_only` |
 |---|---:|---:|---:|
-| `utbm_2int` | 56 | **18** | 2 |
-| `utbm_trimmed` | 113 | **15** | 2 |
+| `utbm_2int` | 56 | **11**（`2` 条纯专用道 + `7` 条专用道与共享支路接驳走廊 + `2` 条西北共享支路；自然均衡抽样，取消 50:50 强制混行与静默回退） | 2 |
+| `utbm_trimmed` | 113 | **17**（`17` 条含专用道走廊 + `0` 条纯混行） | 2 |
 
-- sidepath 池中所有路线 `parallel_sidepath_mixed_m = 0`；
-- 无 `highway.primary/secondary/tertiary/trunk` 的 ≥5 m 混合边；
-- 仍可能保留无平行专用道的 residential 混合段（如 `30765041#2` 南侧接入路 124.6 m），这是“真正共享街”，需在论文中如实报告 `mixed_lane_ratio`。
+- `utbm_2int` 11 条 `sidepath_aware` 走廊的 `longitudinal_mixed_m` 精确组成：
+  - **2 条纯红砖专用道**（`uses_dedicated_cycleway=True`, `longitudinal_mixed_m == 0.0 m`）；
+  - **7 条含专用道+无平行侧道共享支路接驳走廊**（`uses_dedicated_cycleway=True`, `longitudinal_mixed_m ∈ [122.9, 145.4] m`）；
+  - **2 条西北共享支路**（`uses_dedicated_cycleway=False`, `longitudinal_mixed_m == 268.2 m`）；
+  - 全部 11 条满足 `parallel_sidepath_mixed_m == 0.0 m`，100 种子自然均衡抽样下含专用道走廊占比约 `~83%`、纯共享支路约 `~17%`（保住 Medium/Hard `NV1` 真实盲区骑行者与 C2 单车道混行场景）；
+- 禁止所有 `highway.primary/secondary/tertiary/trunk` 混合边（**无论长度是否 `<5 m`**，彻底堵死西南大路口 `0.20 m` 拆分短边斜穿）；
+- 通用几何过滤无信号节点上 `passenger → 窄专用道 (<=1.2 m)` 左转切入连接，消除 `seed=95` 的无信号冲突。
 
-### 3.2 easy seed 0 选中的骑行者路线
+### 3.2 安全与 G1 暴露度审计（100 seeds × 3 档）
 
-- `bike_0`：`-30765041#2 → 30747223#16`，dedicated；先走 124.6 m 南侧 residential 接入路，再上专用道；**无 primary/tertiary 主干道**；
-- `bike_1`：`-30694533#4 → -711422950`，NW residential 共享街，`clusters=(0,)`；**不再投放到 SW 主干道**。
-
-### 3.3 安全审计
-
-- `utbm_hard_v2` / IDM / **30 seeds**：**0/30 碰撞、0/30 骑行者碰撞、0/30 gridlock**；
-- `dedicated_only` / IDM / **15 seeds**：**0/15 碰撞、0/15 骑行者碰撞、0/15 gridlock**；
-- 关键原因：v2 路线搜索不再让自行车沿 57.8 m 混合连接直行，也避开了无信号窄专用道冲突连接；此前 `4/15` 的碰撞来自未过滤的 pure-cycleway 路线池，不属于当前默认策略。
+- **100 种子 Spike（`docs/audits/mdp_v2_occluded_idm_spike.json`，`oracle_sanity_pass=True`）**：
+  - `utbm_easy_v2`：`Oracle-IDM` `0/100` 碰撞、`AVPass=100.0%`；`Occluded-IDM` `0/100` 碰撞、`blind=4.75/ep`；
+  - `utbm_medium_v2`：`Oracle-IDM` `0/100` 碰撞、`AVPass=99.43%`；`Occluded-IDM` `0/100` 碰撞、`blind=16.60/ep`；
+  - `utbm_hard_v2`：`Oracle-IDM` `0/100` 碰撞、`AVPass=98.91%`；`Occluded-IDM` `3/100` 碰撞（`1/100` 骑行者碰撞）、`AVPass=98.45%`、`blind=24.88/ep`；
+- **100 种子 G1 门控（`docs/audits/mdp_v2_exposure_audit.json`，`gate_g1_pass=True`）**：
+  - `Easy`：`risk_occ=0.99/ep (55%)`, `NV1/NV2=0/1`, `Top5=100.0%`, `Kc4_conf_ov=0.0%`；
+  - `Medium`：`risk_occ=7.57/ep (97%)`, `NV1/NV2=3/29`, `Top5=90.64%`, `Kc4_conf_ov=0.0%`；
+  - `Hard`：`risk_occ=25.86/ep (100%)`, `NV1/NV2=18/145`, `Top5=88.84%`, `Kc4_conf_ov=0.0392%`。
 
 ---
 

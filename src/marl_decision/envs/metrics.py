@@ -49,6 +49,12 @@ class EpisodeMetrics:
     max_connector_queue: int = 0
     connector_edge_queues: dict[str, int] = field(default_factory=dict)
     occluded_idm_blind_substeps: int = 0
+    collision_pair_counts: dict[str, int] = field(default_factory=dict)
+    collision_events: list[dict[str, Any]] = field(default_factory=list)
+    av_in_junction_stop_substeps: int = 0
+    av_stopline_stop_substeps: int = 0
+    av_in_junction_stop_time: float = 0.0
+    av_stopline_stop_time: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize metrics to a plain Python dictionary."""
@@ -111,6 +117,16 @@ class MetricsTracker:
         self._active_collision_pairs: set[frozenset[str]] = set()
         self._total_collisions: int = 0
         self._cyclist_collisions: int = 0
+        self._collision_pair_counts: dict[str, int] = {
+            "av_av": 0,
+            "av_hdv": 0,
+            "av_cyclist": 0,
+            "hdv_hdv": 0,
+            "hdv_cyclist": 0,
+            "cyclist_cyclist": 0,
+            "other": 0,
+        }
+        self._collision_events: list[dict[str, Any]] = []
 
         self._min_ttc: float = float("inf")
         self._ttc_risk_steps: int = 0
@@ -126,6 +142,8 @@ class MetricsTracker:
         self._av_speed_sum: float = 0.0
         self._av_speed_samples: int = 0
         self._av_stop_substeps: int = 0
+        self._av_in_junction_stop_substeps: int = 0
+        self._av_stopline_stop_substeps: int = 0
         self._cyclist_speed_sum: float = 0.0
         self._cyclist_speed_samples: int = 0
 
@@ -169,6 +187,10 @@ class MetricsTracker:
                 self._av_speed_samples += 1
                 if float(veh.speed) < self.stop_speed_threshold:
                     self._av_stop_substeps += 1
+                    if bool(veh.is_in_junction):
+                        self._av_in_junction_stop_substeps += 1
+                    elif float(veh.dist_to_junction) <= 6.0:
+                        self._av_stopline_stop_substeps += 1
             if veh.vclass == self.cyclist_vclass:
                 self._known_cyclist_ids.add(vid)
                 self._spawned_cyclist_ids.add(vid)
@@ -228,6 +250,35 @@ class MetricsTracker:
             self._total_collisions += 1
             if is_av_cyc:
                 self._cyclist_collisions += 1
+
+            def _role_tag(vid_s: str, vclass_s: str) -> str:
+                if vid_s in self._known_av_ids:
+                    return "av"
+                if vid_s in self._known_cyclist_ids or vclass_s == self.cyclist_vclass:
+                    return "cyclist"
+                if vid_s:
+                    return "hdv"
+                return "other"
+
+            r1 = _role_tag(col.collider, col.collider_vclass)
+            r2 = _role_tag(col.victim, col.victim_vclass)
+            pair_order = {"av": 0, "hdv": 1, "cyclist": 2, "other": 3}
+            a_tag, b_tag = sorted((r1, r2), key=lambda t: pair_order.get(t, 3))
+            pair_key = f"{a_tag}_{b_tag}"
+            if pair_key not in self._collision_pair_counts:
+                pair_key = "other"
+            self._collision_pair_counts[pair_key] += 1
+            self._collision_events.append(
+                {
+                    "sim_time": round(float(snapshot.sim_time), 2),
+                    "collider": str(col.collider),
+                    "victim": str(col.victim),
+                    "pair_type": pair_key,
+                    "lane_id": str(col.lane_id),
+                    "in_junction": bool(str(col.lane_id).startswith(":")),
+                    "collision_type": str(col.collision_type),
+                }
+            )
 
         self._active_collision_pairs = current_pairs
 
@@ -382,6 +433,18 @@ class MetricsTracker:
             else 0.0
         )
 
+        av_in_junc_stop_time = (
+            (self._av_in_junction_stop_substeps * self.step_length)
+            / float(len(self._spawned_av_ids))
+            if self._spawned_av_ids
+            else 0.0
+        )
+        av_stopline_stop_time = (
+            (self._av_stopline_stop_substeps * self.step_length)
+            / float(len(self._spawned_av_ids))
+            if self._spawned_av_ids
+            else 0.0
+        )
         return EpisodeMetrics(
             total_collisions=self._total_collisions,
             cyclist_collisions=self._cyclist_collisions,
@@ -415,4 +478,10 @@ class MetricsTracker:
             max_connector_queue=self._max_connector_queue,
             connector_edge_queues=dict(self._connector_edge_max),
             occluded_idm_blind_substeps=self._occluded_idm_blind_substeps,
+            collision_pair_counts=dict(self._collision_pair_counts),
+            collision_events=list(self._collision_events),
+            av_in_junction_stop_substeps=self._av_in_junction_stop_substeps,
+            av_stopline_stop_substeps=self._av_stopline_stop_substeps,
+            av_in_junction_stop_time=av_in_junc_stop_time,
+            av_stopline_stop_time=av_stopline_stop_time,
         )

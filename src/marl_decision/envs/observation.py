@@ -140,6 +140,8 @@ class VehicleState:
     next_turn_intent: tuple[float, float, float] = (0.0, 1.0, 0.0)
     leader_gap: float = 60.0
     allowed_speed: float = 13.89
+    route: tuple[str, ...] = ()
+    route_index: int = 0
 
     def __post_init__(self) -> None:
         rad = math.radians(float(self.angle_deg))
@@ -458,12 +460,131 @@ def _direction_to_turn_intent(direction: str) -> tuple[float, float, float]:
     return (0.0, 1.0, 0.0)
 
 
+def _connection_direction_between(
+    net: Any,
+    from_edge_id: str,
+    to_edge_id: str,
+    *,
+    via_lane_id: str | None = None,
+    via_road_id: str | None = None,
+) -> str | None:
+    """Return SUMO connection direction ('l'/'r'/'s'/'t'/...) from ``from_edge_id`` to ``to_edge_id``."""
+    try:
+        from_edge = net.getEdge(from_edge_id)
+        to_edge = net.getEdge(to_edge_id)
+    except Exception:
+        return None
+    conns = from_edge.getOutgoing().get(to_edge, ())
+    if not conns:
+        return None
+    if via_lane_id:
+        for c in conns:
+            try:
+                if str(c.getViaLaneID()) == via_lane_id:
+                    return str(c.getDirection())
+            except Exception:
+                continue
+    if via_road_id:
+        prefix = f"{via_road_id}_"
+        for c in conns:
+            try:
+                v_lane = str(c.getViaLaneID())
+                if v_lane.startswith(prefix) or v_lane == via_road_id:
+                    return str(c.getDirection())
+            except Exception:
+                continue
+    try:
+        return str(conns[0].getDirection())
+    except Exception:
+        return None
+
+
 def _extract_next_turn_intent(
     conn: Any,
     vid: str,
     net: Any = None,
+    *,
+    route: Sequence[str] | None = None,
+    route_index: int = -1,
+    road_id: str = "",
+    lane_id: str = "",
+    is_in_junction: bool = False,
+    rem_on_lane: float = 0.0,
+    perception_range: float = 60.0,
 ) -> tuple[float, float, float]:
-    """Query ``conn.vehicle.getNextLinks(vid)`` and map upcoming turn direction to one-hot."""
+    """Extract route-aware turn intent, holding active turn direction while inside a junction."""
+    if net is not None and route and 0 <= route_index < len(route):
+        # Case 1: Vehicle is currently traversing an internal junction lane `:J_...`.
+        # Match the active route transition (route[i] -> route[i+1]) via its internal lane/road ID
+        # so left/right turn intent does NOT prematurely flip back to straight mid-junction.
+        if is_in_junction or road_id.startswith(":"):
+            candidate_pairs: list[tuple[str, str]] = []
+            for idx in (route_index, route_index - 1, route_index + 1):
+                if 0 <= idx < len(route) - 1:
+                    candidate_pairs.append((str(route[idx]), str(route[idx + 1])))
+            for fe_id, te_id in candidate_pairs:
+                d_exact = _connection_direction_between(
+                    net, fe_id, te_id, via_lane_id=lane_id or None, via_road_id=road_id or None
+                )
+                if d_exact is not None:
+                    # Prefer exact via-lane/via-road match
+                    try:
+                        conns = net.getEdge(fe_id).getOutgoing().get(net.getEdge(te_id), ())
+                        if any(
+                            str(c.getViaLaneID()) == lane_id
+                            or (road_id and str(c.getViaLaneID()).startswith(f"{road_id}_"))
+                            for c in conns
+                        ):
+                            return _direction_to_turn_intent(d_exact)
+                    except Exception:
+                        pass
+            if 0 <= route_index < len(route) - 1:
+                d_cur = _connection_direction_between(
+                    net, str(route[route_index]), str(route[route_index + 1])
+                )
+                if d_cur is not None:
+                    return _direction_to_turn_intent(d_cur)
+        else:
+            # Case 2: Approaching along normal route edges. Walk forward along the vehicle's
+            # actual route within perception_range and report the first turning connection or
+            # true multi-arm passenger junction (skipping straight micro bike-crossing split stubs).
+            dist_ahead = max(0.0, float(rem_on_lane))
+            first_branch_dir: str | None = None
+            for idx in range(route_index, len(route) - 1):
+                if idx > route_index and dist_ahead > float(perception_range):
+                    break
+                fe_id = str(route[idx])
+                te_id = str(route[idx + 1])
+                d = _connection_direction_between(net, fe_id, te_id)
+                if d is not None:
+                    if d in ("l", "L", "r", "R", "t"):
+                        return _direction_to_turn_intent(d)
+                    try:
+                        node = net.getEdge(fe_id).getToNode()
+                        pass_in = sum(1 for e in node.getIncoming() if e.allows("passenger"))
+                        pass_out = sum(1 for e in node.getOutgoing() if e.allows("passenger"))
+                        if pass_in >= 2 or pass_out >= 2:
+                            if first_branch_dir is None:
+                                first_branch_dir = d
+                            # Only commit to straight at a real passenger junction if no turn
+                            # occurs immediately after a <5m micro-stub of the same cluster.
+                            try:
+                                te_len = float(net.getEdge(te_id).getLength())
+                            except Exception:
+                                te_len = 10.0
+                            if te_len >= 5.0 or idx == len(route) - 2:
+                                return _direction_to_turn_intent(d)
+                    except Exception:
+                        pass
+                try:
+                    dist_ahead += float(net.getEdge(te_id).getLength())
+                except Exception:
+                    break
+            if first_branch_dir is not None:
+                return _direction_to_turn_intent(first_branch_dir)
+            return (0.0, 1.0, 0.0)
+
+    # Fallback when net/route is unavailable (e.g., synthetic mock tests)
     try:
         next_links = conn.vehicle.getNextLinks(vid)
     except Exception:
@@ -471,9 +592,6 @@ def _extract_next_turn_intent(
     if not next_links:
         return (0.0, 1.0, 0.0)
 
-    # Prefer the first link at a branching junction (multi-in or multi-out) so
-    # OSM split-edge continuation nodes do not mask the approaching intersection turn,
-    # while never looking past the immediate upcoming intersection.
     if net is not None:
         for link in next_links:
             if len(link) <= 6:
@@ -693,7 +811,18 @@ def collect_snapshot(
             route_progress = 0.0
             remaining_distance = rem_on_lane
 
-        next_turn_intent = _extract_next_turn_intent(conn, vid, net=net)
+        next_turn_intent = _extract_next_turn_intent(
+            conn,
+            vid,
+            net=net,
+            route=route,
+            route_index=route_idx,
+            road_id=road_id,
+            lane_id=lane_id,
+            is_in_junction=is_in_junction,
+            rem_on_lane=rem_on_lane,
+            perception_range=perception_range,
+        )
 
         leader_gap = float(perception_range)
         try:
@@ -769,6 +898,8 @@ def collect_snapshot(
             next_turn_intent=next_turn_intent,
             leader_gap=leader_gap,
             allowed_speed=allowed_speed,
+            route=route,
+            route_index=route_idx,
         )
 
     tls_states: dict[str, tuple[float, float]] = {}

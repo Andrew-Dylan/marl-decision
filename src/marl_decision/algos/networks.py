@@ -22,6 +22,50 @@ def _orthogonal_init(module: nn.Module, gain: float = math.sqrt(2.0)) -> None:
             nn.init.zeros_(module.bias)
 
 
+def ordered_shield_project_logits(
+    env_masked_logits: torch.Tensor,
+    eff_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Project blocked probabilities onto the nearest safe ordered action without amplifying tail noise.
+
+    Transfers shield-blocked lateral mass ``(lane_left/lane_right -> keep/decel/yield_stop)``
+    and cascades blocked upper longitudinal mass down ``strong_accel(2) -> accel(1) -> keep(0)
+    -> decel(3) -> yield_stop(4)`` using purely functional ops safe for autograd.
+    """
+    safe = ensure_feasible_mask_torch(eff_mask)
+    n_act = int(env_masked_logits.shape[-1])
+    if n_act < 5:
+        return env_masked_logits.masked_fill(~safe, -1e9)
+
+    probs = torch.softmax(env_masked_logits, dim=-1)
+    cols = [probs[..., idx] for idx in range(n_act)]
+    s = [safe[..., idx] for idx in range(n_act)]
+
+    for lc in range(5, n_act):
+        blk_lc = cols[lc] * (~s[lc]).float()
+        cols[lc] = cols[lc] * s[lc].float()
+        to_0 = torch.where(s[0], blk_lc, torch.zeros_like(blk_lc))
+        rem_0 = blk_lc - to_0
+        to_3 = torch.where(s[3], rem_0, torch.zeros_like(rem_0))
+        rem_3 = rem_0 - to_3
+        cols[0] = cols[0] + to_0
+        cols[3] = cols[3] + to_3
+        cols[4] = cols[4] + rem_3
+
+    for src, dst in ((2, 1), (1, 0), (0, 3), (3, 4)):
+        moved = cols[src] * (~s[src]).float()
+        cols[src] = cols[src] * s[src].float()
+        cols[dst] = cols[dst] + moved
+
+    p_stack = torch.stack(cols, dim=-1)
+    p_safe = torch.where(safe, p_stack, torch.zeros_like(p_stack))
+    row_sum = p_safe.sum(dim=-1, keepdim=True)
+    safe_f = safe.float()
+    uniform_fallback = safe_f / safe_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+    p_norm = torch.where(row_sum > 1e-8, p_safe / row_sum.clamp_min(1e-8), uniform_fallback)
+    return torch.log(p_norm.clamp_min(1e-12)).masked_fill(~safe, -1e9)
+
+
 class MLPEncoder(nn.Module):
     """Orthogonal-initialized MLP trunk with LayerNorm + Tanh activations."""
 
@@ -295,19 +339,26 @@ class ActorCriticPolicy(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Map encoded features (+ belief) to masked action logits, unshielded argmax, and effective mask."""
         raw_logits = self.actor_head(self._actor_input(feat, belief_logits))
+        use_ord_proj = bool(self.config.use_shield and self.config.shield_ordered_projection)
         if env_mask is not None and self.config.use_action_mask:
             env_feasible = ensure_feasible_mask_torch(env_mask)
             env_masked_logits = raw_logits.masked_fill(~env_feasible, -1e9)
             raw_argmax = env_masked_logits.argmax(dim=-1)
             combined = env_feasible if shield_mask is None else (env_feasible & shield_mask.bool())
             eff_mask = ensure_feasible_mask_torch(combined)
-            masked_logits = raw_logits.masked_fill(~eff_mask, -1e9)
+            if shield_mask is not None and use_ord_proj:
+                masked_logits = ordered_shield_project_logits(env_masked_logits, eff_mask)
+            else:
+                masked_logits = raw_logits.masked_fill(~eff_mask, -1e9)
         else:
             env_masked_logits = raw_logits
             raw_argmax = raw_logits.argmax(dim=-1)
             if shield_mask is not None:
                 eff_mask = ensure_feasible_mask_torch(shield_mask.bool())
-                masked_logits = raw_logits.masked_fill(~eff_mask, -1e9)
+                if use_ord_proj:
+                    masked_logits = ordered_shield_project_logits(env_masked_logits, eff_mask)
+                else:
+                    masked_logits = raw_logits.masked_fill(~eff_mask, -1e9)
             else:
                 eff_mask = torch.ones_like(raw_logits, dtype=torch.bool)
                 masked_logits = raw_logits
@@ -393,7 +444,10 @@ class ActorCriticPolicy(nn.Module):
             env_masked_logits = raw_logits
         if eff_mask_seq is not None and self.config.use_action_mask:
             safe_mask = ensure_feasible_mask_torch(eff_mask_seq)
-            logits = raw_logits.masked_fill(~safe_mask, -1e9)
+            if self.config.use_shield and self.config.shield_ordered_projection:
+                logits = ordered_shield_project_logits(env_masked_logits, safe_mask)
+            else:
+                logits = raw_logits.masked_fill(~safe_mask, -1e9)
         else:
             logits = raw_logits
         if return_belief and return_raw_logits:

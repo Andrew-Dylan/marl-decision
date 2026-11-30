@@ -41,7 +41,7 @@
 - [x] **1.3 运行 G2 盲区信念可行性实验（`24d` vs `18d`）**
   - 命令：`python -u scripts/pilot_belief_g2.py --epochs 10 --batch-size 1024 --lr 0.002 --threads 1`（i7/Colab GPU）或 `--threads 4`（Mac）
   - 产出：覆盖更新 `docs/audits/mdp_v2_belief_pilot_g2.json`
-  - 验收：对比 `MLP` / `GRU` / `GRU-EntityAttn` / `GRU-NoBelief` 的 PR-AUC、Brier、区域 ECE 与 Mondrian 覆盖率，**最终拍板 M3 采用 `18d`（G2 通过，Mondrian y=1 覆盖 0.92）**。
+  - 验收：对比 `MLP` / `GRU` / `GRU-EntityAttn` / `GRU-NoBelief` 的 PR-AUC、Brier、区域 ECE 与 Mondrian 覆盖率，**最终拍板 M3 采用 `18d`（G2 通过，`GRU-EntityAttn+Belief` `haz3s_PR=0.5275`，离线 Mondrian y=1 覆盖 `0.86 >= 0.85` 门控；论文中同步列 `24d` `y=1=0.98` 对照，M4 在线闭环重校准实测覆盖另行报告，不把离线 `0.86` 宣称为 90% 覆盖）**。
 - [x] **1.4 提交刷新的 M0 审计 JSON**
   - `git add docs/audits/ && git commit -m "chore: record calibrated 100-seed G1/G2/spike audits"`（已提交 `935d9b7`）
 - [x] **1.5 修复 `scripts/train.py` 断点续训与迁移学习逻辑**
@@ -67,7 +67,7 @@
 - [x] **2.4 实装 XAI 可解释性数据导出接口**
   - 评估回放时支持 `--export-xai-json` 与 `CheckpointPolicy.explain_step()`，按步导出：`belief_probs`（18d 盲区热力图）、`EntityAttn` 注意力权重、`primary_occluder_id`（主遮挡车）、`env_mask` / `visible_shield_mask` / `belief_shield_mask` / `shield_mask` 与 `trigger_reason`。
 - [ ] **2.5 单元测试与单种子闭环验证**
-  - M3/M4 全套单元测试（`43/43`）已本机通过；下一步跑通 1 seed `utbm_hard_v2` 完整版训练（`configs/algo/mappo_belief_shield.yaml`），确认 `shield_intervention_rate` 随训练趋于合理且碰撞率受控。
+  - M3/M4 全套单元测试（`44/44`）已本机通过；下一步跑通 1 seed `utbm_hard_v2` 完整版训练（`configs/algo/mappo_belief_shield.yaml`），确认 `shield_intervention_rate` 随训练趋于合理且碰撞率受控。
 
 ---
 

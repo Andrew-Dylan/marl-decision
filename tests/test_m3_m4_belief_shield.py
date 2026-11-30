@@ -23,6 +23,7 @@ from marl_decision.algos import (
     PreSamplingShield,
     RolloutBuffer,
     compute_masked_belief_loss,
+    ordered_shield_project_logits,
 )
 from marl_decision.envs.metrics import MetricsTracker
 from marl_decision.envs.observation import SimSnapshot, VehicleState
@@ -698,6 +699,262 @@ class TestM3M4BeliefShield(unittest.TestCase):
             oracle_ref = frame0["posthoc_oracle_reference"]
             self.assertEqual(len(oracle_ref["oracle_belief_target"]), 18)
             self.assertIsInstance(oracle_ref["oracle_occluded_cyclists"], list)
+
+    def test_ordered_shield_projection_and_rear_cyclist_no_deadlock(self) -> None:
+        cfg_ours = AlgoConfig.from_dict(
+            load_config(REPO_ROOT / "configs" / "algo" / "mappo_belief_shield.yaml")
+        )
+        cfg_noshd = AlgoConfig.from_dict(
+            load_config(REPO_ROOT / "configs" / "algo" / "mappo_wo_shield.yaml")
+        )
+        self.assertTrue(cfg_ours.shield_ordered_projection)
+        self.assertEqual(cfg_ours.shield_imitation_coef, 0.002)
+        self.assertFalse(cfg_noshd.shield_ordered_projection)
+
+        # 1. Empirical v5 tail-noise distribution: speed cap must project to keep(0), mod brake to decel(3)
+        raw_logits = torch.log(
+            torch.tensor([[1e-4, 0.773, 0.147, 0.030, 0.040, 0.005, 0.005]], dtype=torch.float32)
+        )
+        mask_cap = torch.tensor([[True, False, False, True, True, True, True]], dtype=torch.bool)
+        p_cap = torch.softmax(ordered_shield_project_logits(raw_logits, mask_cap), dim=-1)
+        self.assertEqual(int(p_cap.argmax(dim=-1).item()), 0)
+        self.assertGreater(float(p_cap[0, 0].item()), 0.90)
+
+        mask_mod = torch.tensor([[False, False, False, True, True, False, False]], dtype=torch.bool)
+        p_mod = torch.softmax(ordered_shield_project_logits(raw_logits, mask_mod), dim=-1)
+        self.assertEqual(int(p_mod.argmax(dim=-1).item()), 3)
+        self.assertGreater(float(p_mod[0, 3].item()), 0.90)
+
+        # 2. Step vs sequence projection equivalence and finite gradients
+        net = ActorCriticPolicy(
+            obs_dim=92,
+            state_dim=228,
+            num_actions=7,
+            algo_cfg=cfg_ours,
+            ego_dim=11,
+            max_cyclists=4,
+            max_vehicles=5,
+        )
+        obs_b = torch.zeros((2, 92), dtype=torch.float32)
+        obs_b[:, 0] = 0.5
+        env_m = torch.tensor(
+            [[True, True, True, True, True, False, False], [True, True, True, True, True, True, False]],
+            dtype=torch.bool,
+        )
+        shd_m = torch.tensor(
+            [[True, False, False, True, True, True, True], [False, False, False, True, True, False, False]],
+            dtype=torch.bool,
+        )
+        eff_m = env_m & shd_m
+        init_rnn = net.init_rnn_state(2)
+        step_logits, _, _, _ = net.forward_actor_step(
+            obs_b,
+            init_rnn,
+            env_mask=env_m,
+            shield_mask=shd_m,
+        )
+        seq_logits, _, _ = net.forward_actor_seq(
+            obs_b.unsqueeze(1),
+            init_rnn,
+            eff_mask_seq=eff_m.unsqueeze(1),
+            env_mask_seq=env_m.unsqueeze(1),
+            return_belief=True,
+        )
+        max_diff = float((step_logits - seq_logits.squeeze(1)).abs().max().item())
+        self.assertLess(max_diff, 1e-6)
+        loss = -torch.distributions.Categorical(logits=seq_logits).log_prob(
+            torch.zeros((2, 1), dtype=torch.long)
+        ).mean()
+        loss.backward()
+        self.assertIsNotNone(net.actor_head.weight.grad)
+        self.assertTrue(bool(torch.isfinite(net.actor_head.weight.grad).all().item()))
+
+        # 3. Rear-bumper cyclist (c_long = -4.3m) must not deadlock ego at green light; front cyclist must block
+        shield = PreSamplingShield(
+            cfg_ours,
+            obs_dim=92,
+            num_actions=7,
+            ego_dim=11,
+            max_cyclists=4,
+            max_vehicles=5,
+        )
+        env_mask = np.ones((7,), dtype=bool)
+        obs_rear_cyc = np.zeros((92,), dtype=np.float32)
+        obs_rear_cyc[0] = 0.0
+        obs_rear_cyc[4] = 2.0 / 60.0
+        obs_rear_cyc[11] = 1.0
+        obs_rear_cyc[12] = -4.3 / 60.0
+        obs_rear_cyc[13] = 0.0
+        obs_rear_cyc[16] = 1.0
+        obs_rear_cyc[17] = 1.0
+        shd_rcyc, _, _ = shield.evaluate_masks(obs_rear_cyc, env_mask)
+        self.assertTrue(bool(shd_rcyc[0] and shd_rcyc[1] and shd_rcyc[2]))
+
+        obs_front_cyc = obs_rear_cyc.copy()
+        obs_front_cyc[0] = 0.5 / 13.89
+        obs_front_cyc[12] = 3.4 / 60.0
+        obs_front_cyc[14] = -0.5 / 15.0
+        shd_fcyc, _, _ = shield.evaluate_masks(obs_front_cyc, env_mask)
+        self.assertFalse(bool(shd_fcyc[0] or shd_fcyc[1] or shd_fcyc[2]))
+        self.assertTrue(bool(shd_fcyc[4]))
+
+        # 4. Graded Layer 2 front_mid (15-35m): allows keep at 5.5 m/s, smooth decel at 7.0 m/s, unblocked >22m
+        obs_mid = np.zeros((92,), dtype=np.float32)
+        obs_mid[0] = 5.5 / 13.89
+        obs_mid[4] = 20.0 / 60.0
+        obs_mid[47] = 1.0
+        obs_mid[48] = 12.0 / 60.0
+        obs_mid[49] = -3.0 / 60.0
+        b_mid = np.zeros((18,), dtype=np.float32)
+        b_mid[shield.region_masks["front_mid"]] = 0.65
+
+        shd_mid_ok, _, bel_mid_ok = shield.evaluate_masks(obs_mid, env_mask, belief_probs=b_mid)
+        self.assertTrue(bool(bel_mid_ok[0] and shd_mid_ok[0]))
+
+        obs_mid_fast = obs_mid.copy()
+        obs_mid_fast[0] = 7.0 / 13.89
+        shd_mid_dec, _, bel_mid_dec = shield.evaluate_masks(obs_mid_fast, env_mask, belief_probs=b_mid)
+        self.assertFalse(bool(bel_mid_dec[0] or shd_mid_dec[0]))
+        self.assertTrue(bool(bel_mid_dec[3] and shd_mid_dec[3]))
+
+        obs_far = obs_mid_fast.copy()
+        obs_far[4] = 25.0 / 60.0
+        b_near = np.zeros((18,), dtype=np.float32)
+        b_near[shield.region_masks["front_near"]] = 0.65
+        _, _, bel_far = shield.evaluate_masks(obs_far, env_mask, belief_probs=b_near)
+        self.assertTrue(bool(bel_far[0] and bel_far[1]))
+
+    def test_episode_level_lagrangian_cost_and_raw_act_dist_logging(self) -> None:
+        """Block 2: dual update uses per-AV episode-level cost (not diluted step mean), retains per-step cost GAE, and logs raw_act_dist."""
+        from types import SimpleNamespace
+
+        class _FakeEpEnv:
+            def __init__(self) -> None:
+                self.possible_agents = ["av_0", "av_1"]
+                self.agents: list[str] = []
+                self.max_speed = 13.89
+                self.obs_config = SimpleNamespace(
+                    perception_range=60.0,
+                    ttc_horizon=5.0,
+                    cyclist_vclass="bicycle",
+                    los_min_vis_ratio=0.2,
+                    los_num_rays=5,
+                )
+                self._last_snapshot = None
+                self._step_i = 0
+
+            def state(self) -> np.ndarray:
+                return np.zeros((32,), dtype=np.float32)
+
+            def reset(self, *, seed: int = 0) -> tuple[dict[str, np.ndarray], dict[str, dict]]:
+                self.agents = list(self.possible_agents)
+                self._step_i = 0
+                obs = {a: self._make_obs() for a in self.agents}
+                infos = {
+                    a: {"active": True, "action_mask": np.ones(7, dtype=bool)}
+                    for a in self.agents
+                }
+                return obs, infos
+
+            def _make_obs(self) -> np.ndarray:
+                o = np.zeros((92,), dtype=np.float32)
+                o[0] = 8.0 / 13.89
+                o[4] = 10.0 / 60.0
+                # Imminent visible cyclist ahead (ttc=0.8s) -> shield forces yield_stop(4)
+                o[11] = 1.0
+                o[12] = 6.0 / 60.0
+                o[16] = 0.8 / 5.0
+                return o
+
+            def step(self, actions: dict[str, int]):
+                self._step_i += 1
+                done = self._step_i >= 4
+                collided_av0 = self._step_i == 4
+                obs = {a: self._make_obs() for a in self.possible_agents}
+                rewards = {a: 0.1 for a in self.possible_agents}
+                terms = {a: done for a in self.possible_agents}
+                truncs = {a: False for a in self.possible_agents}
+                infos = {
+                    "av_0": {
+                        "active": not done,
+                        "collided": collided_av0,
+                        "reward_breakdown": {"min_ttc": 5.0},
+                        "action_mask": np.ones(7, dtype=bool),
+                    },
+                    "av_1": {
+                        "active": not done,
+                        "collided": False,
+                        "reward_breakdown": {"min_ttc": 5.0},
+                        "action_mask": np.ones(7, dtype=bool),
+                    },
+                }
+                if done:
+                    self.agents = []
+                return obs, rewards, terms, truncs, infos
+
+            def get_episode_metrics(self):
+                return SimpleNamespace(
+                    to_dict=lambda: {
+                        "av_passing_rate": 1.0,
+                        "collision_occurred": True,
+                    }
+                )
+
+        cfg = AlgoConfig(
+            algo="mappo",
+            use_recurrent=False,
+            use_belief=False,
+            use_shield=True,
+            use_lagrangian=True,
+            cost_limit=0.12,
+            lagrangian_lr=0.5,
+            lambda_init=0.0,
+            lambda_max=3.0,
+            rollout_steps=8,
+            num_minibatches=1,
+            update_epochs=1,
+            cost_ttc_weight=0.1,
+            cost_ttc_threshold=2.0,
+        )
+        trainer = MAPPOTrainer(
+            obs_dim=92,
+            state_dim=32,
+            num_actions=7,
+            agent_ids=["av_0", "av_1"],
+            algo_cfg=cfg,
+            ego_dim=11,
+            max_cyclists=4,
+            max_vehicles=5,
+            seed=0,
+        )
+        # Force actor's unshielded argmax to strong_accel(2) so shield must intervene
+        with torch.no_grad():
+            for name, p in trainer.policy.named_parameters():
+                if "actor" in name and p.ndim == 2 and p.shape[0] == 7:
+                    p.zero_()
+                elif "actor" in name and p.ndim == 1 and p.shape[0] == 7:
+                    p.zero_()
+                    p[2] = 10.0
+
+        env = _FakeEpEnv()
+        buf = trainer.collect_rollout(env)
+        # 2 completed episodes of 4 steps, 2 AVs each; av_0 collided once per episode ->
+        # per-AV episode_cost = 1.0 / 2 = 0.50 (vs diluted step cost 1.0 / 8 = 0.125)
+        self.assertEqual(len(trainer.completed_episodes), 2)
+        self.assertAlmostEqual(trainer.completed_episodes[-1]["episode_cost"], 0.50, places=5)
+        self.assertAlmostEqual(trainer.completed_episodes[-1]["episode_coll_cost"], 0.50, places=5)
+        # Per-step cost GAE / returns remain populated for cost critic
+        self.assertGreater(float(np.max(buf.cost_returns[: buf.ptr])), 0.0)
+
+        stats = trainer.update(buf)
+        self.assertAlmostEqual(stats["mean_episode_cost"], 0.50, places=5)
+        self.assertAlmostEqual(stats["mean_step_cost"], 0.125, places=5)
+        # lambda = 0 + 0.5 * (0.50 - 0.12) = 0.19 (not near zero!)
+        self.assertAlmostEqual(stats["lagrangian_lambda"], 0.19, places=5)
+        # raw_act_dist reflects strong_accel(2) while shield forced yield_stop(4) -> shd = 1.0
+        self.assertAlmostEqual(stats["shield_intervention_rate"], 1.0, places=5)
+        self.assertAlmostEqual(stats["raw_act_dist"][2], 1.0, places=5)
+        self.assertAlmostEqual(stats["raw_act_accel_frac"], 1.0, places=5)
 
 
 if __name__ == "__main__":

@@ -1100,8 +1100,11 @@ def test_route_generator_and_backend_contract() -> None:
     # The legacy 50:50 pool is retained for the balanced_legacy ablation, but the
     # default sidepath-aware pool is smaller and excludes long carriageway riding.
     assert len(rg_2int.legacy_bicycle_routes) >= 50
-    assert len(rg_2int.sidepath_bicycle_routes) >= 10
-    assert len(rg_2int.bicycle_routes) >= 10
+    assert len(rg_2int.sidepath_bicycle_routes) == 11
+    assert len(rg_2int.bicycle_routes) == 11
+    assert sum(1 for r in rg_2int.bicycle_routes if r.uses_dedicated_cycleway and r.longitudinal_mixed_m <= 1e-9) == 2
+    assert sum(1 for r in rg_2int.bicycle_routes if r.uses_dedicated_cycleway and r.longitudinal_mixed_m > 1e-9) == 7
+    assert sum(1 for r in rg_2int.bicycle_routes if not r.uses_dedicated_cycleway) == 2
     blocked_sample = rg_2int._sample_blocked_median_edges(random.Random(0))
     eligible_passenger = [
         r for r in rg_2int.passenger_routes if not any(eid in blocked_sample for eid in r.edges)
@@ -1110,7 +1113,7 @@ def test_route_generator_and_backend_contract() -> None:
     assert {"-572710286#3", "572710286#3", "-30694533#0", "30694533#0"} <= (
         rg_2int._unsignalized_micro_mixed_stubs
     )
-    assert len(rg_2int.bicycle_routes) >= 10
+    assert len(rg_2int.bicycle_routes) == 11
     advanced_mixed_types = {
         "highway.primary",
         "highway.secondary",

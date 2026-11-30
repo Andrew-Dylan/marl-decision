@@ -8,7 +8,7 @@
       "control_mode": "idm",
       "cyclist_los_occlusion": true,
       "episodes": 100,
-      "elapsed_s": 54.8,
+      "elapsed_s": 12.24,
       "collision_ep_pct": 0.0,
       "total_collisions": {
         "mean": 0.0,
@@ -20,28 +20,28 @@
         "std": 0.0
       },
       "av_passing_rate_pct": {
-        "mean": 99.75,
-        "std": 2.4875
+        "mean": 100.0,
+        "std": 0.0
       },
       "cyclist_passing_rate_pct": {
         "mean": 100.0,
         "std": 0.0
       },
       "av_cyclist_min_ttc_s": {
-        "mean": 2.3595,
-        "std": 1.1145
+        "mean": 2.8227,
+        "std": 1.2857
       },
       "av_cyclist_ttc_risk_rate_pct": {
-        "mean": 0.7779,
-        "std": 1.5815
+        "mean": 0.7461,
+        "std": 1.6053
       },
       "av_mean_stop_time_s": {
-        "mean": 5.1133,
-        "std": 5.2132
+        "mean": 5.4788,
+        "std": 6.6109
       },
       "av_mean_speed_mps": {
-        "mean": 8.5007,
-        "std": 1.7114
+        "mean": 8.705,
+        "std": 1.9952
       },
       "blind_substeps_per_ep": {
         "mean": 0.0,
@@ -54,7 +54,7 @@
       "control_mode": "occluded_idm",
       "cyclist_los_occlusion": true,
       "episodes": 100,
-      "elapsed_s": 56.29,
+      "elapsed_s": 12.61,
       "collision_ep_pct": 0.0,
       "total_collisions": {
         "mean": 0.0,
@@ -66,32 +66,32 @@
         "std": 0.0
       },
       "av_passing_rate_pct": {
-        "mean": 99.75,
-        "std": 2.4875
+        "mean": 100.0,
+        "std": 0.0
       },
       "cyclist_passing_rate_pct": {
         "mean": 100.0,
         "std": 0.0
       },
       "av_cyclist_min_ttc_s": {
-        "mean": 2.3628,
-        "std": 1.1591
+        "mean": 2.8476,
+        "std": 1.2875
       },
       "av_cyclist_ttc_risk_rate_pct": {
-        "mean": 0.7948,
-        "std": 1.6232
+        "mean": 0.7512,
+        "std": 1.6124
       },
       "av_mean_stop_time_s": {
-        "mean": 5.1083,
-        "std": 5.2089
+        "mean": 5.4923,
+        "std": 6.6304
       },
       "av_mean_speed_mps": {
-        "mean": 8.5064,
-        "std": 1.711
+        "mean": 8.707,
+        "std": 1.9959
       },
       "blind_substeps_per_ep": {
-        "mean": 6.3,
-        "std": 14.967
+        "mean": 4.75,
+        "std": 10.0373
       }
     },
     {
@@ -100,7 +100,7 @@
       "control_mode": "idm",
       "cyclist_los_occlusion": true,
       "episodes": 100,
-      "elapsed_s": 122.23,
+      "elapsed_s": 32.11,
       "collision_ep_pct": 0.0,
       "total_collisions": {
         "mean": 0.0,
@@ -112,28 +112,28 @@
         "std": 0.0
       },
       "av_passing_rate_pct": {
-        "mean": 98.2857,
-        "std": 4.6423
+        "mean": 99.4286,
+        "std": 2.7994
       },
       "cyclist_passing_rate_pct": {
         "mean": 100.0,
         "std": 0.0
       },
       "av_cyclist_min_ttc_s": {
-        "mean": 1.9646,
-        "std": 1.1321
+        "mean": 1.8962,
+        "std": 0.9642
       },
       "av_cyclist_ttc_risk_rate_pct": {
-        "mean": 2.2703,
-        "std": 2.2312
+        "mean": 2.5378,
+        "std": 2.6628
       },
       "av_mean_stop_time_s": {
-        "mean": 7.4144,
-        "std": 5.3402
+        "mean": 7.1601,
+        "std": 6.2672
       },
       "av_mean_speed_mps": {
-        "mean": 7.3736,
-        "std": 1.4423
+        "mean": 7.6294,
+        "std": 1.5598
       },
       "blind_substeps_per_ep": {
         "mean": 0.0,
@@ -146,53 +146,7 @@
       "control_mode": "occluded_idm",
       "cyclist_los_occlusion": true,
       "episodes": 100,
-      "elapsed_s": 126.69,
-      "collision_ep_pct": 1.0,
-      "total_collisions": {
-        "mean": 0.01,
-        "std": 0.0995
-      },
-      "cyclist_collision_ep_pct": 0.0,
-      "cyclist_collisions": {
-        "mean": 0.0,
-        "std": 0.0
-      },
-      "av_passing_rate_pct": {
-        "mean": 98.1429,
-        "std": 5.2118
-      },
-      "cyclist_passing_rate_pct": {
-        "mean": 100.0,
-        "std": 0.0
-      },
-      "av_cyclist_min_ttc_s": {
-        "mean": 1.9727,
-        "std": 1.1298
-      },
-      "av_cyclist_ttc_risk_rate_pct": {
-        "mean": 2.2749,
-        "std": 2.2504
-      },
-      "av_mean_stop_time_s": {
-        "mean": 7.1716,
-        "std": 5.4905
-      },
-      "av_mean_speed_mps": {
-        "mean": 7.4505,
-        "std": 1.4681
-      },
-      "blind_substeps_per_ep": {
-        "mean": 12.58,
-        "std": 18.1787
-      }
-    },
-    {
-      "label": "utbm_hard_v2/Oracle-IDM",
-      "scenario": "utbm_hard_v2",
-      "control_mode": "idm",
-      "cyclist_los_occlusion": true,
-      "episodes": 100,
-      "elapsed_s": 228.43,
+      "elapsed_s": 32.32,
       "collision_ep_pct": 0.0,
       "total_collisions": {
         "mean": 0.0,
@@ -204,28 +158,74 @@
         "std": 0.0
       },
       "av_passing_rate_pct": {
-        "mean": 97.8182,
-        "std": 4.4758
+        "mean": 99.4286,
+        "std": 2.7994
       },
       "cyclist_passing_rate_pct": {
         "mean": 100.0,
         "std": 0.0
       },
       "av_cyclist_min_ttc_s": {
-        "mean": 1.3219,
-        "std": 0.7456
+        "mean": 1.9145,
+        "std": 0.9648
       },
       "av_cyclist_ttc_risk_rate_pct": {
-        "mean": 3.602,
-        "std": 2.5053
+        "mean": 2.5381,
+        "std": 2.6837
       },
       "av_mean_stop_time_s": {
-        "mean": 8.3892,
-        "std": 4.6814
+        "mean": 7.111,
+        "std": 6.2559
       },
       "av_mean_speed_mps": {
-        "mean": 6.6453,
-        "std": 0.8916
+        "mean": 7.6549,
+        "std": 1.5881
+      },
+      "blind_substeps_per_ep": {
+        "mean": 16.6,
+        "std": 24.7855
+      }
+    },
+    {
+      "label": "utbm_hard_v2/Oracle-IDM",
+      "scenario": "utbm_hard_v2",
+      "control_mode": "idm",
+      "cyclist_los_occlusion": true,
+      "episodes": 100,
+      "elapsed_s": 59.41,
+      "collision_ep_pct": 0.0,
+      "total_collisions": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "cyclist_collision_ep_pct": 0.0,
+      "cyclist_collisions": {
+        "mean": 0.0,
+        "std": 0.0
+      },
+      "av_passing_rate_pct": {
+        "mean": 98.9091,
+        "std": 3.2218
+      },
+      "cyclist_passing_rate_pct": {
+        "mean": 100.0,
+        "std": 0.0
+      },
+      "av_cyclist_min_ttc_s": {
+        "mean": 1.1847,
+        "std": 0.7027
+      },
+      "av_cyclist_ttc_risk_rate_pct": {
+        "mean": 4.377,
+        "std": 2.9911
+      },
+      "av_mean_stop_time_s": {
+        "mean": 7.9122,
+        "std": 5.3599
+      },
+      "av_mean_speed_mps": {
+        "mean": 7.0281,
+        "std": 1.0461
       },
       "blind_substeps_per_ep": {
         "mean": 0.0,
@@ -238,44 +238,44 @@
       "control_mode": "occluded_idm",
       "cyclist_los_occlusion": true,
       "episodes": 100,
-      "elapsed_s": 235.79,
-      "collision_ep_pct": 5.0,
+      "elapsed_s": 60.09,
+      "collision_ep_pct": 3.0,
       "total_collisions": {
-        "mean": 0.05,
-        "std": 0.2179
+        "mean": 0.03,
+        "std": 0.1706
       },
-      "cyclist_collision_ep_pct": 0.0,
+      "cyclist_collision_ep_pct": 1.0,
       "cyclist_collisions": {
-        "mean": 0.0,
-        "std": 0.0
+        "mean": 0.01,
+        "std": 0.0995
       },
       "av_passing_rate_pct": {
-        "mean": 97.2727,
-        "std": 5.3783
+        "mean": 98.4545,
+        "std": 4.0767
       },
       "cyclist_passing_rate_pct": {
-        "mean": 100.0,
-        "std": 0.0
+        "mean": 99.8333,
+        "std": 1.6583
       },
       "av_cyclist_min_ttc_s": {
-        "mean": 1.3162,
-        "std": 0.7605
+        "mean": 1.1662,
+        "std": 0.7185
       },
       "av_cyclist_ttc_risk_rate_pct": {
-        "mean": 3.6618,
-        "std": 2.6002
+        "mean": 4.3719,
+        "std": 2.9403
       },
       "av_mean_stop_time_s": {
-        "mean": 8.3178,
-        "std": 4.732
+        "mean": 7.8445,
+        "std": 5.4146
       },
       "av_mean_speed_mps": {
-        "mean": 6.6713,
-        "std": 0.9053
+        "mean": 7.0541,
+        "std": 1.0717
       },
       "blind_substeps_per_ep": {
-        "mean": 29.54,
-        "std": 37.9474
+        "mean": 24.88,
+        "std": 33.9279
       }
     }
   ],
@@ -286,7 +286,7 @@
       "control_mode": "idm",
       "cyclist_los_occlusion": true,
       "episodes": 20,
-      "elapsed_s": 45.2,
+      "elapsed_s": 12.8,
       "collision_ep_pct": 0.0,
       "total_collisions": {
         "mean": 0.0,
@@ -298,28 +298,28 @@
         "std": 0.0
       },
       "av_passing_rate_pct": {
-        "mean": 99.0909,
-        "std": 2.7273
+        "mean": 99.5455,
+        "std": 1.9813
       },
       "cyclist_passing_rate_pct": {
         "mean": 100.0,
         "std": 0.0
       },
       "av_cyclist_min_ttc_s": {
-        "mean": 1.1396,
-        "std": 0.6466
+        "mean": 1.186,
+        "std": 0.8392
       },
       "av_cyclist_ttc_risk_rate_pct": {
-        "mean": 3.6071,
-        "std": 2.7221
+        "mean": 4.5727,
+        "std": 2.7866
       },
       "av_mean_stop_time_s": {
-        "mean": 8.5368,
-        "std": 4.9318
+        "mean": 7.4377,
+        "std": 6.1043
       },
       "av_mean_speed_mps": {
-        "mean": 6.6991,
-        "std": 0.9088
+        "mean": 7.2984,
+        "std": 1.1587
       },
       "blind_substeps_per_ep": {
         "mean": 0.0,
@@ -332,7 +332,7 @@
       "control_mode": "occluded_idm",
       "cyclist_los_occlusion": false,
       "episodes": 20,
-      "elapsed_s": 44.62,
+      "elapsed_s": 11.36,
       "collision_ep_pct": 0.0,
       "total_collisions": {
         "mean": 0.0,
@@ -344,28 +344,28 @@
         "std": 0.0
       },
       "av_passing_rate_pct": {
-        "mean": 99.0909,
-        "std": 2.7273
+        "mean": 99.5455,
+        "std": 1.9813
       },
       "cyclist_passing_rate_pct": {
         "mean": 100.0,
         "std": 0.0
       },
       "av_cyclist_min_ttc_s": {
-        "mean": 1.1396,
-        "std": 0.6466
+        "mean": 1.186,
+        "std": 0.8392
       },
       "av_cyclist_ttc_risk_rate_pct": {
-        "mean": 3.6071,
-        "std": 2.7221
+        "mean": 4.5727,
+        "std": 2.7866
       },
       "av_mean_stop_time_s": {
-        "mean": 8.5368,
-        "std": 4.9318
+        "mean": 7.4377,
+        "std": 6.1043
       },
       "av_mean_speed_mps": {
-        "mean": 6.6991,
-        "std": 0.9088
+        "mean": 7.2984,
+        "std": 1.1587
       },
       "blind_substeps_per_ep": {
         "mean": 0.0,
@@ -378,40 +378,40 @@
       "control_mode": "rl",
       "cyclist_los_occlusion": true,
       "episodes": 30,
-      "elapsed_s": 75.8,
-      "collision_ep_pct": 76.67,
+      "elapsed_s": 21.12,
+      "collision_ep_pct": 73.33,
       "total_collisions": {
-        "mean": 1.1667,
-        "std": 0.969
+        "mean": 1.2333,
+        "std": 1.0546
       },
-      "cyclist_collision_ep_pct": 6.67,
+      "cyclist_collision_ep_pct": 3.33,
       "cyclist_collisions": {
-        "mean": 0.0667,
-        "std": 0.2494
+        "mean": 0.0333,
+        "std": 0.1795
       },
       "av_passing_rate_pct": {
-        "mean": 77.5758,
-        "std": 14.7958
+        "mean": 76.6667,
+        "std": 18.2851
       },
       "cyclist_passing_rate_pct": {
-        "mean": 98.8889,
-        "std": 4.1574
+        "mean": 99.4444,
+        "std": 2.9918
       },
       "av_cyclist_min_ttc_s": {
-        "mean": 1.1187,
-        "std": 0.7931
+        "mean": 0.9415,
+        "std": 0.5188
       },
       "av_cyclist_ttc_risk_rate_pct": {
-        "mean": 5.5239,
-        "std": 2.7136
+        "mean": 5.6345,
+        "std": 2.7323
       },
       "av_mean_stop_time_s": {
-        "mean": 11.5276,
-        "std": 6.1069
+        "mean": 11.0318,
+        "std": 6.9103
       },
       "av_mean_speed_mps": {
-        "mean": 5.7528,
-        "std": 1.1846
+        "mean": 5.8782,
+        "std": 1.245
       },
       "blind_substeps_per_ep": {
         "mean": 0.0,

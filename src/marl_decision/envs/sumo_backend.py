@@ -327,7 +327,7 @@ class SumoBackend:
         else:
             local_rng = np.random.default_rng()
 
-        applied: dict[str, tuple[int, float]] = {}
+        tls_specs: list[tuple[str, list[float], float]] = []
         for tls_id in conn.trafficlight.getIDList():
             logics = conn.trafficlight.getAllProgramLogics(tls_id)
             if not logics:
@@ -342,8 +342,19 @@ class SumoBackend:
             total_cycle = sum(durations)
             if total_cycle <= 0.0:
                 continue
+            tls_specs.append((str(tls_id), durations, total_cycle))
 
-            offset = _uniform(local_rng, 0.0, total_cycle)
+        applied: dict[str, tuple[int, float]] = {}
+        if not tls_specs:
+            return applied
+
+        # Sample ONE shared global clock offset so paired/coordinated traffic lights
+        # (e.g., 401529235 & 401529236 on the same intersection) stay strictly in-phase.
+        max_cycle = max(cycle for _, _, cycle in tls_specs)
+        shared_offset = _uniform(local_rng, 0.0, max_cycle)
+
+        for tls_id, durations, total_cycle in tls_specs:
+            offset = shared_offset % total_cycle
             elapsed = 0.0
             chosen_idx = 0
             remaining = max(0.5, durations[0])
@@ -358,7 +369,7 @@ class SumoBackend:
 
             conn.trafficlight.setPhase(tls_id, chosen_idx)
             conn.trafficlight.setPhaseDuration(tls_id, remaining)
-            applied[str(tls_id)] = (chosen_idx, float(remaining))
+            applied[tls_id] = (chosen_idx, float(remaining))
 
         return applied
 

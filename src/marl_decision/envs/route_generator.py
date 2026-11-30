@@ -283,9 +283,21 @@ class RouteGenerator:
                 if r.longitudinal_mixed_m <= 1.0e-9
             ]
             if not self._bicycle_routes:
-                self._bicycle_routes = list(self._sidepath_bicycle_routes)
+                raise ValueError(
+                    "cyclist_route_policy='dedicated_only' yielded 0 pure dedicated-cycleway routes."
+                )
         else:
-            self._bicycle_routes = list(self._sidepath_bicycle_routes)
+            self._bicycle_routes = [
+                r
+                for r in self._sidepath_bicycle_routes
+                if r.parallel_sidepath_mixed_m <= 1.0e-9
+            ]
+            if not self._bicycle_routes or not any(
+                r.uses_dedicated_cycleway for r in self._bicycle_routes
+            ):
+                raise ValueError(
+                    "cyclist_route_policy='sidepath_aware' yielded 0 dedicated-cycleway routes."
+                )
 
         if not self._passenger_routes:
             raise ValueError("No valid connected passenger routes found in network.")
@@ -723,6 +735,28 @@ class RouteGenerator:
                         continue
                     if _has_vclass_connection(from_edge, to_edge, "bicycle"):
                         unsafe.add((from_edge.getID(), to_edge.getID()))
+
+            # Also forbid unsignalized left-turn transitions from a mixed passenger road
+            # cutting across opposing motor traffic directly into a narrow (<=1.2m) bike-only
+            # cycleway stub (e.g., -30694533#1 -> -1076769602#0 at node 9873830132).
+            for conn in node.getConnections():
+                if str(conn.getDirection()).lower() != "l":
+                    continue
+                fe, te = conn.getFrom(), conn.getTo()
+                if fe is None or te is None:
+                    continue
+                if not (
+                    fe.allows("passenger")
+                    and fe.allows("bicycle")
+                    and (not te.allows("passenger"))
+                    and te.allows("bicycle")
+                ):
+                    continue
+                b_widths = [
+                    lane.getWidth() for lane in te.getLanes() if lane.allows("bicycle")
+                ]
+                if b_widths and min(b_widths) <= 1.2:
+                    unsafe.add((fe.getID(), te.getID()))
         return unsafe
 
     def _filter_bicycle_routes(
@@ -806,17 +840,17 @@ class RouteGenerator:
         length = float(edge.getLength())
         if not edge.allows("passenger"):
             return length
-        if length < float(self.config.max_mixed_crossing_len_m):
-            return length
-        if dedicated_only:
-            return length * float(self.config.mixed_carriageway_penalty)
         advanced = {
             "highway.primary",
             "highway.secondary",
             "highway.tertiary",
             "highway.trunk",
         }
-        if edge.getType() in advanced or edge.getID() in self._parallel_sidepath_mixed_edges:
+        if edge.getType() in advanced:
+            return max(length, 10.0) * float(self.config.mixed_carriageway_penalty)
+        if length < float(self.config.max_mixed_crossing_len_m):
+            return length
+        if dedicated_only or edge.getID() in self._parallel_sidepath_mixed_edges:
             return length * float(self.config.mixed_carriageway_penalty)
         return length
 
@@ -904,11 +938,17 @@ class RouteGenerator:
                     "highway.trunk",
                 }
                 for edge in path_edges:
-                    if not edge.allows("passenger") or edge.getLength() < max_crossing:
+                    if not edge.allows("passenger"):
+                        continue
+                    # Forbid mixed main-road/arterial/tertiary edges of ANY length
+                    # (including <5m split stubs inside 4-lane signalized intersections).
+                    if edge.getType() in advanced:
+                        forbidden = True
+                        break
+                    if edge.getLength() < max_crossing:
                         continue
                     if (
                         dedicated_only
-                        or edge.getType() in advanced
                         or edge.getID() in self._parallel_sidepath_mixed_edges
                     ):
                         forbidden = True
@@ -1104,20 +1144,26 @@ class RouteGenerator:
         policy = str(self.config.cyclist_route_policy).strip().lower()
 
         if policy == "dedicated_only":
-            pool = [r for r in pool if r.longitudinal_mixed_m <= 1.0e-9] or pool
-            cycleway_routes = list(pool)
+            cycleway_routes = [r for r in pool if r.longitudinal_mixed_m <= 1.0e-9]
+            if not cycleway_routes:
+                raise ValueError(
+                    "cyclist_route_policy='dedicated_only' found 0 pure dedicated-cycleway routes "
+                    "(refusing silent fallback to mixed carriageways)."
+                )
             mixed_routes: list[CandidateRoute] = []
         elif policy == "sidepath_aware":
-            # No long carriageway riding beside a parallel bike-only sidepath. Shared
-            # residential streets without a sidepath remain valid mixed-traffic routes.
-            pool = [r for r in pool if r.parallel_sidepath_mixed_m <= 1.0e-9] or pool
-            cycleway_routes = [r for r in pool if r.uses_dedicated_cycleway]
-            mixed_routes = [
-                r
-                for r in pool
-                if not r.uses_dedicated_cycleway
-                and r.parallel_sidepath_mixed_m <= 1.0e-9
+            # Use the clean sidepath-aware pool (dedicated cycleway corridors plus genuinely
+            # shared residential streets with no parallel sidepath), drawn proportionally by
+            # entry load — no forced 50:50 mixed-route alternation and no silent fallback.
+            clean_pool = [
+                r for r in pool if r.parallel_sidepath_mixed_m <= 1.0e-9
             ]
+            if not clean_pool or not any(r.uses_dedicated_cycleway for r in clean_pool):
+                raise ValueError(
+                    "cyclist_route_policy='sidepath_aware' found 0 dedicated-cycleway routes "
+                    "(refusing silent fallback to mixed carriageways)."
+                )
+            return self._balanced_draw_by_entry(clean_pool, count, rng)
         else:  # balanced_legacy (ablation / backward-compatible stress test)
             cycleway_routes = [r for r in pool if r.uses_dedicated_cycleway]
             mixed_routes = [r for r in pool if not r.uses_dedicated_cycleway]
@@ -1382,6 +1428,10 @@ class RouteGenerator:
         # Write vehicles sorted by depart time
         vehicles_meta: list[tuple[str, str, float, list[str]]] = []
         cyclist_route_stats: dict[str, dict[str, float]] = {}
+        cyclist_route_counts: dict[tuple[str, ...], int] = defaultdict(int)
+        for _vid, role, _vtype, _depart_t, route in scheduled:
+            if role == "cyclist":
+                cyclist_route_counts[route.edges] += 1
         for vid, role, vtype, depart_t, route in scheduled:
             veh_attrs: dict[str, str] = {
                 "id": vid,
@@ -1410,6 +1460,8 @@ class RouteGenerator:
                     "parallel_sidepath_mixed_m": round(
                         float(route.parallel_sidepath_mixed_m), 3
                     ),
+                    "uses_dedicated_cycleway": 1.0 if route.uses_dedicated_cycleway else 0.0,
+                    "route_reuse_count": float(cyclist_route_counts[route.edges]),
                 }
 
         ET.indent(root, space="    ")

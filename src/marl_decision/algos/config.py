@@ -40,7 +40,10 @@ class AlgoConfig:
     shield_calib_window_episodes: int = 40
     shield_min_calib_episodes: int = 20
     shield_static_calib: bool = False
-    shield_imitation_coef: float = 0.002
+    shield_ordered_projection: bool = True
+    shield_imitation_coef: float = 0.0
+    shield_motor_vehicle_gating: bool = True
+    shield_hysteresis_steps: int = 2
     use_lagrangian: bool = False
 
     # Cost & Lagrangian hyperparameters (costs logged in M1+M2 without gradient updates)
@@ -78,6 +81,8 @@ class AlgoConfig:
     total_timesteps: int = 500_000
     eval_interval_updates: int = 20
     eval_episodes: int = 5
+    eval_seed: int | None = None
+    eval_min_steps: int = 0
     save_interval_updates: int = 20
     device: str = "cpu"
     schema_version: str = SCHEMA_VERSION
@@ -138,7 +143,10 @@ class AlgoConfig:
             shield_calib_window_episodes=int(cfg.get("shield_calib_window_episodes", 40)),
             shield_min_calib_episodes=int(cfg.get("shield_min_calib_episodes", 20)),
             shield_static_calib=bool(cfg.get("shield_static_calib", False)),
-            shield_imitation_coef=float(cfg.get("shield_imitation_coef", 0.002)),
+            shield_ordered_projection=bool(cfg.get("shield_ordered_projection", True)),
+            shield_imitation_coef=float(cfg.get("shield_imitation_coef", 0.0)),
+            shield_motor_vehicle_gating=bool(cfg.get("shield_motor_vehicle_gating", True)),
+            shield_hysteresis_steps=int(cfg.get("shield_hysteresis_steps", 2)),
             use_lagrangian=bool(cfg.get("use_lagrangian", False)),
             cost_limit=float(cfg.get("cost_limit", 0.05)),
             lagrangian_lr=float(cfg.get("lagrangian_lr", 1e-2)),
@@ -170,6 +178,10 @@ class AlgoConfig:
             total_timesteps=int(cfg.get("total_timesteps", 500_000)),
             eval_interval_updates=int(cfg.get("eval_interval_updates", 20)),
             eval_episodes=int(cfg.get("eval_episodes", 5)),
+            eval_seed=(
+                None if cfg.get("eval_seed") is None else int(cfg.get("eval_seed"))
+            ),
+            eval_min_steps=int(cfg.get("eval_min_steps", 0)),
             save_interval_updates=int(cfg.get("save_interval_updates", 20)),
             device=str(cfg.get("device", "cpu")),
             schema_version=str(cfg.get("schema_version", SCHEMA_VERSION)),

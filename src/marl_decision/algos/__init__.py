@@ -11,7 +11,12 @@ from marl_decision.algos.config import (
     SCHEMA_VERSION,
     AlgoConfig,
 )
-from marl_decision.algos.networks import ActorCriticPolicy, EntityAttnEncoder, MLPEncoder
+from marl_decision.algos.networks import (
+    ActorCriticPolicy,
+    EntityAttnEncoder,
+    MLPEncoder,
+    ordered_shield_project_logits,
+)
 from marl_decision.algos.ppo import CheckpointPolicy, MAPPOTrainer
 from marl_decision.algos.shield import LagrangianMultiplier, PreSamplingShield
 from marl_decision.algos.stubs import (
@@ -29,6 +34,7 @@ __all__ = [
     "ActorCriticPolicy",
     "EntityAttnEncoder",
     "MLPEncoder",
+    "ordered_shield_project_logits",
     "BeliefModule",
     "compute_batch_belief_targets",
     "compute_masked_belief_loss",

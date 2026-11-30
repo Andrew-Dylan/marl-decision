@@ -113,10 +113,13 @@ class CheckpointPolicy:
         *,
         stochastic: bool = False,
         device: str = "cpu",
+        shield_motor_vehicle_gating: bool | None = None,
     ) -> CheckpointPolicy:
         """Load and validate a saved ``.pt`` checkpoint."""
         ckpt = torch.load(str(checkpoint_path), map_location=device, weights_only=False)
         algo_cfg = AlgoConfig.from_dict(ckpt["algo_config"])
+        if shield_motor_vehicle_gating is not None:
+            algo_cfg.shield_motor_vehicle_gating = bool(shield_motor_vehicle_gating)
         ckpt_schema = _validate_ckpt_schema(str(ckpt.get("schema_version", "")), algo_cfg)
         env_meta = ckpt["env_meta"]
         obs_dim = int(env_meta["obs_dim"])
@@ -192,6 +195,7 @@ class CheckpointPolicy:
         if seed is not None:
             torch.manual_seed(int(seed))
         self._rnn_states.clear()
+        self.shield.reset_hysteresis()
         self._ep_active_decisions = 0
         self._ep_shield_interventions = 0
         self._ep_vis_shield_triggers = 0
@@ -265,6 +269,7 @@ class CheckpointPolicy:
             obs_np,
             env_mask_np,
             belief_probs=belief_probs_np,
+            agent_ids=(agent_id,),
         )
         env_mask_t = torch.as_tensor(env_mask_np, dtype=torch.bool, device=self.device).unsqueeze(0)
         shield_mask_t = (
@@ -517,7 +522,11 @@ class MAPPOTrainer:
         self._step_in_ep: int = 0
         self._cur_ep_returns: dict[str, float] = {}
         self._cur_ep_cost_sum: float = 0.0
+        self._cur_ep_coll_cost_sum: float = 0.0
+        self._cur_ep_seen_avs: set[str] = set()
         self._cur_ep_active_agent_steps: int = 0
+        self._rollout_ep_costs: list[float] = []
+        self._rollout_ep_coll_costs: list[float] = []
         self._ep_belief_preds: dict[int, list[np.ndarray]] = {
             i: [] for i in range(self.num_agents)
         }
@@ -555,13 +564,18 @@ class MAPPOTrainer:
         self._step_in_ep = 0
         self._cur_ep_returns = {}
         self._cur_ep_cost_sum = 0.0
+        self._cur_ep_coll_cost_sum = 0.0
+        self._cur_ep_seen_avs = set()
         self._cur_ep_active_agent_steps = 0
+        self._rollout_ep_costs = []
+        self._rollout_ep_coll_costs = []
         for i in range(self.num_agents):
             self._ep_belief_preds[i].clear()
             self._ep_belief_targets[i].clear()
 
     def _start_episode(self, env: Any) -> None:
         self._flush_all_belief_episodes()
+        self.shield.reset_hysteresis()
         ep_seed = int(self.rng.integers(0, 2**31 - 1))
         obs, infos = env.reset(seed=ep_seed)
         self._cur_obs = obs
@@ -571,12 +585,16 @@ class MAPPOTrainer:
         self._step_in_ep = 0
         self._cur_ep_returns = {aid: 0.0 for aid in self.agent_ids}
         self._cur_ep_cost_sum = 0.0
+        self._cur_ep_coll_cost_sum = 0.0
+        self._cur_ep_seen_avs = set()
         self._cur_ep_active_agent_steps = 0
 
     def collect_rollout(self, env: Any) -> RolloutBuffer:
         """Collect ``config.rollout_steps`` synchronous transitions and compute reward/cost GAE."""
         self.policy.eval()
         self.buffer.reset()
+        self._rollout_ep_costs = []
+        self._rollout_ep_coll_costs = []
 
         self.shield.max_speed = float(getattr(env, "max_speed", self.shield.max_speed))
         self.shield.perception_range = float(env.obs_config.perception_range)
@@ -637,6 +655,7 @@ class MAPPOTrainer:
                     env_mask_arr,
                     belief_probs=belief_probs_np if b_logits_t is not None else None,
                     active_mask=was_active_arr,
+                    agent_ids=self.agent_ids,
                 )
                 shield_mask_t = torch.as_tensor(shield_mask_arr, dtype=torch.bool, device=self.device)
                 logits_t, raw_argmax_t, eff_mask_t, _ = self.policy.logits_from_features(
@@ -663,6 +682,7 @@ class MAPPOTrainer:
                 )
 
             acts_np = acts_t.cpu().numpy()
+            raw_acts_np = raw_argmax_t.cpu().numpy()
             logp_np = logp_t.cpu().numpy()
             val_np = val_t.cpu().numpy()
             cost_val_np = cost_val_t.cpu().numpy()
@@ -715,6 +735,9 @@ class MAPPOTrainer:
                     )
                     cost_arr[i] = c_val
                     self._cur_ep_cost_sum += c_val
+                    if bool(n_info.get("collided", False)):
+                        self._cur_ep_coll_cost_sum += 1.0
+                    self._cur_ep_seen_avs.add(aid)
                     self._cur_ep_active_agent_steps += 1
                     intervened_np[i] = bool(intervened_np[i])
                 else:
@@ -744,6 +767,7 @@ class MAPPOTrainer:
                 global_state=g_state,
                 next_global_state=next_g_state,
                 actions=acts_np,
+                raw_actions=raw_acts_np,
                 logprobs=logp_np,
                 rewards=rew_arr,
                 costs=cost_arr,
@@ -785,11 +809,19 @@ class MAPPOTrainer:
                         break
                 if ep_m is None:
                     ep_m = env.get_episode_metrics().to_dict()
+                n_seen_avs = max(len(self._cur_ep_seen_avs), 1)
+                ep_cost = float(self._cur_ep_cost_sum) / float(n_seen_avs)
+                ep_coll_cost = float(self._cur_ep_coll_cost_sum) / float(n_seen_avs)
                 ep_m["episode_id"] = self._episode_id
                 ep_m["mean_av_return"] = float(np.mean(list(self._cur_ep_returns.values())))
                 ep_m["mean_step_cost"] = (
                     self._cur_ep_cost_sum / max(self._cur_ep_active_agent_steps, 1)
                 )
+                ep_m["episode_cost"] = ep_cost
+                ep_m["episode_coll_cost"] = ep_coll_cost
+                ep_m["episode_total_cost"] = float(self._cur_ep_cost_sum)
+                self._rollout_ep_costs.append(ep_cost)
+                self._rollout_ep_coll_costs.append(ep_coll_cost)
                 self.completed_episodes.append(ep_m)
                 self._start_episode(env)
             else:
@@ -863,7 +895,12 @@ class MAPPOTrainer:
                 "active_steps": 0.0,
                 "mean_step_reward": 0.0,
                 "mean_step_cost": float(np.mean(buf.costs[:t_len])) if t_len else 0.0,
+                "mean_episode_cost": 0.0,
+                "mean_episode_coll_cost": 0.0,
                 "shield_intervention_rate": 0.0,
+                "raw_act_dist": [0.0] * self.num_actions,
+                "raw_act_accel_frac": 0.0,
+                "raw_act_brake_frac": 0.0,
                 "shield_imitation_loss": 0.0,
                 "lr": cur_lr,
                 "epochs_ran": 0.0,
@@ -1131,7 +1168,43 @@ class MAPPOTrainer:
 
         self.update_count += 1
         mean_step_cost = float(np.mean(buf.costs[:t_len][active_mask]))
-        self.lagrangian.update(mean_step_cost)
+        if self._rollout_ep_costs:
+            mean_episode_cost = float(np.mean(self._rollout_ep_costs))
+            mean_episode_coll_cost = float(np.mean(self._rollout_ep_coll_costs))
+        else:
+            # Fallback for short rollouts or directly populated external buffers:
+            # aggregate per-episode cost from buffer episode_ids normalized by active agents.
+            ep_ids_t = buf.episode_ids[:t_len]
+            unique_eps = np.unique(ep_ids_t)
+            buf_ep_costs: list[float] = []
+            for eid in unique_eps:
+                ep_rows = ep_ids_t == eid
+                ep_act = active_mask[ep_rows]
+                if not np.any(ep_act):
+                    continue
+                n_ag_ep = max(int(np.sum(np.any(ep_act, axis=0))), 1)
+                buf_ep_costs.append(float(np.sum(buf.costs[:t_len][ep_rows][ep_act])) / float(n_ag_ep))
+            if buf_ep_costs:
+                mean_episode_cost = float(np.mean(buf_ep_costs))
+            else:
+                n_seen_partial = max(len(self._cur_ep_seen_avs), 1)
+                mean_episode_cost = float(self._cur_ep_cost_sum) / float(n_seen_partial)
+            mean_episode_coll_cost = 0.0
+        self.lagrangian.update(mean_episode_cost)
+
+        raw_active = buf.raw_actions[:t_len][active_mask]
+        raw_counts = np.bincount(
+            np.clip(raw_active, 0, max(self.num_actions - 1, 0)),
+            minlength=self.num_actions,
+        ).astype(np.float64)
+        raw_total = max(float(raw_counts.sum()), 1.0)
+        raw_act_dist = [round(float(c / raw_total), 6) for c in raw_counts]
+        raw_act_accel_frac = float(
+            (raw_counts[1] + raw_counts[2]) / raw_total if self.num_actions >= 3 else 0.0
+        )
+        raw_act_brake_frac = float(
+            (raw_counts[3] + raw_counts[4]) / raw_total if self.num_actions >= 5 else 0.0
+        )
 
         if (
             self.config.use_shield
@@ -1160,9 +1233,14 @@ class MAPPOTrainer:
             "active_steps": float(active_count),
             "mean_step_reward": float(np.mean(buf.rewards[:t_len][active_mask])),
             "mean_step_cost": mean_step_cost,
+            "mean_episode_cost": mean_episode_cost,
+            "mean_episode_coll_cost": mean_episode_coll_cost,
             "shield_intervention_rate": float(
                 np.mean(buf.shield_intervened[:t_len][active_mask])
             ),
+            "raw_act_dist": raw_act_dist,
+            "raw_act_accel_frac": raw_act_accel_frac,
+            "raw_act_brake_frac": raw_act_brake_frac,
             "shield_imitation_loss": float(np.mean(shd_imit_losses)) if shd_imit_losses else 0.0,
             "lr": cur_lr,
             "epochs_ran": float(epochs_ran),

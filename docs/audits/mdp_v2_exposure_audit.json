@@ -19,7 +19,7 @@
         0,
         99
       ],
-      "elapsed_s": 56.31,
+      "elapsed_s": 11.91,
       "safety_and_efficiency": {
         "collision_ep_rate_pct": 0.0,
         "total_collisions": {
@@ -32,57 +32,57 @@
           "std": 0.0
         },
         "av_passing_rate_pct": {
-          "mean": 99.75,
-          "std": 2.4875
+          "mean": 100.0,
+          "std": 0.0
         },
         "cyclist_passing_rate_pct": {
           "mean": 100.0,
           "std": 0.0
         },
         "av_cyclist_min_ttc_s": {
-          "mean": 2.3595,
-          "std": 1.1145
+          "mean": 2.8227,
+          "std": 1.2857
         }
       },
       "exposure": {
-        "total_av_steps": 70228,
-        "total_in_range_pair_steps": 24256,
-        "occluded_pair_steps": 1485,
-        "occluded_pair_pct": 6.122,
-        "episodes_with_any_occ_pct": 69.0,
-        "episodes_with_risk_occ_pct": 47.0,
-        "total_occ_events_total": 182,
+        "total_av_steps": 69631,
+        "total_in_range_pair_steps": 25774,
+        "occluded_pair_steps": 1664,
+        "occluded_pair_pct": 6.456,
+        "episodes_with_any_occ_pct": 81.0,
+        "episodes_with_risk_occ_pct": 55.0,
+        "total_occ_events_total": 234,
         "total_occ_events_per_ep": {
-          "mean": 1.82,
-          "std": 2.0168
+          "mean": 2.34,
+          "std": 2.0407
         },
-        "risk_weighted_occ_events_total": 81,
+        "risk_weighted_occ_events_total": 99,
         "risk_weighted_occ_events_per_ep": {
-          "mean": 0.81,
-          "std": 1.1721
+          "mean": 0.99,
+          "std": 1.1958
         },
         "duration_s": {
-          "mean": 2.163,
-          "std": 4.2668,
-          "p50": 0.6,
-          "p90": 6.4
+          "mean": 1.3535,
+          "std": 2.5595,
+          "p50": 0.8,
+          "p90": 2.28
         },
         "reveal_dist_m": {
-          "mean": 29.7657,
-          "std": 11.1524
+          "mean": 28.7461,
+          "std": 11.0515
         },
         "reveal_ttc_s": {
-          "mean": 4.9363,
-          "std": 0.3953
+          "mean": 4.9821,
+          "std": 0.1761
         }
       },
       "cues_and_reappearance": {
-        "seen_within_3s_prior_pct": 87.65,
+        "seen_within_3s_prior_pct": 85.86,
         "seen_gt_3s_prior_pct": 0.0,
-        "never_seen_prior_pct": 12.35,
-        "occluder_slow_or_braking_pct": 41.98,
-        "reappear_vis_le_3s_count": 77,
-        "reappear_vis_le_3s_pct": 95.06,
+        "never_seen_prior_pct": 14.14,
+        "occluder_slow_or_braking_pct": 34.34,
+        "reappear_vis_le_3s_count": 98,
+        "reappear_vis_le_3s_pct": 98.99,
         "reappear_vis_gt_3s_count": 0,
         "reappear_vis_gt_3s_pct": 0.0
       },
@@ -93,12 +93,12 @@
           "mean": 0.0,
           "std": 0.0
         },
-        "nv2_seen_prior_no_reappear_count": 4,
-        "nv2_seen_within_3s_prior_subcount": 4,
-        "nv2_pct": 4.94,
+        "nv2_seen_prior_no_reappear_count": 1,
+        "nv2_seen_within_3s_prior_subcount": 1,
+        "nv2_pct": 1.01,
         "nv2_per_ep": {
-          "mean": 0.04,
-          "std": 0.196
+          "mean": 0.01,
+          "std": 0.0995
         },
         "nv3a_horizon_truncated_count": 0,
         "nv3a_pct": 0.0,
@@ -139,20 +139,20 @@
       },
       "conflict_visibility_2x2_pairs_per_ep": {
         "right_hook_or_lateral_turn_x_occluded": {
-          "mean": 1.58,
-          "std": 4.729
+          "mean": 3.75,
+          "std": 6.8152
         },
         "right_hook_or_lateral_turn_x_visible": {
-          "mean": 26.98,
-          "std": 27.3093
+          "mean": 65.0,
+          "std": 66.3364
         },
         "other_conflict_x_occluded": {
-          "mean": 9.82,
-          "std": 17.3057
+          "mean": 10.77,
+          "std": 17.13
         },
         "other_conflict_x_visible": {
-          "mean": 161.77,
-          "std": 87.061
+          "mean": 138.52,
+          "std": 68.3246
         }
       }
     },
@@ -164,7 +164,7 @@
         0,
         99
       ],
-      "elapsed_s": 58.41,
+      "elapsed_s": 12.89,
       "safety_and_efficiency": {
         "collision_ep_rate_pct": 0.0,
         "total_collisions": {
@@ -177,57 +177,57 @@
           "std": 0.0
         },
         "av_passing_rate_pct": {
-          "mean": 99.75,
-          "std": 2.4875
+          "mean": 100.0,
+          "std": 0.0
         },
         "cyclist_passing_rate_pct": {
           "mean": 100.0,
           "std": 0.0
         },
         "av_cyclist_min_ttc_s": {
-          "mean": 2.3628,
-          "std": 1.1591
+          "mean": 2.8476,
+          "std": 1.2875
         }
       },
       "exposure": {
-        "total_av_steps": 70176,
-        "total_in_range_pair_steps": 24245,
-        "occluded_pair_steps": 1463,
-        "occluded_pair_pct": 6.034,
-        "episodes_with_any_occ_pct": 69.0,
-        "episodes_with_risk_occ_pct": 47.0,
-        "total_occ_events_total": 181,
+        "total_av_steps": 69615,
+        "total_in_range_pair_steps": 25804,
+        "occluded_pair_steps": 1659,
+        "occluded_pair_pct": 6.429,
+        "episodes_with_any_occ_pct": 81.0,
+        "episodes_with_risk_occ_pct": 55.0,
+        "total_occ_events_total": 233,
         "total_occ_events_per_ep": {
-          "mean": 1.81,
-          "std": 2.0134
+          "mean": 2.33,
+          "std": 2.0448
         },
-        "risk_weighted_occ_events_total": 80,
+        "risk_weighted_occ_events_total": 99,
         "risk_weighted_occ_events_per_ep": {
-          "mean": 0.8,
-          "std": 1.1662
+          "mean": 0.99,
+          "std": 1.1958
         },
         "duration_s": {
-          "mean": 2.1375,
-          "std": 4.2654,
+          "mean": 1.3475,
+          "std": 2.5577,
           "p50": 0.6,
-          "p90": 5.88
+          "p90": 2.28
         },
         "reveal_dist_m": {
-          "mean": 29.6399,
-          "std": 11.2658
+          "mean": 28.6485,
+          "std": 11.1045
         },
         "reveal_ttc_s": {
-          "mean": 4.9354,
-          "std": 0.3978
+          "mean": 4.9821,
+          "std": 0.1761
         }
       },
       "cues_and_reappearance": {
-        "seen_within_3s_prior_pct": 87.5,
+        "seen_within_3s_prior_pct": 85.86,
         "seen_gt_3s_prior_pct": 0.0,
-        "never_seen_prior_pct": 12.5,
-        "occluder_slow_or_braking_pct": 42.5,
-        "reappear_vis_le_3s_count": 76,
-        "reappear_vis_le_3s_pct": 95.0,
+        "never_seen_prior_pct": 14.14,
+        "occluder_slow_or_braking_pct": 34.34,
+        "reappear_vis_le_3s_count": 98,
+        "reappear_vis_le_3s_pct": 98.99,
         "reappear_vis_gt_3s_count": 0,
         "reappear_vis_gt_3s_pct": 0.0
       },
@@ -238,12 +238,12 @@
           "mean": 0.0,
           "std": 0.0
         },
-        "nv2_seen_prior_no_reappear_count": 4,
-        "nv2_seen_within_3s_prior_subcount": 4,
-        "nv2_pct": 5.0,
+        "nv2_seen_prior_no_reappear_count": 1,
+        "nv2_seen_within_3s_prior_subcount": 1,
+        "nv2_pct": 1.01,
         "nv2_per_ep": {
-          "mean": 0.04,
-          "std": 0.196
+          "mean": 0.01,
+          "std": 0.0995
         },
         "nv3a_horizon_truncated_count": 0,
         "nv3a_pct": 0.0,
@@ -284,20 +284,20 @@
       },
       "conflict_visibility_2x2_pairs_per_ep": {
         "right_hook_or_lateral_turn_x_occluded": {
-          "mean": 1.57,
-          "std": 4.6888
+          "mean": 3.71,
+          "std": 6.7636
         },
         "right_hook_or_lateral_turn_x_visible": {
-          "mean": 27.16,
-          "std": 27.7145
+          "mean": 65.06,
+          "std": 66.2687
         },
         "other_conflict_x_occluded": {
-          "mean": 9.61,
-          "std": 16.4559
+          "mean": 10.76,
+          "std": 17.1331
         },
         "other_conflict_x_visible": {
-          "mean": 161.89,
-          "std": 87.1126
+          "mean": 138.8,
+          "std": 69.4046
         }
       }
     },
@@ -309,95 +309,95 @@
         0,
         99
       ],
-      "elapsed_s": 64.23,
+      "elapsed_s": 13.75,
       "safety_and_efficiency": {
-        "collision_ep_rate_pct": 57.0,
+        "collision_ep_rate_pct": 61.0,
         "total_collisions": {
-          "mean": 0.7,
-          "std": 0.7
+          "mean": 0.76,
+          "std": 0.6946
         },
-        "cyclist_collision_ep_rate_pct": 21.0,
+        "cyclist_collision_ep_rate_pct": 17.0,
         "cyclist_collisions": {
-          "mean": 0.21,
-          "std": 0.4073
+          "mean": 0.17,
+          "std": 0.3756
         },
         "av_passing_rate_pct": {
-          "mean": 73.75,
-          "std": 24.0767
+          "mean": 71.75,
+          "std": 26.1379
         },
         "cyclist_passing_rate_pct": {
-          "mean": 89.5,
-          "std": 20.3654
+          "mean": 91.5,
+          "std": 18.7816
         },
         "av_cyclist_min_ttc_s": {
-          "mean": 1.5697,
-          "std": 1.5945
+          "mean": 1.8647,
+          "std": 1.6011
         }
       },
       "exposure": {
-        "total_av_steps": 76169,
-        "total_in_range_pair_steps": 19914,
-        "occluded_pair_steps": 840,
-        "occluded_pair_pct": 4.218,
-        "episodes_with_any_occ_pct": 60.0,
-        "episodes_with_risk_occ_pct": 43.0,
-        "total_occ_events_total": 142,
+        "total_av_steps": 74584,
+        "total_in_range_pair_steps": 22203,
+        "occluded_pair_steps": 1334,
+        "occluded_pair_pct": 6.008,
+        "episodes_with_any_occ_pct": 76.0,
+        "episodes_with_risk_occ_pct": 50.0,
+        "total_occ_events_total": 204,
         "total_occ_events_per_ep": {
-          "mean": 1.42,
-          "std": 1.7446
+          "mean": 2.04,
+          "std": 2.0684
         },
-        "risk_weighted_occ_events_total": 62,
+        "risk_weighted_occ_events_total": 88,
         "risk_weighted_occ_events_per_ep": {
-          "mean": 0.62,
-          "std": 0.9031
+          "mean": 0.88,
+          "std": 1.1686
         },
         "duration_s": {
-          "mean": 1.2839,
-          "std": 2.1347,
-          "p50": 0.6,
-          "p90": 2.54
+          "mean": 1.3455,
+          "std": 1.6056,
+          "p50": 0.8,
+          "p90": 3.0
         },
         "reveal_dist_m": {
-          "mean": 31.4719,
-          "std": 12.195
+          "mean": 28.4841,
+          "std": 11.7547
         },
         "reveal_ttc_s": {
-          "mean": 4.9279,
-          "std": 0.3964
+          "mean": 4.9668,
+          "std": 0.2852
         }
       },
       "cues_and_reappearance": {
-        "seen_within_3s_prior_pct": 85.48,
+        "seen_within_3s_prior_pct": 81.82,
         "seen_gt_3s_prior_pct": 0.0,
-        "never_seen_prior_pct": 14.52,
-        "occluder_slow_or_braking_pct": 40.32,
-        "reappear_vis_le_3s_count": 55,
-        "reappear_vis_le_3s_pct": 88.71,
+        "never_seen_prior_pct": 18.18,
+        "occluder_slow_or_braking_pct": 36.36,
+        "reappear_vis_le_3s_count": 75,
+        "reappear_vis_le_3s_pct": 85.23,
         "reappear_vis_gt_3s_count": 0,
         "reappear_vis_gt_3s_pct": 0.0
       },
       "never_visible_3class": {
-        "nv1_true_lifetime_blind_count": 0,
-        "nv1_pct": 0.0,
+        "nv1_true_lifetime_blind_count": 2,
+        "nv1_pct": 2.27,
         "nv1_per_ep": {
-          "mean": 0.0,
-          "std": 0.0
-        },
-        "nv2_seen_prior_no_reappear_count": 2,
-        "nv2_seen_within_3s_prior_subcount": 2,
-        "nv2_pct": 3.23,
-        "nv2_per_ep": {
           "mean": 0.02,
           "std": 0.14
         },
-        "nv3a_horizon_truncated_count": 1,
-        "nv3a_pct": 1.61,
+        "nv2_seen_prior_no_reappear_count": 5,
+        "nv2_seen_within_3s_prior_subcount": 5,
+        "nv2_pct": 5.68,
+        "nv2_per_ep": {
+          "mean": 0.05,
+          "std": 0.2598
+        },
+        "nv3a_horizon_truncated_count": 2,
+        "nv3a_pct": 2.27,
         "nv3a_per_ep": {
-          "mean": 0.01,
-          "std": 0.0995
+          "mean": 0.02,
+          "std": 0.14
         },
         "nv3b_collision_terminated_count": 4,
-        "nv3b_pct": 6.45,
+        "nv3b_pct": 4.55,
         "nv3b_per_ep": {
           "mean": 0.04,
           "std": 0.196
@@ -429,20 +429,20 @@
       },
       "conflict_visibility_2x2_pairs_per_ep": {
         "right_hook_or_lateral_turn_x_occluded": {
-          "mean": 0.66,
-          "std": 1.5442
+          "mean": 2.02,
+          "std": 4.9618
         },
         "right_hook_or_lateral_turn_x_visible": {
-          "mean": 18.21,
-          "std": 19.5833
+          "mean": 44.41,
+          "std": 44.5015
         },
         "other_conflict_x_occluded": {
-          "mean": 5.31,
-          "std": 10.0893
+          "mean": 8.02,
+          "std": 10.7415
         },
         "other_conflict_x_visible": {
-          "mean": 133.14,
-          "std": 77.3096
+          "mean": 128.88,
+          "std": 77.2885
         }
       }
     },
@@ -454,7 +454,7 @@
         0,
         99
       ],
-      "elapsed_s": 131.5,
+      "elapsed_s": 34.46,
       "safety_and_efficiency": {
         "collision_ep_rate_pct": 0.0,
         "total_collisions": {
@@ -467,79 +467,79 @@
           "std": 0.0
         },
         "av_passing_rate_pct": {
-          "mean": 98.2857,
-          "std": 4.6423
+          "mean": 99.4286,
+          "std": 2.7994
         },
         "cyclist_passing_rate_pct": {
           "mean": 100.0,
           "std": 0.0
         },
         "av_cyclist_min_ttc_s": {
-          "mean": 1.9646,
-          "std": 1.1321
+          "mean": 1.8962,
+          "std": 0.9642
         }
       },
       "exposure": {
-        "total_av_steps": 140425,
-        "total_in_range_pair_steps": 112648,
-        "occluded_pair_steps": 24098,
-        "occluded_pair_pct": 21.392,
+        "total_av_steps": 136910,
+        "total_in_range_pair_steps": 104856,
+        "occluded_pair_steps": 18937,
+        "occluded_pair_pct": 18.06,
         "episodes_with_any_occ_pct": 100.0,
-        "episodes_with_risk_occ_pct": 99.0,
-        "total_occ_events_total": 1597,
+        "episodes_with_risk_occ_pct": 97.0,
+        "total_occ_events_total": 1668,
         "total_occ_events_per_ep": {
-          "mean": 15.97,
-          "std": 7.0519
+          "mean": 16.68,
+          "std": 7.0567
         },
-        "risk_weighted_occ_events_total": 809,
+        "risk_weighted_occ_events_total": 757,
         "risk_weighted_occ_events_per_ep": {
-          "mean": 8.09,
-          "std": 3.9423
+          "mean": 7.57,
+          "std": 4.4593
         },
         "duration_s": {
-          "mean": 4.0047,
-          "std": 8.0306,
-          "p50": 1.0,
-          "p90": 10.44
+          "mean": 2.5569,
+          "std": 6.1073,
+          "p50": 0.8,
+          "p90": 5.4
         },
         "reveal_dist_m": {
-          "mean": 29.625,
-          "std": 12.0691
+          "mean": 29.4495,
+          "std": 11.9275
         },
         "reveal_ttc_s": {
-          "mean": 4.9725,
-          "std": 0.2281
+          "mean": 4.9777,
+          "std": 0.2176
         }
       },
       "cues_and_reappearance": {
-        "seen_within_3s_prior_pct": 79.98,
-        "seen_gt_3s_prior_pct": 0.0,
-        "never_seen_prior_pct": 20.02,
-        "occluder_slow_or_braking_pct": 53.03,
-        "reappear_vis_le_3s_count": 733,
-        "reappear_vis_le_3s_pct": 90.61,
-        "reappear_vis_gt_3s_count": 1,
-        "reappear_vis_gt_3s_pct": 0.12
+        "seen_within_3s_prior_pct": 84.02,
+        "seen_gt_3s_prior_pct": 0.13,
+        "never_seen_prior_pct": 15.85,
+        "occluder_slow_or_braking_pct": 41.35,
+        "reappear_vis_le_3s_count": 720,
+        "reappear_vis_le_3s_pct": 95.11,
+        "reappear_vis_gt_3s_count": 0,
+        "reappear_vis_gt_3s_pct": 0.0
       },
       "never_visible_3class": {
-        "nv1_true_lifetime_blind_count": 11,
-        "nv1_pct": 1.36,
+        "nv1_true_lifetime_blind_count": 3,
+        "nv1_pct": 0.4,
         "nv1_per_ep": {
-          "mean": 0.11,
-          "std": 0.3129
+          "mean": 0.03,
+          "std": 0.1706
         },
-        "nv2_seen_prior_no_reappear_count": 52,
-        "nv2_seen_within_3s_prior_subcount": 52,
-        "nv2_pct": 6.43,
+        "nv2_seen_prior_no_reappear_count": 29,
+        "nv2_seen_within_3s_prior_subcount": 28,
+        "nv2_pct": 3.83,
         "nv2_per_ep": {
-          "mean": 0.52,
-          "std": 0.7935
+          "mean": 0.29,
+          "std": 0.5709
         },
-        "nv3a_horizon_truncated_count": 12,
-        "nv3a_pct": 1.48,
+        "nv3a_horizon_truncated_count": 5,
+        "nv3a_pct": 0.66,
         "nv3a_per_ep": {
-          "mean": 0.12,
-          "std": 0.4956
+          "mean": 0.05,
+          "std": 0.2958
         },
         "nv3b_collision_terminated_count": 0,
         "nv3b_pct": 0.0,
@@ -549,10 +549,10 @@
         }
       },
       "slot_and_overflow_diagnostics": {
-        "primary_occluder_in_top5_pct": 97.49,
-        "primary_occluder_in_top6_pct": 98.86,
-        "kc2_raw_overflow_pct": 2.3372,
-        "kc2_conflict_overflow_pct": 2.1706,
+        "primary_occluder_in_top5_pct": 90.64,
+        "primary_occluder_in_top6_pct": 94.86,
+        "kc2_raw_overflow_pct": 1.7347,
+        "kc2_conflict_overflow_pct": 1.6361,
         "kc4_raw_overflow_pct": 0.0,
         "kc4_conflict_overflow_pct": 0.0,
         "kc6_raw_overflow_pct": 0.0,
@@ -574,20 +574,20 @@
       },
       "conflict_visibility_2x2_pairs_per_ep": {
         "right_hook_or_lateral_turn_x_occluded": {
-          "mean": 22.29,
-          "std": 25.3576
+          "mean": 36.42,
+          "std": 57.7381
         },
         "right_hook_or_lateral_turn_x_visible": {
-          "mean": 135.11,
-          "std": 87.644
+          "mean": 239.33,
+          "std": 138.4363
         },
         "other_conflict_x_occluded": {
-          "mean": 160.8,
-          "std": 119.8452
+          "mean": 97.77,
+          "std": 65.5495
         },
         "other_conflict_x_visible": {
-          "mean": 573.11,
-          "std": 208.5143
+          "mean": 489.6,
+          "std": 147.4014
         }
       }
     },
@@ -599,12 +599,12 @@
         0,
         99
       ],
-      "elapsed_s": 137.06,
+      "elapsed_s": 34.55,
       "safety_and_efficiency": {
-        "collision_ep_rate_pct": 1.0,
+        "collision_ep_rate_pct": 0.0,
         "total_collisions": {
-          "mean": 0.01,
-          "std": 0.0995
+          "mean": 0.0,
+          "std": 0.0
         },
         "cyclist_collision_ep_rate_pct": 0.0,
         "cyclist_collisions": {
@@ -612,79 +612,79 @@
           "std": 0.0
         },
         "av_passing_rate_pct": {
-          "mean": 98.1429,
-          "std": 5.2118
+          "mean": 99.4286,
+          "std": 2.7994
         },
         "cyclist_passing_rate_pct": {
           "mean": 100.0,
           "std": 0.0
         },
         "av_cyclist_min_ttc_s": {
-          "mean": 1.9727,
-          "std": 1.1298
+          "mean": 1.9145,
+          "std": 0.9648
         }
       },
       "exposure": {
-        "total_av_steps": 139059,
-        "total_in_range_pair_steps": 111365,
-        "occluded_pair_steps": 23767,
-        "occluded_pair_pct": 21.342,
+        "total_av_steps": 136593,
+        "total_in_range_pair_steps": 104997,
+        "occluded_pair_steps": 18786,
+        "occluded_pair_pct": 17.892,
         "episodes_with_any_occ_pct": 100.0,
-        "episodes_with_risk_occ_pct": 99.0,
-        "total_occ_events_total": 1567,
+        "episodes_with_risk_occ_pct": 97.0,
+        "total_occ_events_total": 1663,
         "total_occ_events_per_ep": {
-          "mean": 15.67,
-          "std": 7.0229
+          "mean": 16.63,
+          "std": 7.0294
         },
-        "risk_weighted_occ_events_total": 789,
+        "risk_weighted_occ_events_total": 760,
         "risk_weighted_occ_events_per_ep": {
-          "mean": 7.89,
-          "std": 3.852
+          "mean": 7.6,
+          "std": 4.4452
         },
         "duration_s": {
-          "mean": 4.0497,
-          "std": 8.1624,
-          "p50": 1.0,
-          "p90": 10.72
+          "mean": 2.5313,
+          "std": 6.1072,
+          "p50": 0.8,
+          "p90": 5.22
         },
         "reveal_dist_m": {
-          "mean": 29.6724,
-          "std": 11.9278
+          "mean": 29.4039,
+          "std": 11.8564
         },
         "reveal_ttc_s": {
-          "mean": 4.9732,
-          "std": 0.2283
+          "mean": 4.9778,
+          "std": 0.217
         }
       },
       "cues_and_reappearance": {
-        "seen_within_3s_prior_pct": 79.72,
-        "seen_gt_3s_prior_pct": 0.0,
-        "never_seen_prior_pct": 20.28,
-        "occluder_slow_or_braking_pct": 52.47,
-        "reappear_vis_le_3s_count": 716,
-        "reappear_vis_le_3s_pct": 90.75,
-        "reappear_vis_gt_3s_count": 1,
-        "reappear_vis_gt_3s_pct": 0.13
+        "seen_within_3s_prior_pct": 84.21,
+        "seen_gt_3s_prior_pct": 0.13,
+        "never_seen_prior_pct": 15.66,
+        "occluder_slow_or_braking_pct": 41.05,
+        "reappear_vis_le_3s_count": 724,
+        "reappear_vis_le_3s_pct": 95.26,
+        "reappear_vis_gt_3s_count": 0,
+        "reappear_vis_gt_3s_pct": 0.0
       },
       "never_visible_3class": {
-        "nv1_true_lifetime_blind_count": 12,
-        "nv1_pct": 1.52,
+        "nv1_true_lifetime_blind_count": 3,
+        "nv1_pct": 0.39,
         "nv1_per_ep": {
-          "mean": 0.12,
-          "std": 0.325
+          "mean": 0.03,
+          "std": 0.1706
         },
-        "nv2_seen_prior_no_reappear_count": 49,
-        "nv2_seen_within_3s_prior_subcount": 49,
-        "nv2_pct": 6.21,
+        "nv2_seen_prior_no_reappear_count": 28,
+        "nv2_seen_within_3s_prior_subcount": 27,
+        "nv2_pct": 3.68,
         "nv2_per_ep": {
-          "mean": 0.49,
-          "std": 0.7416
+          "mean": 0.28,
+          "std": 0.5671
         },
-        "nv3a_horizon_truncated_count": 11,
-        "nv3a_pct": 1.39,
+        "nv3a_horizon_truncated_count": 5,
+        "nv3a_pct": 0.66,
         "nv3a_per_ep": {
-          "mean": 0.11,
-          "std": 0.4877
+          "mean": 0.05,
+          "std": 0.2958
         },
         "nv3b_collision_terminated_count": 0,
         "nv3b_pct": 0.0,
@@ -694,10 +694,10 @@
         }
       },
       "slot_and_overflow_diagnostics": {
-        "primary_occluder_in_top5_pct": 97.37,
-        "primary_occluder_in_top6_pct": 98.83,
-        "kc2_raw_overflow_pct": 2.3005,
-        "kc2_conflict_overflow_pct": 2.148,
+        "primary_occluder_in_top5_pct": 90.7,
+        "primary_occluder_in_top6_pct": 94.82,
+        "kc2_raw_overflow_pct": 1.7285,
+        "kc2_conflict_overflow_pct": 1.6319,
         "kc4_raw_overflow_pct": 0.0,
         "kc4_conflict_overflow_pct": 0.0,
         "kc6_raw_overflow_pct": 0.0,
@@ -719,20 +719,20 @@
       },
       "conflict_visibility_2x2_pairs_per_ep": {
         "right_hook_or_lateral_turn_x_occluded": {
-          "mean": 22.07,
-          "std": 25.4064
+          "mean": 36.41,
+          "std": 57.6557
         },
         "right_hook_or_lateral_turn_x_visible": {
-          "mean": 135.14,
-          "std": 87.9006
+          "mean": 238.9,
+          "std": 138.332
         },
         "other_conflict_x_occluded": {
-          "mean": 157.58,
-          "std": 121.6475
+          "mean": 96.3,
+          "std": 65.7818
         },
         "other_conflict_x_visible": {
-          "mean": 569.28,
-          "std": 209.7012
+          "mean": 492.77,
+          "std": 147.1331
         }
       }
     },
@@ -744,580 +744,580 @@
         0,
         99
       ],
-      "elapsed_s": 114.41,
+      "elapsed_s": 30.29,
       "safety_and_efficiency": {
-        "collision_ep_rate_pct": 98.0,
+        "collision_ep_rate_pct": 94.0,
         "total_collisions": {
-          "mean": 2.59,
-          "std": 0.9909
+          "mean": 2.34,
+          "std": 1.2101
         },
-        "cyclist_collision_ep_rate_pct": 43.0,
+        "cyclist_collision_ep_rate_pct": 40.0,
         "cyclist_collisions": {
-          "mean": 0.52,
-          "std": 0.6554
+          "mean": 0.43,
+          "std": 0.5524
         },
         "av_passing_rate_pct": {
-          "mean": 54.4286,
-          "std": 18.1485
+          "mean": 57.5714,
+          "std": 21.3288
         },
         "cyclist_passing_rate_pct": {
-          "mean": 87.0,
-          "std": 16.386
+          "mean": 89.25,
+          "std": 13.809
         },
         "av_cyclist_min_ttc_s": {
-          "mean": 0.9716,
-          "std": 1.1814
+          "mean": 1.1575,
+          "std": 1.3963
         }
       },
       "exposure": {
-        "total_av_steps": 108213,
-        "total_in_range_pair_steps": 62333,
-        "occluded_pair_steps": 8126,
-        "occluded_pair_pct": 13.036,
-        "episodes_with_any_occ_pct": 98.0,
-        "episodes_with_risk_occ_pct": 93.0,
-        "total_occ_events_total": 991,
+        "total_av_steps": 117173,
+        "total_in_range_pair_steps": 69692,
+        "occluded_pair_steps": 8355,
+        "occluded_pair_pct": 11.988,
+        "episodes_with_any_occ_pct": 100.0,
+        "episodes_with_risk_occ_pct": 95.0,
+        "total_occ_events_total": 1106,
         "total_occ_events_per_ep": {
-          "mean": 9.91,
-          "std": 5.8738
+          "mean": 11.06,
+          "std": 6.0808
         },
-        "risk_weighted_occ_events_total": 494,
+        "risk_weighted_occ_events_total": 515,
         "risk_weighted_occ_events_per_ep": {
-          "mean": 4.94,
-          "std": 3.4288
+          "mean": 5.15,
+          "std": 3.2415
         },
         "duration_s": {
-          "mean": 1.6494,
-          "std": 2.4853,
+          "mean": 1.4819,
+          "std": 3.1347,
           "p50": 0.8,
-          "p90": 4.2
+          "p90": 3.32
         },
         "reveal_dist_m": {
-          "mean": 30.4005,
-          "std": 10.9061
+          "mean": 29.7077,
+          "std": 11.6465
         },
         "reveal_ttc_s": {
-          "mean": 4.971,
-          "std": 0.2733
+          "mean": 4.9556,
+          "std": 0.3351
         }
       },
       "cues_and_reappearance": {
-        "seen_within_3s_prior_pct": 83.81,
+        "seen_within_3s_prior_pct": 85.44,
         "seen_gt_3s_prior_pct": 0.0,
-        "never_seen_prior_pct": 16.19,
-        "occluder_slow_or_braking_pct": 53.85,
-        "reappear_vis_le_3s_count": 389,
-        "reappear_vis_le_3s_pct": 78.74,
+        "never_seen_prior_pct": 14.56,
+        "occluder_slow_or_braking_pct": 48.54,
+        "reappear_vis_le_3s_count": 455,
+        "reappear_vis_le_3s_pct": 88.35,
+        "reappear_vis_gt_3s_count": 0,
+        "reappear_vis_gt_3s_pct": 0.0
+      },
+      "never_visible_3class": {
+        "nv1_true_lifetime_blind_count": 8,
+        "nv1_pct": 1.55,
+        "nv1_per_ep": {
+          "mean": 0.08,
+          "std": 0.337
+        },
+        "nv2_seen_prior_no_reappear_count": 24,
+        "nv2_seen_within_3s_prior_subcount": 24,
+        "nv2_pct": 4.66,
+        "nv2_per_ep": {
+          "mean": 0.24,
+          "std": 0.5499
+        },
+        "nv3a_horizon_truncated_count": 5,
+        "nv3a_pct": 0.97,
+        "nv3a_per_ep": {
+          "mean": 0.05,
+          "std": 0.2179
+        },
+        "nv3b_collision_terminated_count": 23,
+        "nv3b_pct": 4.47,
+        "nv3b_per_ep": {
+          "mean": 0.23,
+          "std": 0.5264
+        }
+      },
+      "slot_and_overflow_diagnostics": {
+        "primary_occluder_in_top5_pct": 97.97,
+        "primary_occluder_in_top6_pct": 99.13,
+        "kc2_raw_overflow_pct": 1.3075,
+        "kc2_conflict_overflow_pct": 1.1547,
+        "kc4_raw_overflow_pct": 0.0,
+        "kc4_conflict_overflow_pct": 0.0,
+        "kc6_raw_overflow_pct": 0.0,
+        "kc6_conflict_overflow_pct": 0.0,
+        "kc4_dropped_direction_counts": {
+          "front": 0,
+          "right_and_rear_right": 0,
+          "left_lateral": 0,
+          "rear": 0
+        },
+        "kc4_dropped_conflict_direction_counts": {
+          "front": 0,
+          "right_and_rear_right": 0,
+          "left_lateral": 0,
+          "rear": 0
+        },
+        "kc4_rear_crowding_actionable_steps": 0,
+        "kc4_rear_crowding_actionable_pct": 0.0
+      },
+      "conflict_visibility_2x2_pairs_per_ep": {
+        "right_hook_or_lateral_turn_x_occluded": {
+          "mean": 16.63,
+          "std": 29.9809
+        },
+        "right_hook_or_lateral_turn_x_visible": {
+          "mean": 139.82,
+          "std": 104.6935
+        },
+        "other_conflict_x_occluded": {
+          "mean": 43.91,
+          "std": 30.9413
+        },
+        "other_conflict_x_visible": {
+          "mean": 375.16,
+          "std": 138.9394
+        }
+      }
+    },
+    {
+      "preset": "utbm_hard_v2",
+      "policy": "idm",
+      "episodes": 100,
+      "seed_range": [
+        0,
+        99
+      ],
+      "elapsed_s": 66.22,
+      "safety_and_efficiency": {
+        "collision_ep_rate_pct": 0.0,
+        "total_collisions": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "cyclist_collision_ep_rate_pct": 0.0,
+        "cyclist_collisions": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "av_passing_rate_pct": {
+          "mean": 98.9091,
+          "std": 3.2218
+        },
+        "cyclist_passing_rate_pct": {
+          "mean": 100.0,
+          "std": 0.0
+        },
+        "av_cyclist_min_ttc_s": {
+          "mean": 1.1847,
+          "std": 0.7027
+        }
+      },
+      "exposure": {
+        "total_av_steps": 227093,
+        "total_in_range_pair_steps": 262806,
+        "occluded_pair_steps": 66578,
+        "occluded_pair_pct": 25.334,
+        "episodes_with_any_occ_pct": 100.0,
+        "episodes_with_risk_occ_pct": 100.0,
+        "total_occ_events_total": 5431,
+        "total_occ_events_per_ep": {
+          "mean": 54.31,
+          "std": 13.4742
+        },
+        "risk_weighted_occ_events_total": 2586,
+        "risk_weighted_occ_events_per_ep": {
+          "mean": 25.86,
+          "std": 9.1061
+        },
+        "duration_s": {
+          "mean": 2.9549,
+          "std": 6.2897,
+          "p50": 0.8,
+          "p90": 6.6
+        },
+        "reveal_dist_m": {
+          "mean": 28.7984,
+          "std": 11.1447
+        },
+        "reveal_ttc_s": {
+          "mean": 4.9704,
+          "std": 0.2489
+        }
+      },
+      "cues_and_reappearance": {
+        "seen_within_3s_prior_pct": 86.23,
+        "seen_gt_3s_prior_pct": 0.08,
+        "never_seen_prior_pct": 13.69,
+        "occluder_slow_or_braking_pct": 46.21,
+        "reappear_vis_le_3s_count": 2390,
+        "reappear_vis_le_3s_pct": 92.42,
+        "reappear_vis_gt_3s_count": 0,
+        "reappear_vis_gt_3s_pct": 0.0
+      },
+      "never_visible_3class": {
+        "nv1_true_lifetime_blind_count": 18,
+        "nv1_pct": 0.7,
+        "nv1_per_ep": {
+          "mean": 0.18,
+          "std": 0.4331
+        },
+        "nv2_seen_prior_no_reappear_count": 145,
+        "nv2_seen_within_3s_prior_subcount": 144,
+        "nv2_pct": 5.61,
+        "nv2_per_ep": {
+          "mean": 1.45,
+          "std": 1.4448
+        },
+        "nv3a_horizon_truncated_count": 33,
+        "nv3a_pct": 1.28,
+        "nv3a_per_ep": {
+          "mean": 0.33,
+          "std": 1.2653
+        },
+        "nv3b_collision_terminated_count": 0,
+        "nv3b_pct": 0.0,
+        "nv3b_per_ep": {
+          "mean": 0.0,
+          "std": 0.0
+        }
+      },
+      "slot_and_overflow_diagnostics": {
+        "primary_occluder_in_top5_pct": 88.84,
+        "primary_occluder_in_top6_pct": 92.22,
+        "kc2_raw_overflow_pct": 5.865,
+        "kc2_conflict_overflow_pct": 5.2855,
+        "kc4_raw_overflow_pct": 0.0392,
+        "kc4_conflict_overflow_pct": 0.0392,
+        "kc6_raw_overflow_pct": 0.0,
+        "kc6_conflict_overflow_pct": 0.0,
+        "kc4_dropped_direction_counts": {
+          "front": 39,
+          "right_and_rear_right": 15,
+          "left_lateral": 4,
+          "rear": 32
+        },
+        "kc4_dropped_conflict_direction_counts": {
+          "front": 39,
+          "right_and_rear_right": 15,
+          "left_lateral": 4,
+          "rear": 32
+        },
+        "kc4_rear_crowding_actionable_steps": 0,
+        "kc4_rear_crowding_actionable_pct": 0.0
+      },
+      "conflict_visibility_2x2_pairs_per_ep": {
+        "right_hook_or_lateral_turn_x_occluded": {
+          "mean": 111.1,
+          "std": 84.3989
+        },
+        "right_hook_or_lateral_turn_x_visible": {
+          "mean": 542.41,
+          "std": 199.6511
+        },
+        "other_conflict_x_occluded": {
+          "mean": 389.62,
+          "std": 168.7855
+        },
+        "other_conflict_x_visible": {
+          "mean": 1100.19,
+          "std": 209.8718
+        }
+      },
+      "los_threshold_sensitivity": {
+        "5ray_lt_0.30_occ_pair_pct": 25.334,
+        "5ray_lt_0.20_occ_pair_pct": 23.564,
+        "1ray_center_occ_pair_pct": 26.641
+      }
+    },
+    {
+      "preset": "utbm_hard_v2",
+      "policy": "occluded_idm",
+      "episodes": 100,
+      "seed_range": [
+        0,
+        99
+      ],
+      "elapsed_s": 69.15,
+      "safety_and_efficiency": {
+        "collision_ep_rate_pct": 3.0,
+        "total_collisions": {
+          "mean": 0.03,
+          "std": 0.1706
+        },
+        "cyclist_collision_ep_rate_pct": 1.0,
+        "cyclist_collisions": {
+          "mean": 0.01,
+          "std": 0.0995
+        },
+        "av_passing_rate_pct": {
+          "mean": 98.4545,
+          "std": 4.0767
+        },
+        "cyclist_passing_rate_pct": {
+          "mean": 99.8333,
+          "std": 1.6583
+        },
+        "av_cyclist_min_ttc_s": {
+          "mean": 1.1662,
+          "std": 0.7185
+        }
+      },
+      "exposure": {
+        "total_av_steps": 225940,
+        "total_in_range_pair_steps": 261871,
+        "occluded_pair_steps": 65853,
+        "occluded_pair_pct": 25.147,
+        "episodes_with_any_occ_pct": 100.0,
+        "episodes_with_risk_occ_pct": 100.0,
+        "total_occ_events_total": 5414,
+        "total_occ_events_per_ep": {
+          "mean": 54.14,
+          "std": 13.6887
+        },
+        "risk_weighted_occ_events_total": 2582,
+        "risk_weighted_occ_events_per_ep": {
+          "mean": 25.82,
+          "std": 9.302
+        },
+        "duration_s": {
+          "mean": 2.9212,
+          "std": 6.2434,
+          "p50": 0.8,
+          "p90": 6.4
+        },
+        "reveal_dist_m": {
+          "mean": 28.7767,
+          "std": 11.0863
+        },
+        "reveal_ttc_s": {
+          "mean": 4.9687,
+          "std": 0.2574
+        }
+      },
+      "cues_and_reappearance": {
+        "seen_within_3s_prior_pct": 86.25,
+        "seen_gt_3s_prior_pct": 0.04,
+        "never_seen_prior_pct": 13.71,
+        "occluder_slow_or_braking_pct": 46.24,
+        "reappear_vis_le_3s_count": 2386,
+        "reappear_vis_le_3s_pct": 92.41,
+        "reappear_vis_gt_3s_count": 0,
+        "reappear_vis_gt_3s_pct": 0.0
+      },
+      "never_visible_3class": {
+        "nv1_true_lifetime_blind_count": 17,
+        "nv1_pct": 0.66,
+        "nv1_per_ep": {
+          "mean": 0.17,
+          "std": 0.4256
+        },
+        "nv2_seen_prior_no_reappear_count": 144,
+        "nv2_seen_within_3s_prior_subcount": 144,
+        "nv2_pct": 5.58,
+        "nv2_per_ep": {
+          "mean": 1.44,
+          "std": 1.4023
+        },
+        "nv3a_horizon_truncated_count": 34,
+        "nv3a_pct": 1.32,
+        "nv3a_per_ep": {
+          "mean": 0.34,
+          "std": 1.2587
+        },
+        "nv3b_collision_terminated_count": 1,
+        "nv3b_pct": 0.04,
+        "nv3b_per_ep": {
+          "mean": 0.01,
+          "std": 0.0995
+        }
+      },
+      "slot_and_overflow_diagnostics": {
+        "primary_occluder_in_top5_pct": 88.87,
+        "primary_occluder_in_top6_pct": 92.29,
+        "kc2_raw_overflow_pct": 5.8808,
+        "kc2_conflict_overflow_pct": 5.2859,
+        "kc4_raw_overflow_pct": 0.0398,
+        "kc4_conflict_overflow_pct": 0.0398,
+        "kc6_raw_overflow_pct": 0.0,
+        "kc6_conflict_overflow_pct": 0.0,
+        "kc4_dropped_direction_counts": {
+          "front": 40,
+          "right_and_rear_right": 14,
+          "left_lateral": 4,
+          "rear": 33
+        },
+        "kc4_dropped_conflict_direction_counts": {
+          "front": 40,
+          "right_and_rear_right": 14,
+          "left_lateral": 4,
+          "rear": 33
+        },
+        "kc4_rear_crowding_actionable_steps": 0,
+        "kc4_rear_crowding_actionable_pct": 0.0
+      },
+      "conflict_visibility_2x2_pairs_per_ep": {
+        "right_hook_or_lateral_turn_x_occluded": {
+          "mean": 107.87,
+          "std": 80.5174
+        },
+        "right_hook_or_lateral_turn_x_visible": {
+          "mean": 537.98,
+          "std": 202.1369
+        },
+        "other_conflict_x_occluded": {
+          "mean": 386.46,
+          "std": 169.9661
+        },
+        "other_conflict_x_visible": {
+          "mean": 1101.59,
+          "std": 209.0558
+        }
+      }
+    },
+    {
+      "preset": "utbm_hard_v2",
+      "policy": "random",
+      "episodes": 100,
+      "seed_range": [
+        0,
+        99
+      ],
+      "elapsed_s": 42.27,
+      "safety_and_efficiency": {
+        "collision_ep_rate_pct": 100.0,
+        "total_collisions": {
+          "mean": 4.71,
+          "std": 1.366
+        },
+        "cyclist_collision_ep_rate_pct": 61.0,
+        "cyclist_collisions": {
+          "mean": 0.84,
+          "std": 0.7838
+        },
+        "av_passing_rate_pct": {
+          "mean": 48.0,
+          "std": 14.1468
+        },
+        "cyclist_passing_rate_pct": {
+          "mean": 86.0,
+          "std": 13.0639
+        },
+        "av_cyclist_min_ttc_s": {
+          "mean": 0.462,
+          "std": 0.8038
+        }
+      },
+      "exposure": {
+        "total_av_steps": 154634,
+        "total_in_range_pair_steps": 139821,
+        "occluded_pair_steps": 23428,
+        "occluded_pair_pct": 16.756,
+        "episodes_with_any_occ_pct": 100.0,
+        "episodes_with_risk_occ_pct": 100.0,
+        "total_occ_events_total": 3182,
+        "total_occ_events_per_ep": {
+          "mean": 31.82,
+          "std": 13.6663
+        },
+        "risk_weighted_occ_events_total": 1589,
+        "risk_weighted_occ_events_per_ep": {
+          "mean": 15.89,
+          "std": 7.165
+        },
+        "duration_s": {
+          "mean": 1.5857,
+          "std": 3.6444,
+          "p50": 0.8,
+          "p90": 3.4
+        },
+        "reveal_dist_m": {
+          "mean": 30.4662,
+          "std": 11.54
+        },
+        "reveal_ttc_s": {
+          "mean": 4.9587,
+          "std": 0.3166
+        }
+      },
+      "cues_and_reappearance": {
+        "seen_within_3s_prior_pct": 86.15,
+        "seen_gt_3s_prior_pct": 0.0,
+        "never_seen_prior_pct": 13.85,
+        "occluder_slow_or_braking_pct": 52.36,
+        "reappear_vis_le_3s_count": 1366,
+        "reappear_vis_le_3s_pct": 85.97,
         "reappear_vis_gt_3s_count": 0,
         "reappear_vis_gt_3s_pct": 0.0
       },
       "never_visible_3class": {
         "nv1_true_lifetime_blind_count": 20,
-        "nv1_pct": 4.05,
+        "nv1_pct": 1.26,
         "nv1_per_ep": {
           "mean": 0.2,
-          "std": 0.4899
+          "std": 0.4472
         },
-        "nv2_seen_prior_no_reappear_count": 33,
-        "nv2_seen_within_3s_prior_subcount": 33,
-        "nv2_pct": 6.68,
+        "nv2_seen_prior_no_reappear_count": 61,
+        "nv2_seen_within_3s_prior_subcount": 61,
+        "nv2_pct": 3.84,
         "nv2_per_ep": {
-          "mean": 0.33,
-          "std": 0.6009
+          "mean": 0.61,
+          "std": 0.9044
         },
-        "nv3a_horizon_truncated_count": 5,
-        "nv3a_pct": 1.01,
+        "nv3a_horizon_truncated_count": 20,
+        "nv3a_pct": 1.26,
         "nv3a_per_ep": {
-          "mean": 0.05,
-          "std": 0.2598
+          "mean": 0.2,
+          "std": 0.5477
         },
-        "nv3b_collision_terminated_count": 47,
-        "nv3b_pct": 9.51,
+        "nv3b_collision_terminated_count": 122,
+        "nv3b_pct": 7.68,
         "nv3b_per_ep": {
-          "mean": 0.47,
-          "std": 0.7135
+          "mean": 1.22,
+          "std": 1.2773
         }
       },
       "slot_and_overflow_diagnostics": {
-        "primary_occluder_in_top5_pct": 99.02,
-        "primary_occluder_in_top6_pct": 99.69,
-        "kc2_raw_overflow_pct": 1.2568,
-        "kc2_conflict_overflow_pct": 1.1228,
-        "kc4_raw_overflow_pct": 0.0,
-        "kc4_conflict_overflow_pct": 0.0,
+        "primary_occluder_in_top5_pct": 94.79,
+        "primary_occluder_in_top6_pct": 97.72,
+        "kc2_raw_overflow_pct": 4.4938,
+        "kc2_conflict_overflow_pct": 4.0657,
+        "kc4_raw_overflow_pct": 0.0556,
+        "kc4_conflict_overflow_pct": 0.0511,
         "kc6_raw_overflow_pct": 0.0,
         "kc6_conflict_overflow_pct": 0.0,
         "kc4_dropped_direction_counts": {
-          "front": 0,
-          "right_and_rear_right": 0,
+          "front": 61,
+          "right_and_rear_right": 5,
           "left_lateral": 0,
-          "rear": 0
+          "rear": 30
         },
         "kc4_dropped_conflict_direction_counts": {
-          "front": 0,
-          "right_and_rear_right": 0,
+          "front": 58,
+          "right_and_rear_right": 5,
           "left_lateral": 0,
-          "rear": 0
+          "rear": 26
         },
         "kc4_rear_crowding_actionable_steps": 0,
         "kc4_rear_crowding_actionable_pct": 0.0
       },
       "conflict_visibility_2x2_pairs_per_ep": {
         "right_hook_or_lateral_turn_x_occluded": {
-          "mean": 9.62,
-          "std": 13.7824
+          "mean": 40.85,
+          "std": 37.735
         },
         "right_hook_or_lateral_turn_x_visible": {
-          "mean": 65.49,
-          "std": 47.5881
+          "mean": 240.75,
+          "std": 134.8405
         },
         "other_conflict_x_occluded": {
-          "mean": 52.33,
-          "std": 40.5337
+          "mean": 130.21,
+          "std": 60.5972
         },
         "other_conflict_x_visible": {
-          "mean": 369.59,
-          "std": 166.9704
-        }
-      }
-    },
-    {
-      "preset": "utbm_hard_v2",
-      "policy": "idm",
-      "episodes": 100,
-      "seed_range": [
-        0,
-        99
-      ],
-      "elapsed_s": 260.45,
-      "safety_and_efficiency": {
-        "collision_ep_rate_pct": 0.0,
-        "total_collisions": {
-          "mean": 0.0,
-          "std": 0.0
-        },
-        "cyclist_collision_ep_rate_pct": 0.0,
-        "cyclist_collisions": {
-          "mean": 0.0,
-          "std": 0.0
-        },
-        "av_passing_rate_pct": {
-          "mean": 97.8182,
-          "std": 4.4758
-        },
-        "cyclist_passing_rate_pct": {
-          "mean": 100.0,
-          "std": 0.0
-        },
-        "av_cyclist_min_ttc_s": {
-          "mean": 1.3219,
-          "std": 0.7456
-        }
-      },
-      "exposure": {
-        "total_av_steps": 237861,
-        "total_in_range_pair_steps": 302938,
-        "occluded_pair_steps": 87769,
-        "occluded_pair_pct": 28.973,
-        "episodes_with_any_occ_pct": 100.0,
-        "episodes_with_risk_occ_pct": 100.0,
-        "total_occ_events_total": 5211,
-        "total_occ_events_per_ep": {
-          "mean": 52.11,
-          "std": 13.0452
-        },
-        "risk_weighted_occ_events_total": 2702,
-        "risk_weighted_occ_events_per_ep": {
-          "mean": 27.02,
-          "std": 7.5086
-        },
-        "duration_s": {
-          "mean": 4.3078,
-          "std": 8.5086,
-          "p50": 1.0,
-          "p90": 12.98
-        },
-        "reveal_dist_m": {
-          "mean": 28.4793,
-          "std": 11.4188
-        },
-        "reveal_ttc_s": {
-          "mean": 4.9753,
-          "std": 0.2282
-        }
-      },
-      "cues_and_reappearance": {
-        "seen_within_3s_prior_pct": 82.01,
-        "seen_gt_3s_prior_pct": 0.26,
-        "never_seen_prior_pct": 17.73,
-        "occluder_slow_or_braking_pct": 56.29,
-        "reappear_vis_le_3s_count": 2395,
-        "reappear_vis_le_3s_pct": 88.64,
-        "reappear_vis_gt_3s_count": 0,
-        "reappear_vis_gt_3s_pct": 0.0
-      },
-      "never_visible_3class": {
-        "nv1_true_lifetime_blind_count": 38,
-        "nv1_pct": 1.41,
-        "nv1_per_ep": {
-          "mean": 0.38,
-          "std": 0.66
-        },
-        "nv2_seen_prior_no_reappear_count": 196,
-        "nv2_seen_within_3s_prior_subcount": 193,
-        "nv2_pct": 7.25,
-        "nv2_per_ep": {
-          "mean": 1.96,
-          "std": 1.8811
-        },
-        "nv3a_horizon_truncated_count": 73,
-        "nv3a_pct": 2.7,
-        "nv3a_per_ep": {
-          "mean": 0.73,
-          "std": 1.7485
-        },
-        "nv3b_collision_terminated_count": 0,
-        "nv3b_pct": 0.0,
-        "nv3b_per_ep": {
-          "mean": 0.0,
-          "std": 0.0
-        }
-      },
-      "slot_and_overflow_diagnostics": {
-        "primary_occluder_in_top5_pct": 91.71,
-        "primary_occluder_in_top6_pct": 94.29,
-        "kc2_raw_overflow_pct": 8.4638,
-        "kc2_conflict_overflow_pct": 7.6166,
-        "kc4_raw_overflow_pct": 0.3506,
-        "kc4_conflict_overflow_pct": 0.3304,
-        "kc6_raw_overflow_pct": 0.0,
-        "kc6_conflict_overflow_pct": 0.0,
-        "kc4_dropped_direction_counts": {
-          "front": 393,
-          "right_and_rear_right": 83,
-          "left_lateral": 80,
-          "rear": 286
-        },
-        "kc4_dropped_conflict_direction_counts": {
-          "front": 393,
-          "right_and_rear_right": 83,
-          "left_lateral": 80,
-          "rear": 238
-        },
-        "kc4_rear_crowding_actionable_steps": 30,
-        "kc4_rear_crowding_actionable_pct": 0.0126
-      },
-      "conflict_visibility_2x2_pairs_per_ep": {
-        "right_hook_or_lateral_turn_x_occluded": {
-          "mean": 84.55,
-          "std": 71.6983
-        },
-        "right_hook_or_lateral_turn_x_visible": {
-          "mean": 292.32,
-          "std": 144.9235
-        },
-        "other_conflict_x_occluded": {
-          "mean": 552.01,
-          "std": 239.9425
-        },
-        "other_conflict_x_visible": {
-          "mean": 1431.07,
-          "std": 368.8026
-        }
-      },
-      "los_threshold_sensitivity": {
-        "5ray_lt_0.30_occ_pair_pct": 28.973,
-        "5ray_lt_0.20_occ_pair_pct": 27.216,
-        "1ray_center_occ_pair_pct": 30.557
-      }
-    },
-    {
-      "preset": "utbm_hard_v2",
-      "policy": "occluded_idm",
-      "episodes": 100,
-      "seed_range": [
-        0,
-        99
-      ],
-      "elapsed_s": 256.87,
-      "safety_and_efficiency": {
-        "collision_ep_rate_pct": 5.0,
-        "total_collisions": {
-          "mean": 0.05,
-          "std": 0.2179
-        },
-        "cyclist_collision_ep_rate_pct": 0.0,
-        "cyclist_collisions": {
-          "mean": 0.0,
-          "std": 0.0
-        },
-        "av_passing_rate_pct": {
-          "mean": 97.2727,
-          "std": 5.3783
-        },
-        "cyclist_passing_rate_pct": {
-          "mean": 100.0,
-          "std": 0.0
-        },
-        "av_cyclist_min_ttc_s": {
-          "mean": 1.3162,
-          "std": 0.7605
-        }
-      },
-      "exposure": {
-        "total_av_steps": 236446,
-        "total_in_range_pair_steps": 300096,
-        "occluded_pair_steps": 86533,
-        "occluded_pair_pct": 28.835,
-        "episodes_with_any_occ_pct": 100.0,
-        "episodes_with_risk_occ_pct": 100.0,
-        "total_occ_events_total": 5190,
-        "total_occ_events_per_ep": {
-          "mean": 51.9,
-          "std": 12.7589
-        },
-        "risk_weighted_occ_events_total": 2715,
-        "risk_weighted_occ_events_per_ep": {
-          "mean": 27.15,
-          "std": 7.5992
-        },
-        "duration_s": {
-          "mean": 4.2105,
-          "std": 8.3851,
-          "p50": 1.0,
-          "p90": 12.2
-        },
-        "reveal_dist_m": {
-          "mean": 28.4981,
-          "std": 11.3561
-        },
-        "reveal_ttc_s": {
-          "mean": 4.9733,
-          "std": 0.2363
-        }
-      },
-      "cues_and_reappearance": {
-        "seen_within_3s_prior_pct": 82.17,
-        "seen_gt_3s_prior_pct": 0.22,
-        "never_seen_prior_pct": 17.61,
-        "occluder_slow_or_braking_pct": 55.29,
-        "reappear_vis_le_3s_count": 2402,
-        "reappear_vis_le_3s_pct": 88.47,
-        "reappear_vis_gt_3s_count": 0,
-        "reappear_vis_gt_3s_pct": 0.0
-      },
-      "never_visible_3class": {
-        "nv1_true_lifetime_blind_count": 37,
-        "nv1_pct": 1.36,
-        "nv1_per_ep": {
-          "mean": 0.37,
-          "std": 0.7163
-        },
-        "nv2_seen_prior_no_reappear_count": 199,
-        "nv2_seen_within_3s_prior_subcount": 196,
-        "nv2_pct": 7.33,
-        "nv2_per_ep": {
-          "mean": 1.99,
-          "std": 1.8947
-        },
-        "nv3a_horizon_truncated_count": 72,
-        "nv3a_pct": 2.65,
-        "nv3a_per_ep": {
-          "mean": 0.72,
-          "std": 1.7949
-        },
-        "nv3b_collision_terminated_count": 5,
-        "nv3b_pct": 0.18,
-        "nv3b_per_ep": {
-          "mean": 0.05,
-          "std": 0.2958
-        }
-      },
-      "slot_and_overflow_diagnostics": {
-        "primary_occluder_in_top5_pct": 91.92,
-        "primary_occluder_in_top6_pct": 94.43,
-        "kc2_raw_overflow_pct": 8.341,
-        "kc2_conflict_overflow_pct": 7.5332,
-        "kc4_raw_overflow_pct": 0.3523,
-        "kc4_conflict_overflow_pct": 0.3328,
-        "kc6_raw_overflow_pct": 0.0,
-        "kc6_conflict_overflow_pct": 0.0,
-        "kc4_dropped_direction_counts": {
-          "front": 397,
-          "right_and_rear_right": 82,
-          "left_lateral": 81,
-          "rear": 282
-        },
-        "kc4_dropped_conflict_direction_counts": {
-          "front": 397,
-          "right_and_rear_right": 82,
-          "left_lateral": 81,
-          "rear": 236
-        },
-        "kc4_rear_crowding_actionable_steps": 30,
-        "kc4_rear_crowding_actionable_pct": 0.0127
-      },
-      "conflict_visibility_2x2_pairs_per_ep": {
-        "right_hook_or_lateral_turn_x_occluded": {
-          "mean": 82.81,
-          "std": 71.2386
-        },
-        "right_hook_or_lateral_turn_x_visible": {
-          "mean": 291.84,
-          "std": 144.7791
-        },
-        "other_conflict_x_occluded": {
-          "mean": 548.14,
-          "std": 237.8417
-        },
-        "other_conflict_x_visible": {
-          "mean": 1422.9,
-          "std": 363.3592
-        }
-      }
-    },
-    {
-      "preset": "utbm_hard_v2",
-      "policy": "random",
-      "episodes": 100,
-      "seed_range": [
-        0,
-        99
-      ],
-      "elapsed_s": 177.76,
-      "safety_and_efficiency": {
-        "collision_ep_rate_pct": 100.0,
-        "total_collisions": {
-          "mean": 4.75,
-          "std": 1.3592
-        },
-        "cyclist_collision_ep_rate_pct": 70.0,
-        "cyclist_collisions": {
-          "mean": 1.06,
-          "std": 0.8697
-        },
-        "av_passing_rate_pct": {
-          "mean": 47.8182,
-          "std": 13.3991
-        },
-        "cyclist_passing_rate_pct": {
-          "mean": 82.3333,
-          "std": 14.4952
-        },
-        "av_cyclist_min_ttc_s": {
-          "mean": 0.307,
-          "std": 0.5668
-        }
-      },
-      "exposure": {
-        "total_av_steps": 158672,
-        "total_in_range_pair_steps": 136543,
-        "occluded_pair_steps": 23848,
-        "occluded_pair_pct": 17.466,
-        "episodes_with_any_occ_pct": 100.0,
-        "episodes_with_risk_occ_pct": 100.0,
-        "total_occ_events_total": 2613,
-        "total_occ_events_per_ep": {
-          "mean": 26.13,
-          "std": 8.9226
-        },
-        "risk_weighted_occ_events_total": 1306,
-        "risk_weighted_occ_events_per_ep": {
-          "mean": 13.06,
-          "std": 5.0632
-        },
-        "duration_s": {
-          "mean": 1.9922,
-          "std": 4.0498,
-          "p50": 0.8,
-          "p90": 4.7
-        },
-        "reveal_dist_m": {
-          "mean": 30.4922,
-          "std": 12.0725
-        },
-        "reveal_ttc_s": {
-          "mean": 4.9484,
-          "std": 0.3728
-        }
-      },
-      "cues_and_reappearance": {
-        "seen_within_3s_prior_pct": 81.09,
-        "seen_gt_3s_prior_pct": 0.08,
-        "never_seen_prior_pct": 18.84,
-        "occluder_slow_or_braking_pct": 57.66,
-        "reappear_vis_le_3s_count": 1051,
-        "reappear_vis_le_3s_pct": 80.47,
-        "reappear_vis_gt_3s_count": 1,
-        "reappear_vis_gt_3s_pct": 0.08
-      },
-      "never_visible_3class": {
-        "nv1_true_lifetime_blind_count": 34,
-        "nv1_pct": 2.6,
-        "nv1_per_ep": {
-          "mean": 0.34,
-          "std": 0.696
-        },
-        "nv2_seen_prior_no_reappear_count": 72,
-        "nv2_seen_within_3s_prior_subcount": 71,
-        "nv2_pct": 5.51,
-        "nv2_per_ep": {
-          "mean": 0.72,
-          "std": 1.0778
-        },
-        "nv3a_horizon_truncated_count": 43,
-        "nv3a_pct": 3.29,
-        "nv3a_per_ep": {
-          "mean": 0.43,
-          "std": 0.9301
-        },
-        "nv3b_collision_terminated_count": 105,
-        "nv3b_pct": 8.04,
-        "nv3b_per_ep": {
-          "mean": 1.05,
-          "std": 1.0897
-        }
-      },
-      "slot_and_overflow_diagnostics": {
-        "primary_occluder_in_top5_pct": 95.79,
-        "primary_occluder_in_top6_pct": 97.67,
-        "kc2_raw_overflow_pct": 4.9883,
-        "kc2_conflict_overflow_pct": 4.59,
-        "kc4_raw_overflow_pct": 0.1739,
-        "kc4_conflict_overflow_pct": 0.1639,
-        "kc6_raw_overflow_pct": 0.0,
-        "kc6_conflict_overflow_pct": 0.0,
-        "kc4_dropped_direction_counts": {
-          "front": 108,
-          "right_and_rear_right": 40,
-          "left_lateral": 46,
-          "rear": 97
-        },
-        "kc4_dropped_conflict_direction_counts": {
-          "front": 108,
-          "right_and_rear_right": 40,
-          "left_lateral": 46,
-          "rear": 80
-        },
-        "kc4_rear_crowding_actionable_steps": 3,
-        "kc4_rear_crowding_actionable_pct": 0.0019
-      },
-      "conflict_visibility_2x2_pairs_per_ep": {
-        "right_hook_or_lateral_turn_x_occluded": {
-          "mean": 27.8,
-          "std": 25.0647
-        },
-        "right_hook_or_lateral_turn_x_visible": {
-          "mean": 141.75,
-          "std": 86.7909
-        },
-        "other_conflict_x_occluded": {
-          "mean": 133.97,
-          "std": 66.8762
-        },
-        "other_conflict_x_visible": {
-          "mean": 765.33,
-          "std": 274.0205
+          "mean": 723.51,
+          "std": 230.6677
         }
       }
     }

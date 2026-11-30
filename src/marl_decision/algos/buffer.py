@@ -72,6 +72,7 @@ class RolloutBuffer:
         self.next_global_states = np.zeros((t_max, self.state_dim), dtype=np.float32)
 
         self.actions = np.zeros((t_max, n_ag), dtype=np.int64)
+        self.raw_actions = np.zeros((t_max, n_ag), dtype=np.int64)
         self.logprobs = np.zeros((t_max, n_ag), dtype=np.float32)
         self.rewards = np.zeros((t_max, n_ag), dtype=np.float32)
         self.costs = np.zeros((t_max, n_ag), dtype=np.float32)
@@ -132,6 +133,7 @@ class RolloutBuffer:
         belief_targets: np.ndarray | None = None,
         belief_preds: np.ndarray | None = None,
         trunc_cost_bootstrap_values: np.ndarray | None = None,
+        raw_actions: np.ndarray | None = None,
     ) -> None:
         if self.ptr >= self.rollout_steps:
             raise IndexError(f"RolloutBuffer is full ({self.rollout_steps} steps).")
@@ -141,6 +143,7 @@ class RolloutBuffer:
         self.global_states[t] = global_state
         self.next_global_states[t] = next_global_state
         self.actions[t] = actions
+        self.raw_actions[t] = actions if raw_actions is None else raw_actions
         self.logprobs[t] = logprobs
         self.rewards[t] = rewards
         self.costs[t] = costs
