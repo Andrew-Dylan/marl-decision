@@ -1868,6 +1868,78 @@ def test_sumocfg_fallback_when_net_file_none() -> None:
         env.close()
 
 
+def test_b2_idle_reward_knobs() -> None:
+    """B2 keeps v7 defaults but can tighten idle exemptions via YAML."""
+    default_cfg = RewardConfig.from_dict({})
+    assert default_cfg.idle_yield_cyclist_range_m == 15.0
+    assert default_cfg.idle_red_light_exempt_in_junction is True
+
+    b2_reward = load_config(REPO_ROOT / "configs/env/utbm_hard_v2_b2.yaml")["reward"]
+    b2_cfg = RewardConfig.from_dict(b2_reward)
+    assert b2_cfg.w_idle_penalty == -0.6
+    assert b2_cfg.leader_queue_gap_m == 4.0
+    assert b2_cfg.idle_yield_cyclist_range_m == 7.0
+    assert b2_cfg.idle_red_light_exempt_in_junction is False
+    # The comfort-penalty cone must stay at its v7 default (15m).
+    assert b2_cfg.yield_cyclist_range_m == 15.0
+
+    def stopped_with_cyclist(cfg: RewardConfig, ahead_m: float) -> float:
+        calc = RewardCalculator(cfg)
+        snap = SimSnapshot(
+            sim_time=1.0,
+            vehicles={
+                "av_0": VehicleState(
+                    "av_0",
+                    0.0,
+                    0.0,
+                    speed=0.0,
+                    angle_deg=0.0,
+                    is_av=True,
+                    tls_dist=30.0,
+                    tls_is_green_or_none=True,
+                    leader_gap=60.0,
+                ),
+                "bike_0": VehicleState(
+                    "bike_0", 0.0, ahead_m, speed=4.0, angle_deg=90.0, vclass="bicycle"
+                ),
+            },
+            av_ids=("av_0",),
+            cyclist_ids=("bike_0",),
+        )
+        return calc.compute_agent_reward("av_0", snap).idle
+
+    # 8m ahead is inside v7's 15m cone but outside B2's 7m cone.
+    assert stopped_with_cyclist(default_cfg, 8.0) == 0.0
+    assert stopped_with_cyclist(b2_cfg, 8.0) == b2_cfg.w_idle_penalty
+    # A cyclist within 7m is still a real yield and remains exempt.
+    assert stopped_with_cyclist(b2_cfg, 5.0) == 0.0
+
+    def stopped_in_junction(cfg: RewardConfig) -> float:
+        calc = RewardCalculator(cfg)
+        snap = SimSnapshot(
+            sim_time=1.0,
+            vehicles={
+                "av_0": VehicleState(
+                    "av_0",
+                    0.0,
+                    0.0,
+                    speed=0.0,
+                    is_av=True,
+                    is_in_junction=True,
+                    tls_dist=5.0,
+                    tls_is_green_or_none=False,
+                    leader_gap=60.0,
+                )
+            },
+            av_ids=("av_0",),
+        )
+        return calc.compute_agent_reward("av_0", snap).idle
+
+    # Default: in-junction red stop stays exempt; B2 removes that cover.
+    assert stopped_in_junction(default_cfg) == 0.0
+    assert stopped_in_junction(b2_cfg) == b2_cfg.w_idle_penalty
+
+
 class Phase1VerificationTests(unittest.TestCase):
     """unittest wrapper so tests run cleanly with `python -m unittest` or directly."""
 
@@ -1915,6 +1987,9 @@ class Phase1VerificationTests(unittest.TestCase):
 
     def test_15_sumocfg_fallback_when_net_file_none(self) -> None:
         test_sumocfg_fallback_when_net_file_none()
+
+    def test_16_b2_idle_reward_knobs(self) -> None:
+        test_b2_idle_reward_knobs()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,4 @@
+# Stage 3 B2 policy preset: same as B1 (full shield, no shield imitation distillation).
+inherits: mappo_belief_shield.yaml
+
+shield_imitation_coef: 0.0

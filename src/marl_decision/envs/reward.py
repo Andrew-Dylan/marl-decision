@@ -39,6 +39,8 @@ class RewardConfig:
     ttc_horizon: float = 5.0
     ttc_margin: float = 0.30
     leader_queue_gap_m: float = 8.0
+    idle_yield_cyclist_range_m: float = 15.0
+    idle_red_light_exempt_in_junction: bool = True
     yield_cyclist_min_long_m: float = -1.0
     yield_cyclist_max_lat_m: float = 4.5
     cyclist_conflict_min_long_m: float = -1.0
@@ -64,6 +66,10 @@ class RewardConfig:
             ttc_horizon=float(rew_cfg.get("ttc_horizon", 5.0)),
             ttc_margin=float(rew_cfg.get("ttc_margin", 0.30)),
             leader_queue_gap_m=float(rew_cfg.get("leader_queue_gap_m", 8.0)),
+            idle_yield_cyclist_range_m=float(rew_cfg.get("idle_yield_cyclist_range_m", 15.0)),
+            idle_red_light_exempt_in_junction=bool(
+                rew_cfg.get("idle_red_light_exempt_in_junction", True)
+            ),
         )
 
 
@@ -294,9 +300,15 @@ class RewardCalculator:
         # 6. Idle penalty: exempt ONLY when stopped for red light, queued behind a leader,
         # or yielding to a cyclist inside ego's forward/conflict cone (or active TTC conflict).
         idle_term = 0.0
+        idle_yield_range = float(cfg.idle_yield_cyclist_range_m)
         if ego_final is not None and ego_final.speed < float(cfg.idle_speed_threshold):
-            stopped_for_red_light = (not ego_final.tls_is_green_or_none) and (
-                ego_final.tls_dist <= float(cfg.red_light_stop_dist_m)
+            stopped_for_red_light = (
+                (not ego_final.tls_is_green_or_none)
+                and (ego_final.tls_dist <= float(cfg.red_light_stop_dist_m))
+                and (
+                    bool(cfg.idle_red_light_exempt_in_junction)
+                    or not ego_final.is_in_junction
+                )
             )
             queued_behind_leader = float(ego_final.leader_gap) <= float(cfg.leader_queue_gap_m)
             yielding_to_cyclist = False
@@ -309,7 +321,7 @@ class RewardCalculator:
                     in_front_cone = (
                         rel_long > float(cfg.yield_cyclist_min_long_m)
                         and abs(rel_lat) <= float(cfg.yield_cyclist_max_lat_m)
-                        and dist <= yield_range
+                        and dist <= idle_yield_range
                     )
                     if in_front_cone:
                         yielding_to_cyclist = True

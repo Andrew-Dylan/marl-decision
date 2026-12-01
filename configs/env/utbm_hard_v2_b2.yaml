@@ -1,0 +1,14 @@
+# Stage 3 B2: B1 policy (no shield imitation) + idle-penalty retune on Hard.
+# Single changed surface vs B1: reward terms that made "stop and wait" free.
+# Red-light stops, real cyclist yields (<=7m or TTC<3s), and full queue stops (<=4m)
+# remain exempt; everything else now pays a 3x idle penalty.
+inherits: utbm_hard_v2.yaml
+
+scenario:
+  name: utbm_hard_v2_b2
+
+reward:
+  w_idle_penalty: -0.6                      # -0.2 -> -0.6
+  leader_queue_gap_m: 4.0                   # 8.0 -> 4.0
+  idle_yield_cyclist_range_m: 7.0           # idle-only cone; comfort cone stays 15.0m
+  idle_red_light_exempt_in_junction: false  # in-junction stops do not inherit red-light exemption
