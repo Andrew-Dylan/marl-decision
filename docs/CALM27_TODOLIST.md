@@ -67,7 +67,7 @@
 - [x] **2.4 实装 XAI 可解释性数据导出接口**
   - 评估回放时支持 `--export-xai-json` 与 `CheckpointPolicy.explain_step()`，按步导出：`belief_probs`（18d 盲区热力图）、`EntityAttn` 注意力权重、`primary_occluder_id`（主遮挡车）、`env_mask` / `visible_shield_mask` / `belief_shield_mask` / `shield_mask` 与 `trigger_reason`。
 - [ ] **2.5 单元测试与单种子闭环验证**
-  - M3/M4 全套单元测试（`44/44`）已本机通过；下一步跑通 1 seed `utbm_hard_v2` 完整版训练（`configs/algo/mappo_belief_shield.yaml`），确认 `shield_intervention_rate` 随训练趋于合理且碰撞率受控。
+  - M0–Stage 3 全套单元测试（**`71/71`**）已本机通过，Stage 2A.2+2B 护盾与回合级 CMDP 已锁定（`cost_limit=0.14`, `shield_imitation_coef=0.002`）；下一步在服务器跑通 `v7`（`Easy -> Medium -> Hard 1M+`）课程训练并经 `100` 局 Stage 3 Gate（`AVPass>=90%`, `TO<=32%`, `AVMotor<=1/100`, `CycC=0`, `CycTTC<3s<=7%`, `CycDRAC mean/p95<8`, `Gridlock=0`, `InJStop<=5s`）验收通过后勾选。
 
 ---
 

@@ -11,10 +11,14 @@ cd "$REPO_ROOT"
 
 PYTHON_BIN="${PYTHON_BIN:-python}"
 ALGO_CFG="${ALGO_CFG:-configs/algo/mappo_belief_shield.yaml}"
+RUN_PREFIX="${RUN_PREFIX:-ours}"
+TAG="${TAG:-v7}"
 THREADS="${THREADS:-2}"
 EASY_STEPS="${EASY_STEPS:-245760}"     # 120 updates * 2048
 MED_STEPS="${MED_STEPS:-368640}"       # 180 updates * 2048
 HARD_STEPS="${HARD_STEPS:-1024000}"    # 500 updates * 2048 (1M+)
+TRAIN_EVAL_INTERVAL="${TRAIN_EVAL_INTERVAL:-50}"
+TRAIN_EVAL_EPISODES="${TRAIN_EVAL_EPISODES:-50}"
 EVAL_EPISODES="${EVAL_EPISODES:-100}"
 DRY_RUN="${DRY_RUN:-0}"
 
@@ -56,10 +60,10 @@ run_cmd() {
 
 run_one_seed() {
   local seed="$1"
-  local easy_dir="outputs/runs/ours_utbm_easy_v2_s${seed}_v7"
-  local med_dir="outputs/runs/ours_utbm_medium_v2_s${seed}_v7"
-  local hard_dir="outputs/runs/ours_utbm_hard_v2_s${seed}_v7"
-  local log_dir="outputs/runs/v7_logs"
+  local easy_dir="outputs/runs/${RUN_PREFIX}_utbm_easy_v2_s${seed}_${TAG}"
+  local med_dir="outputs/runs/${RUN_PREFIX}_utbm_medium_v2_s${seed}_${TAG}"
+  local hard_dir="outputs/runs/${RUN_PREFIX}_utbm_hard_v2_s${seed}_${TAG}"
+  local log_dir="outputs/runs/${TAG}_logs"
   mkdir -p "$log_dir"
 
   echo "=== [seed=${seed}] Stage 1/3: Easy (${EASY_STEPS} steps) -> ${easy_dir} ==="
@@ -71,6 +75,8 @@ run_one_seed() {
     --threads "$THREADS" \
     --seed "$seed" \
     --total-timesteps "$EASY_STEPS" \
+    --eval-interval "$TRAIN_EVAL_INTERVAL" \
+    --eval-episodes "$TRAIN_EVAL_EPISODES" \
     --run-dir "$easy_dir" \
     --log-lines --no-progress
 
@@ -90,6 +96,8 @@ run_one_seed() {
     --threads "$THREADS" \
     --seed "$seed" \
     --total-timesteps "$MED_STEPS" \
+    --eval-interval "$TRAIN_EVAL_INTERVAL" \
+    --eval-episodes "$TRAIN_EVAL_EPISODES" \
     --init-weights "$easy_ckpt" \
     --run-dir "$med_dir" \
     --log-lines --no-progress
@@ -110,6 +118,8 @@ run_one_seed() {
     --threads "$THREADS" \
     --seed "$seed" \
     --total-timesteps "$HARD_STEPS" \
+    --eval-interval "$TRAIN_EVAL_INTERVAL" \
+    --eval-episodes "$TRAIN_EVAL_EPISODES" \
     --init-weights "$med_ckpt" \
     --run-dir "$hard_dir" \
     --log-lines --no-progress
@@ -126,7 +136,7 @@ run_one_seed() {
         --episodes "$EVAL_EPISODES" \
         --seed 0 \
         --no-progress \
-        --output-json "outputs/runs/v7_s${seed}_${ckpt_tag}_hard_${EVAL_EPISODES}ep.json"
+        --output-json "outputs/runs/${RUN_PREFIX}_${TAG}_s${seed}_${ckpt_tag}_hard_${EVAL_EPISODES}ep.json"
     fi
   done
 }
@@ -142,12 +152,12 @@ if [[ "${#SEEDS[@]}" -eq 1 || "$DRY_RUN" == "1" ]]; then
     run_one_seed "$s"
   done
 else
-  mkdir -p outputs/runs/v7_logs
+  mkdir -p "outputs/runs/${TAG}_logs"
   pids=()
   for s in "${SEEDS[@]}"; do
-    run_one_seed "$s" > "outputs/runs/v7_logs/seed_${s}.log" 2>&1 &
+    run_one_seed "$s" > "outputs/runs/${TAG}_logs/${RUN_PREFIX}_seed_${s}.log" 2>&1 &
     pids+=($!)
-    echo "Started seed=${s} (pid=${pids[-1]}, log=outputs/runs/v7_logs/seed_${s}.log)"
+    echo "Started ${RUN_PREFIX} seed=${s} (pid=${pids[-1]}, log=outputs/runs/${TAG}_logs/${RUN_PREFIX}_seed_${s}.log)"
   done
   fail=0
   for pid in "${pids[@]}"; do
