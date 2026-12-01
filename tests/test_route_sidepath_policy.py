@@ -181,6 +181,40 @@ class TestRouteSidepathPolicy(unittest.TestCase):
         )
         self.assertGreaterEqual(len(rg.bicycle_routes), 50)
 
+    def test_utbm_trimmed_v2_ood_config_zero_shot_shape_and_step(self) -> None:
+        import numpy as np
+        from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
+
+        cfg = load_config(REPO_ROOT / "configs" / "env" / "utbm_trimmed_v2.yaml")
+        self.assertEqual(cfg["scenario"]["name"], "utbm_trimmed_v2")
+        self.assertEqual(cfg["scenario"]["max_steps"], 1200)
+        self.assertTrue(str(cfg["sim"]["net_file"]).endswith("utbm_trimmed.net.xml"))
+
+        env = AVCyclistParallelEnv(cfg, backend="libsumo", gui=False)
+        try:
+            obs, infos = env.reset(seed=0)
+            self.assertEqual(len(env.possible_agents), 11)
+            self.assertEqual(env.num_actions, 7)
+            for aid, vec in obs.items():
+                self.assertEqual(vec.shape, (92,))
+                self.assertTrue(np.all(np.isfinite(vec)))
+                self.assertIn("action_mask", infos[aid])
+            state = env.state()
+            self.assertEqual(state.shape, (228,))
+            self.assertTrue(np.all(np.isfinite(state)))
+            self.assertIsNotNone(env._static_row)
+            self.assertGreater(len(env._static_row.junction_links), 20)
+
+            keep_idx = env._action_to_idx["keep"]
+            for _ in range(5):
+                acts = {aid: keep_idx for aid in env.agents}
+                obs, rews, terms, truncs, infos = env.step(acts)
+                self.assertEqual(len(obs), 11)
+                if all(terms.get(a, False) or truncs.get(a, False) for a in rews):
+                    break
+        finally:
+            env.close()
+
 
 if __name__ == "__main__":
     unittest.main()

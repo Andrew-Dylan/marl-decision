@@ -1,0 +1,21 @@
+# Zero-Shot OOD MDP v2 preset on full 4-intersection UTBM loop (maps/utbm/utbm_trimmed.net.xml)
+# Adds 2 unseen East intersections (~925m x 538m, 2x corridor length -> 2x horizon = 1200 steps / 240s)
+# Keeps identical 92d obs / 228d global state / 7 actions so utbm_2int checkpoints transfer zero-shot.
+inherits: utbm_hard_v2.yaml
+
+sim:
+  net_file: maps/utbm/utbm_trimmed.net.xml
+  route_file: null
+  sumocfg_file: null
+
+episode:
+  mode: full_loop
+  active_zones:
+    - sw_technhom
+    - nw_thierry_mieg
+    - ne_maison_eleves
+    - se_george_sand
+
+scenario:
+  name: utbm_trimmed_v2
+  max_steps: 1200             # 240s max at 5 Hz (2x utbm_2int horizon matching ~2x loop length)
