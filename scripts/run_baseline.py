@@ -145,6 +145,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional override for PreSamplingShield motor-vehicle longitudinal gating ('auto' uses checkpoint config).",
     )
     parser.add_argument(
+        "--no-shield",
+        dest="use_shield_override",
+        action="store_false",
+        default=None,
+        help="Disable PreSamplingShield when evaluating a checkpoint policy (BC-only / unshielded eval).",
+    )
+    parser.add_argument(
         "--show-episodes",
         action="store_true",
         help="Print the full per-episode table instead of a compact single-line progress bar.",
@@ -472,6 +479,7 @@ def evaluate_baseline(
     checkpoint_path: str | Path | None = None,
     stochastic: bool = False,
     shield_motor_vehicle_gating: bool | None = None,
+    use_shield_override: bool | None = None,
     export_xai_path: str | Path | None = None,
     xai_max_frames: int = 2000,
     verbose: bool = True,
@@ -518,6 +526,7 @@ def evaluate_baseline(
             checkpoint_path,
             stochastic=stochastic,
             shield_motor_vehicle_gating=shield_motor_vehicle_gating,
+            use_shield=use_shield_override,
         )
     else:
         env.close()
@@ -1010,6 +1019,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         checkpoint_path=args.checkpoint,
         stochastic=args.stochastic,
         shield_motor_vehicle_gating=sh_motor_override,
+        use_shield_override=args.use_shield_override,
         export_xai_path=args.export_xai_json,
         xai_max_frames=args.xai_max_frames,
         verbose=True,

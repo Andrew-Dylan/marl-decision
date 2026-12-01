@@ -199,6 +199,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--eval-interval", type=int, default=None)
     parser.add_argument("--eval-episodes", type=int, default=None)
+    parser.add_argument(
+        "--freeze-actor-updates",
+        type=int,
+        default=None,
+        help="Freeze actor policy weights for the first N PPO updates (critic/belief warm-up).",
+    )
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument(
@@ -234,6 +240,8 @@ def train(argv: Sequence[str] | None = None) -> Path:
         algo_raw["eval_interval_updates"] = int(args.eval_interval)
     if args.eval_episodes is not None:
         algo_raw["eval_episodes"] = int(args.eval_episodes)
+    if args.freeze_actor_updates is not None:
+        algo_raw["freeze_actor_updates"] = int(args.freeze_actor_updates)
     if args.device is not None:
         algo_raw["device"] = str(args.device)
 

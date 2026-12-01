@@ -114,12 +114,15 @@ class CheckpointPolicy:
         stochastic: bool = False,
         device: str = "cpu",
         shield_motor_vehicle_gating: bool | None = None,
+        use_shield: bool | None = None,
     ) -> CheckpointPolicy:
         """Load and validate a saved ``.pt`` checkpoint."""
         ckpt = torch.load(str(checkpoint_path), map_location=device, weights_only=False)
         algo_cfg = AlgoConfig.from_dict(ckpt["algo_config"])
         if shield_motor_vehicle_gating is not None:
             algo_cfg.shield_motor_vehicle_gating = bool(shield_motor_vehicle_gating)
+        if use_shield is not None:
+            algo_cfg.use_shield = bool(use_shield)
         ckpt_schema = _validate_ckpt_schema(str(ckpt.get("schema_version", "")), algo_cfg)
         env_meta = ckpt["env_meta"]
         obs_dim = int(env_meta["obs_dim"])
@@ -913,6 +916,7 @@ class MAPPOTrainer:
             [], [], [], [], [], [], [], [], []
         )
         epochs_ran = 0
+        actor_frozen = int(self.update_count) < max(0, int(self.config.freeze_actor_updates))
 
         for _ in range(self.config.update_epochs):
             epoch_kls: list[float] = []
@@ -1019,12 +1023,26 @@ class MAPPOTrainer:
 
                     self.optimizer.zero_grad()
                     loss.backward()
-                    gn_actor = float(
-                        nn.utils.clip_grad_norm_(
-                            self._actor_params + self._belief_params,
-                            self.config.max_grad_norm,
+                    if actor_frozen:
+                        for p in self._actor_params:
+                            p.grad = None
+                    gn_actor = (
+                        0.0
+                        if actor_frozen
+                        else float(
+                            nn.utils.clip_grad_norm_(
+                                self._actor_params + self._belief_params,
+                                self.config.max_grad_norm,
+                            )
                         )
                     )
+                    if actor_frozen and self._belief_params:
+                        gn_actor = float(
+                            nn.utils.clip_grad_norm_(
+                                self._belief_params,
+                                self.config.max_grad_norm,
+                            )
+                        )
                     gn_critic = float(
                         nn.utils.clip_grad_norm_(
                             self._critic_params,
@@ -1035,7 +1053,11 @@ class MAPPOTrainer:
                     self.optimizer.step()
 
                     with torch.no_grad():
-                        approx_kl = (((ratio - 1.0) - logratio) * valid).sum() / denom
+                        approx_kl = (
+                            torch.tensor(0.0, device=self.device)
+                            if actor_frozen
+                            else (((ratio - 1.0) - logratio) * valid).sum() / denom
+                        )
                         clip_f = (
                             ((torch.abs(ratio - 1.0) > self.config.clip_eps).float() * valid).sum()
                             / denom
@@ -1131,12 +1153,26 @@ class MAPPOTrainer:
 
                     self.optimizer.zero_grad()
                     loss.backward()
-                    gn_actor = float(
-                        nn.utils.clip_grad_norm_(
-                            self._actor_params + self._belief_params,
-                            self.config.max_grad_norm,
+                    if actor_frozen:
+                        for p in self._actor_params:
+                            p.grad = None
+                    gn_actor = (
+                        0.0
+                        if actor_frozen
+                        else float(
+                            nn.utils.clip_grad_norm_(
+                                self._actor_params + self._belief_params,
+                                self.config.max_grad_norm,
+                            )
                         )
                     )
+                    if actor_frozen and self._belief_params:
+                        gn_actor = float(
+                            nn.utils.clip_grad_norm_(
+                                self._belief_params,
+                                self.config.max_grad_norm,
+                            )
+                        )
                     gn_critic = float(
                         nn.utils.clip_grad_norm_(
                             self._critic_params,
@@ -1147,7 +1183,11 @@ class MAPPOTrainer:
                     self.optimizer.step()
 
                     with torch.no_grad():
-                        approx_kl = ((ratio - 1.0) - logratio).mean()
+                        approx_kl = (
+                            torch.tensor(0.0, device=self.device)
+                            if actor_frozen
+                            else ((ratio - 1.0) - logratio).mean()
+                        )
                         clip_f = (torch.abs(ratio - 1.0) > self.config.clip_eps).float().mean()
                     kl_val = float(approx_kl.item())
                     pg_losses.append(float(pg_loss.item()))
