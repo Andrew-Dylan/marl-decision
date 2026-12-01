@@ -1,6 +1,6 @@
 # marl-decision
 
-面向城市真实机非混行场景的**多智能体强化学习（MARL）自动驾驶车辆（AV）–骑行者交互决策平台**，基于 **SUMO**（`traci` / `libsumo`）与 **PettingZoo / Gymnasium** 构建。
+面向城市真实机非混行场景的**多智能体强化学习（MARL）自动驾驶车辆–骑行者交互决策平台**，基于 **SUMO**（`traci` / `libsumo`）与 **PettingZoo / Gymnasium** 构建。
 
 本平台围绕法国贝尔福-蒙贝利亚尔技术大学（Belfort / UTBM）真实 OSM 路网（`Track_1`）搭建，支撑两条核心工作流：
 - **离线 MARL 训练与评估**：使用多类型代理骑行者（`bike` / `bike_conservative` / `bike_aggressive`）与递进密度场景（`easy` / `medium` / `hard`），重点解决**右转横切（Right-Hook）**、**多车视线遮挡（LOS Occlusion）**、**无专用道混行博弈**与**窄连接段溢流死锁**问题。

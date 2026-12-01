@@ -4,7 +4,8 @@
 > **实际截稿日**：**2026-12-24**（内部延期后，距 11-28 共 26 天）  
 > **出版与格式硬约束**：Elsevier *Procedia Computer Science*（EI / Scopus / DBLP 检索）；**严格 ≤ 6 页**（含全部图表与参考文献），**严禁修改官方模板字体与页边距**。  
 > **范围边界**：本 Todo List 专注于**纯仿真闭环**完成论文，**不包含 Unity VR 真人骑行台联调**（VR 部分留作后续扩展期刊版）。  
-> **核心评审标准**：*Causality（因果归因）+ Agents（多智能体决策）+ Ante-hoc XAI（决策前可解释性）*。
+> **核心评审标准**：*Causality（因果归因）+ Agents（多智能体决策）+ Ante-hoc XAI（决策前可解释性）*。  
+> **全局实验纪律**：所有阶段三及后续调参、筛选、消融与确认实验均须严格遵守 [`docs/EXPERIMENT_PROTOCOL.md`](./EXPERIMENT_PROTOCOL.md)（YAML 隔离、单变量、Screening `1000/1001/1002` vs Confirmation `0/1/2` 种子隔离、串行并发上限与两轮止损规则）。
 
 ---
 
