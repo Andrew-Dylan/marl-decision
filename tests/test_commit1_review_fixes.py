@@ -196,6 +196,10 @@ class TestCommit1ReviewFixes(unittest.TestCase):
         self.assertTrue(np.all(buf.rnn_states[1, 1] == 0.0))
         # Meanwhile av_0 was already active at step 0, so its step-1 GRU hidden state evolved non-zero.
         self.assertFalse(np.all(buf.rnn_states[1, 0] == 0.0))
+        # Step 0 pre_active=False reward (0.5) for av_1 MUST NOT be accumulated into _cur_ep_returns
+        # (only steps 1 & 2 are active -> 1.0, while av_0 was active all 3 steps -> 3.0).
+        self.assertAlmostEqual(trainer._cur_ep_returns["av_1"], 1.0, places=6)
+        self.assertAlmostEqual(trainer._cur_ep_returns["av_0"], 3.0, places=6)
 
     def test_major4_conformal_recalibration_records_once_per_episode(self) -> None:
         cfg = AlgoConfig(
@@ -271,8 +275,9 @@ class TestCommit1ReviewFixes(unittest.TestCase):
             finally:
                 env_mod.collect_snapshot = real_collect  # type: ignore[assignment]
 
-            # Handed-over AV collisions are isolated into drain_handed_over_collisions:
-            self.assertEqual(drained.drain_handed_over_collisions, 2)
+            # Handed-over AV collisions are split into av_cyclist vs av_motor audit counters:
+            self.assertEqual(drained.drain_handed_over_av_cyclist, 1)
+            self.assertEqual(drained.drain_handed_over_av_motor, 1)
             self.assertEqual(drained.cyclist_collisions, 0)
             self.assertFalse(drained.cyclist_collision_occurred)
             self.assertEqual(drained.collision_pair_counts["av_cyclist"], 0)
@@ -281,8 +286,85 @@ class TestCommit1ReviewFixes(unittest.TestCase):
             # Non-AV HDV-cyclist drain collision is still tracked:
             self.assertEqual(drained.collision_pair_counts["hdv_cyclist"], 1)
             self.assertEqual(drained.total_collisions, 1)
-            # Crashed bike_0 is marked in _collided_vehicles so never counted as safe arrival:
+            # Only involved cyclist is added to _collided_vehicles (conservative CycPass);
+            # handed-over AVs (and their motor counterparty) are NOT added to _collided_vehicles:
             self.assertIn("bike_0", env._metrics_tracker._collided_vehicles)
+            self.assertNotIn("av_0", env._metrics_tracker._collided_vehicles)
+            self.assertNotIn("av_1", env._metrics_tracker._collided_vehicles)
+            self.assertNotIn("hdv_0", env._metrics_tracker._collided_vehicles)
+        finally:
+            env.close()
+
+    def test_major8_drain_split_occluded_idm_and_aggregate_metrics(self) -> None:
+        import json
+        import marl_decision.envs.av_cyclist_env as env_mod
+        import scripts.run_baseline as rb
+
+        cfg = copy.deepcopy(load_config(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml"))
+        cfg["scenario"]["max_steps"] = 2
+        env = AVCyclistParallelEnv(cfg, backend="libsumo", control_mode="occluded_idm")
+        try:
+            env.reset(seed=2)
+            while env.agents:
+                _, _, terms, truncs, _ = env.step({aid: 0 for aid in env.agents})
+                if all(terms[a] or truncs[a] for a in terms):
+                    break
+
+            real_collect = env_mod.collect_snapshot
+            injected_step = {"n": 0}
+
+            def _fake_collect(*args: Any, **kwargs: Any) -> SimSnapshot:
+                snap = real_collect(*args, **kwargs)
+                injected_step["n"] += 1
+                if injected_step["n"] == 1:
+                    snap.collisions = (
+                        CollisionRecord("av_0", "bike_0", "passenger", "bicycle"),
+                        CollisionRecord("av_1", "hdv_0", "passenger", "passenger"),
+                        CollisionRecord("av_2", "av_3", "passenger", "passenger"),
+                    )
+                return snap
+
+            env_mod.collect_snapshot = _fake_collect  # type: ignore[assignment]
+            try:
+                occ_drained = env.drain_remaining_cyclists(max_extra_steps=2)
+            finally:
+                env_mod.collect_snapshot = real_collect  # type: ignore[assignment]
+
+            self.assertEqual(occ_drained.drain_handed_over_av_cyclist, 1)
+            self.assertEqual(occ_drained.drain_handed_over_av_motor, 2)
+            self.assertEqual(occ_drained.cyclist_collisions, 0)
+            self.assertEqual(occ_drained.total_collisions, 0)
+            self.assertIn("bike_0", env._metrics_tracker._collided_vehicles)
+            self.assertNotIn("av_0", env._metrics_tracker._collided_vehicles)
+            self.assertNotIn("av_1", env._metrics_tracker._collided_vehicles)
+            self.assertNotIn("av_2", env._metrics_tracker._collided_vehicles)
+            self.assertNotIn("av_3", env._metrics_tracker._collided_vehicles)
+
+            rec_occ = occ_drained.to_dict()
+            rec_occ["mean_av_return"] = 10.0
+            rec_occ["num_avs"] = len(env.possible_agents)
+
+            rec_rl = copy.deepcopy(rec_occ)
+            rec_rl["drain_handed_over_av_cyclist"] = 1
+            rec_rl["drain_handed_over_av_motor"] = 1
+
+            rec_clean = copy.deepcopy(rec_occ)
+            rec_clean["drain_handed_over_av_cyclist"] = 0
+            rec_clean["drain_handed_over_av_motor"] = 0
+
+            summary = rb.aggregate_metrics([rec_rl, rec_occ, rec_clean])
+            self.assertEqual(summary["drain_handed_over_av_cyclist_total"], 2)
+            self.assertEqual(summary["drain_handed_over_av_motor_total"], 3)
+            self.assertEqual(summary["drain_handed_over_av_cyclist"]["count"], 3)
+            self.assertAlmostEqual(summary["drain_handed_over_av_cyclist"]["mean"], 2.0 / 3.0, places=6)
+            self.assertEqual(summary["drain_handed_over_av_cyclist"]["max"], 1.0)
+            self.assertEqual(summary["drain_handed_over_av_motor"]["count"], 3)
+            self.assertAlmostEqual(summary["drain_handed_over_av_motor"]["mean"], 1.0, places=6)
+            self.assertEqual(summary["drain_handed_over_av_motor"]["max"], 2.0)
+            # Summary JSON serialization stays valid
+            payload = json.loads(json.dumps(summary))
+            self.assertEqual(payload["drain_handed_over_av_cyclist_total"], 2)
+            self.assertEqual(payload["drain_handed_over_av_motor_total"], 3)
         finally:
             env.close()
 

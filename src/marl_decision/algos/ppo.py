@@ -804,12 +804,13 @@ class MAPPOTrainer:
             for i, aid in enumerate(self.agent_ids):
                 if aid in next_obs:
                     next_obs_arr[i] = next_obs[aid]
+                pre_active = bool(was_active_arr[i])
                 if aid in rewards:
                     r_val = float(rewards[aid])
                     rew_arr[i] = r_val
-                    self._cur_ep_returns[aid] = self._cur_ep_returns.get(aid, 0.0) + r_val
+                    if pre_active:
+                        self._cur_ep_returns[aid] = self._cur_ep_returns.get(aid, 0.0) + r_val
                 n_info = next_infos.get(aid, {})
-                pre_active = bool(was_active_arr[i])
                 pre_active_arr[i] = pre_active
                 term_arr[i] = bool(terms.get(aid, False))
                 trunc_arr[i] = bool(truncs.get(aid, False))

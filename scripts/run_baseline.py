@@ -242,6 +242,18 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
     max_connector_queue = [float(r["max_connector_queue"]) for r in episode_records]
     total_collisions = [float(r["total_collisions"]) for r in episode_records]
     cyclist_collisions = [float(r["cyclist_collisions"]) for r in episode_records]
+    drain_ho_av_cyc = [
+        float(r.get("drain_handed_over_av_cyclist", 0)) for r in episode_records
+    ]
+    drain_ho_av_motor = [
+        float(r.get("drain_handed_over_av_motor", 0)) for r in episode_records
+    ]
+    drain_ho_av_cyc_total = int(
+        sum(int(r.get("drain_handed_over_av_cyclist", 0)) for r in episode_records)
+    )
+    drain_ho_av_motor_total = int(
+        sum(int(r.get("drain_handed_over_av_motor", 0)) for r in episode_records)
+    )
     mean_return = [float(r["mean_av_return"]) for r in episode_records]
     blind_substeps = [float(r.get("occluded_idm_blind_substeps", 0.0)) for r in episode_records]
     max_drac = [float(r.get("max_drac", 0.0)) for r in episode_records]
@@ -297,6 +309,10 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
         "cyclist_collision_rate_pct": _stats(cyclist_collision_rate),
         "total_collisions": _stats(total_collisions),
         "cyclist_collisions": _stats(cyclist_collisions),
+        "drain_handed_over_av_cyclist": _stats(drain_ho_av_cyc),
+        "drain_handed_over_av_motor": _stats(drain_ho_av_motor),
+        "drain_handed_over_av_cyclist_total": drain_ho_av_cyc_total,
+        "drain_handed_over_av_motor_total": drain_ho_av_motor_total,
         "collision_pair_totals": collision_pair_totals,
         "min_ttc_s": _stats(finite_ttcs),
         "ttc_risk_rate_pct": _stats(ttc_risk_rate),
