@@ -20,6 +20,7 @@ privileged handling in the environment controller.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -41,6 +42,7 @@ class StaticJunctionLink:
     to_edge: str
     resp_indices: frozenset[int]
     foe_indices: frozenset[int]
+    allows_passenger: bool = True
 
 
 @dataclass
@@ -58,6 +60,10 @@ class StaticJunctionRowTable:
     lane_lengths: dict[str, float]
     edge_from_node: dict[str, str]
     conflict_junctions: frozenset[str]
+    edge_to_node: dict[str, str]
+    internal_lane_to_junction: dict[str, str]
+    internal_edge_to_junction: dict[str, str]
+    motorized_conflict_junctions: frozenset[str]
 
     def get_link_by_via(self, via_lane_id: str) -> StaticJunctionLink | None:
         """Return the ``StaticJunctionLink`` for a junction ``via`` lane ID, if any."""
@@ -67,13 +73,58 @@ class StaticJunctionRowTable:
         jid, lidx = hit
         return self.junction_links[jid][lidx]
 
-    def is_tail_in_upstream_junction(self, veh: VehicleState) -> bool:
-        """Return True iff ``veh`` sits on a short connector edge whose tail overhangs an upstream conflict junction.
+    def is_motorized_conflict_junction(self, junction_id: str) -> bool:
+        """Return True iff ``junction_id`` has at least one passenger-vs-passenger conflict."""
+        return junction_id in self.motorized_conflict_junctions
 
-        Requires all three guards so normal long-edge starts are never flagged:
+    def junction_id_for_internal(self, lane_or_road_id: str) -> str | None:
+        """Resolve an internal lane/edge ID (e.g. ``:322634672_5_0`` or ``:9873830132_8``) to its junction ID."""
+        if not lane_or_road_id:
+            return None
+        jid = self.internal_lane_to_junction.get(lane_or_road_id)
+        if jid is not None:
+            return jid
+        jid = self.internal_edge_to_junction.get(lane_or_road_id)
+        if jid is not None:
+            return jid
+        if lane_or_road_id.startswith(":"):
+            raw = lane_or_road_id[1:]
+            parts = raw.rsplit("_", 2)
+            if len(parts) >= 2:
+                cand_edge = raw.rsplit("_", 1)[0]
+                if cand_edge in self.junction_types:
+                    return cand_edge
+                if parts[0] in self.junction_types:
+                    return parts[0]
+        return None
+
+    def is_in_motorized_junction_box(self, veh: VehicleState) -> str | None:
+        """Return motorized conflict junction ID iff ``veh`` is physically inside one, else ``None``.
+
+        Returns ``None`` for vehicles inside pure bicycle-crossing micro-junctions
+        (e.g. ``:9873830132_*``, ``:9873830134_*``, ``:401529235_*``, ``:401529236_*``)
+        or non-conflict geometry nodes so waiting vehicles outside a main stop line are
+        never misclassified as occupying a motorized conflict junction box.
+        """
+        if not veh.is_in_junction:
+            return None
+        jid = self.junction_id_for_internal(veh.lane_id) or self.junction_id_for_internal(
+            veh.road_id
+        )
+        if jid is not None and jid in self.motorized_conflict_junctions:
+            return jid
+        return None
+
+    def is_tail_in_upstream_junction(self, veh: VehicleState) -> bool:
+        """Return True iff ``veh`` sits on a short connector edge whose tail overhangs an upstream motorized conflict junction.
+
+        Requires all three guards so normal long-edge starts and stop-line yields downstream
+        of bicycle-crossing micro-junctions (e.g. ``-30694533#0`` from ``9873830132``) are
+        never flagged:
         1. ``edge_length < max(veh.length, 6.0)`` (e.g. 0.2m median stubs ``29278782`` / ``-29278782``).
         2. ``veh.lane_pos < veh.length`` (rear bumper still physically inside upstream junction).
-        3. Upstream node of ``veh.road_id`` is a conflict junction in ``self.conflict_junctions``.
+        3. Upstream node of ``veh.road_id`` is a motorized conflict junction in
+           ``self.motorized_conflict_junctions``.
         """
         if veh.is_in_junction or not veh.road_id:
             return False
@@ -84,7 +135,48 @@ class StaticJunctionRowTable:
         if float(veh.lane_pos) >= veh_len:
             return False
         up_node = self.edge_from_node.get(veh.road_id, "")
-        return up_node in self.conflict_junctions
+        return up_node in self.motorized_conflict_junctions
+
+    def occupied_motorized_junction(self, veh: VehicleState) -> str | None:
+        """Return the motorized conflict junction ID currently occupied or tail-overhung by ``veh``."""
+        if veh.is_in_junction:
+            return self.is_in_motorized_junction_box(veh)
+        if self.is_tail_in_upstream_junction(veh):
+            up_node = self.edge_from_node.get(veh.road_id, "")
+            if up_node in self.motorized_conflict_junctions:
+                return up_node
+        return None
+
+    def ego_target_motorized_junctions(
+        self,
+        veh: VehicleState,
+        ego_links: Sequence[tuple[str, int, float, bool]] | None = None,
+        *,
+        max_dist: float = 35.0,
+    ) -> frozenset[str]:
+        """Return motorized conflict junction IDs that ``veh`` occupies or approaches within ``max_dist``."""
+        targets: set[str] = set()
+        if veh.is_in_junction:
+            cur_jid = self.is_in_motorized_junction_box(veh)
+            if cur_jid is not None:
+                targets.add(cur_jid)
+
+        links = (
+            ego_links
+            if ego_links is not None
+            else self.upcoming_links(veh, max_dist=max_dist)
+        )
+        for jid, _lidx, dist, in_box in links:
+            if (in_box or dist <= max_dist) and jid in self.motorized_conflict_junctions:
+                targets.add(jid)
+
+        # Fallback when veh.route is empty (e.g. unit tests specifying only road_id)
+        if not veh.is_in_junction and not veh.route and veh.road_id:
+            to_node = self.edge_to_node.get(veh.road_id, "")
+            if to_node in self.motorized_conflict_junctions:
+                targets.add(to_node)
+
+        return frozenset(targets)
 
     def _lookup_edge_pair_link(
         self, from_edge: str, lane_index: int, to_edge: str
@@ -188,6 +280,17 @@ def _decode_sumo_bitstring(bits: str, num_links: int) -> frozenset[int]:
     return frozenset(k for k in range(n) if bits[len(bits) - 1 - k] == "1")
 
 
+def _lane_allows_passenger(lane_el: ET.Element, edge_el: ET.Element) -> bool:
+    """Return True iff SUMO lane/edge permissions allow ``passenger`` vehicles."""
+    allow_raw = str(lane_el.attrib.get("allow", edge_el.attrib.get("allow", "")))
+    disallow_raw = str(lane_el.attrib.get("disallow", edge_el.attrib.get("disallow", "")))
+    allow_toks = set(allow_raw.split())
+    disallow_toks = set(disallow_raw.split())
+    if allow_toks:
+        return ("passenger" in allow_toks) or ("all" in allow_toks)
+    return ("passenger" not in disallow_toks) and ("all" not in disallow_toks)
+
+
 def build_static_junction_row_table(net_path: str | Path) -> StaticJunctionRowTable:
     """Parse a SUMO ``.net.xml`` file into a :class:`StaticJunctionRowTable`."""
     tree = ET.parse(str(net_path))
@@ -195,7 +298,9 @@ def build_static_junction_row_table(net_path: str | Path) -> StaticJunctionRowTa
 
     edge_lengths: dict[str, float] = {}
     lane_lengths: dict[str, float] = {}
+    lane_allows_passenger: dict[str, bool] = {}
     edge_from_node: dict[str, str] = {}
+    edge_to_node: dict[str, str] = {}
 
     for edge_el in root.findall("edge"):
         eid = str(edge_el.attrib.get("id", ""))
@@ -211,6 +316,7 @@ def build_static_junction_row_table(net_path: str | Path) -> StaticJunctionRowTa
                 llen = 0.0
             if lid:
                 lane_lengths[lid] = llen
+                lane_allows_passenger[lid] = _lane_allows_passenger(lane_el, edge_el)
             if first_len is None:
                 first_len = llen
         if not is_internal:
@@ -218,6 +324,9 @@ def build_static_junction_row_table(net_path: str | Path) -> StaticJunctionRowTa
             from_node = str(edge_el.attrib.get("from", ""))
             if from_node:
                 edge_from_node[eid] = from_node
+            to_node = str(edge_el.attrib.get("to", ""))
+            if to_node:
+                edge_to_node[eid] = to_node
 
     # Collect raw connections so we can map both 1-stage and 2-stage internal via lanes
     raw_conns: list[tuple[str, int, str, str]] = []
@@ -282,6 +391,9 @@ def build_static_junction_row_table(net_path: str | Path) -> StaticJunctionRowTa
     conn_lane_to_link: dict[tuple[str, int, str], tuple[str, int]] = {}
     conn_edge_to_links_mut: dict[tuple[str, str], list[tuple[str, int]]] = {}
     conflict_junctions: set[str] = set()
+    motorized_conflict_junctions: set[str] = set()
+    internal_lane_to_junction: dict[str, str] = {}
+    internal_edge_to_junction: dict[str, str] = {}
 
     for j_el in root.findall("junction"):
         jid = str(j_el.attrib.get("id", ""))
@@ -289,6 +401,20 @@ def build_static_junction_row_table(net_path: str | Path) -> StaticJunctionRowTa
         if not jid or jid.startswith(":"):
             continue
         int_lanes = [tok for tok in str(j_el.attrib.get("intLanes", "")).split() if tok]
+        # Map every internal lane/edge (including micro-junctions and shape nodes) to its junction ID
+        for via_lane in int_lanes:
+            internal_lane_to_junction[via_lane] = jid
+            v_edge = via_lane.rsplit("_", 1)[0]
+            if v_edge:
+                internal_edge_to_junction[v_edge] = jid
+            meta = via_meta.get(via_lane)
+            if meta is not None:
+                for v_all in meta[3]:
+                    internal_lane_to_junction[v_all] = jid
+                    v_all_edge = v_all.rsplit("_", 1)[0]
+                    if v_all_edge:
+                        internal_edge_to_junction[v_all_edge] = jid
+
         reqs = j_el.findall("request")
         if len(int_lanes) < 2 or len(reqs) != len(int_lanes):
             continue
@@ -304,6 +430,7 @@ def build_static_junction_row_table(net_path: str | Path) -> StaticJunctionRowTa
 
         links_list: list[StaticJunctionLink] = []
         has_conflict = False
+        has_motorized_conflict = False
         for via_lane in int_lanes:
             # Rule 1: ALWAYS index by intLanes.index(via_lane), never numeric lane suffix
             link_idx = int_lanes.index(via_lane)
@@ -312,6 +439,14 @@ def build_static_junction_row_table(net_path: str | Path) -> StaticJunctionRowTa
             foe_set = _decode_sumo_bitstring(str(req_el.attrib.get("foes", "")), num_links)
             if resp_set or foe_set:
                 has_conflict = True
+
+            allows_pass = bool(lane_allows_passenger.get(via_lane, True))
+            if allows_pass and (resp_set or foe_set):
+                if any(
+                    lane_allows_passenger.get(int_lanes[k], True)
+                    for k in (resp_set | foe_set)
+                ):
+                    has_motorized_conflict = True
 
             meta = via_meta.get(via_lane)
             if meta is not None:
@@ -330,6 +465,7 @@ def build_static_junction_row_table(net_path: str | Path) -> StaticJunctionRowTa
                 to_edge=c_to,
                 resp_indices=resp_set,
                 foe_indices=foe_set,
+                allows_passenger=allows_pass,
             )
             links_list.append(link_obj)
 
@@ -339,6 +475,8 @@ def build_static_junction_row_table(net_path: str | Path) -> StaticJunctionRowTa
         junction_links[jid] = tuple(links_list)
         junction_types[jid] = jtype
         conflict_junctions.add(jid)
+        if has_motorized_conflict:
+            motorized_conflict_junctions.add(jid)
 
         for link_obj in links_list:
             for v_lane in link_obj.all_via_lanes:
@@ -366,4 +504,8 @@ def build_static_junction_row_table(net_path: str | Path) -> StaticJunctionRowTa
         lane_lengths=lane_lengths,
         edge_from_node=edge_from_node,
         conflict_junctions=frozenset(conflict_junctions),
+        edge_to_node=edge_to_node,
+        internal_lane_to_junction=internal_lane_to_junction,
+        internal_edge_to_junction=internal_edge_to_junction,
+        motorized_conflict_junctions=frozenset(motorized_conflict_junctions),
     )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 import math
 from pathlib import Path
 import tempfile
@@ -691,6 +692,8 @@ class AVCyclistParallelEnv(ParallelEnv):
                     except Exception:
                         pass
 
+        static_row = self._static_row
+
         # 3. Motorized-only junction priority / stop-line right-of-way via SUMO
         #    getJunctionFoes (egoResponse=True -> minor yields to major; major never
         #    falsely stops for waiting minor vehicles) + getNextLinks state.
@@ -747,9 +750,22 @@ class AVCyclistParallelEnv(ParallelEnv):
                             v_cap = min(v_cap, math.sqrt(2.0 * 2.6 * d_stop))
                 else:
                     # Major priority arm: never yield to waiting minor traffic outside
-                    # the box; only cap for motorized foes already inside the junction
-                    # box and still clearing the conflict corridor.
-                    if fv.is_in_junction and foe_exit > 0.5 and foe_dist <= max(2.0, foe_speed * 0.8):
+                    # the box; only cap for motorized foes already inside THIS conflict
+                    # junction box (not waiting in an adjacent pure bicycle-crossing
+                    # micro-junction such as :9873830132) and still clearing the corridor.
+                    fv_in_conflict_box = fv.is_in_junction
+                    if static_row is not None and (fv.road_id or fv.lane_id):
+                        fv_box_jid = static_row.is_in_motorized_junction_box(fv)
+                        foe_via_jid = (
+                            static_row.junction_id_for_internal(str(f[6]))
+                            if len(f) > 6 and f[6]
+                            else None
+                        )
+                        if foe_via_jid is not None:
+                            fv_in_conflict_box = fv_box_jid == foe_via_jid
+                        else:
+                            fv_in_conflict_box = fv_box_jid is not None
+                    if fv_in_conflict_box and foe_exit > 0.5 and foe_dist <= max(2.0, foe_speed * 0.8):
                         d_stop = max(0.0, ego_dist - 1.5)
                         v_cap = min(v_cap, math.sqrt(2.0 * 3.0 * d_stop))
 
@@ -759,7 +775,7 @@ class AVCyclistParallelEnv(ParallelEnv):
         #    static <request response/foes> bitmasks indexed by intLanes.index(via_lane).
         #    Strictly ignores vclass == cyclist_vclass BEFORE link lookup (zero cyclist
         #    privilege; empty or bicycle-only foe links are never treated as conflicts).
-        static_row = self._static_row
+        ego_links: list[tuple[str, int, float, bool]] | None = None
         if static_row is not None and len(current_vehicles) > 1:
             if upcoming_links_cache is not None and agent in upcoming_links_cache:
                 ego_links = [item for item in upcoming_links_cache[agent] if item[2] <= 35.0]
@@ -769,7 +785,7 @@ class AVCyclistParallelEnv(ParallelEnv):
             fx_e, fy_e = math.sin(rad_e), math.cos(rad_e)
 
             for jid, ego_lidx, ego_dist, ego_in_box in ego_links:
-                if ego_in_box:
+                if ego_in_box or jid not in static_row.motorized_conflict_junctions:
                     continue
                 jtype = static_row.junction_types.get(jid, "")
                 ego_link = static_row.junction_links[jid][ego_lidx]
@@ -819,69 +835,136 @@ class AVCyclistParallelEnv(ParallelEnv):
 
         # 5. Stage 2A.2 narrow 4a ONLY — motorized junction-box + short-edge overhanging-tail
         #    occupancy fallback (broad 4b deleted to prevent false stop-line braking).
-        #    Covers vehicles physically inside a junction (other.is_in_junction) OR stopped
-        #    on a <6m short connector edge with lane_pos < length whose tail overhangs the
-        #    upstream conflict junction (e.g. 0.2m stubs 29278782 / -29278782).
-        #    Strictly ignores vclass == cyclist_vclass (zero cyclist privilege).
+        #    Scoped strictly to ego's current/target motorized conflict junction(s) so
+        #    vehicles waiting in pure bicycle-crossing micro-junctions (:9873830132 /
+        #    :9873830134 / :401529235 / :401529236) or adjacent non-target junctions never
+        #    trigger cross-junction mutual deadlocks. Aligns low-speed in-box stalemate
+        #    breaking with Section 3. Strictly ignores vclass == cyclist_vclass.
         near_junc = bool(veh.is_in_junction or float(veh.dist_to_junction) <= 35.0)
         if near_junc and len(current_vehicles) > 1:
-            rad = math.radians(float(veh.angle_deg))
-            fx, fy = math.sin(rad), math.cos(rad)
-            lx, ly = -fy, fx
-
-            for other_id, other in current_vehicles.items():
-                if other_id == agent or other.vclass == cyc_vclass:
-                    continue
-                other_overhang = (
-                    static_row.is_tail_in_upstream_junction(other)
-                    if static_row is not None
-                    else False
+            ego_has_topo = bool(veh.road_id or veh.lane_id or veh.route)
+            if static_row is not None and ego_has_topo:
+                ego_motor_jids: frozenset[str] | None = (
+                    static_row.ego_target_motorized_junctions(veh, ego_links, max_dist=35.0)
                 )
-                if not (other.is_in_junction or other_overhang):
-                    continue
+                ego_box_jid: str | None = static_row.is_in_motorized_junction_box(veh)
+            else:
+                ego_motor_jids = None
+                ego_box_jid = "" if veh.is_in_junction else None
 
-                dx = float(other.x) - float(veh.x)
-                dy = float(other.y) - float(veh.y)
-                if dx * dx + dy * dy > 42.0 * 42.0:
-                    continue
-                rel_long = dx * fx + dy * fy
-                if rel_long <= 0.0:
-                    continue
-                rel_lat = dx * lx + dy * ly
+            if ego_motor_jids is None or ego_motor_jids:
+                rad = math.radians(float(veh.angle_deg))
+                fx, fy = math.sin(rad), math.cos(rad)
+                lx, ly = -fy, fx
+                ego_via_link: StaticJunctionLink | None = (
+                    static_row.get_link_by_via(veh.lane_id)
+                    if (static_row is not None and ego_box_jid is not None and veh.lane_id)
+                    else None
+                )
 
-                o_rad = math.radians(float(other.angle_deg))
-                ofx, ofy = math.sin(o_rad), math.cos(o_rad)
-                cos_dt = ofx * fx + ofy * fy
-                sin_dt = ofx * lx + ofy * ly
+                for other_id, other in current_vehicles.items():
+                    if other_id == agent or other.vclass == cyc_vclass:
+                        continue
+                    other_has_topo = bool(other.road_id or other.lane_id)
+                    if static_row is not None and other_has_topo:
+                        other_occ_jid = static_row.occupied_motorized_junction(other)
+                        if other_occ_jid is None:
+                            continue
+                        if ego_motor_jids is not None and other_occ_jid not in ego_motor_jids:
+                            continue
+                        other_box_jid: str | None = static_row.is_in_motorized_junction_box(other)
+                    else:
+                        if not other.is_in_junction:
+                            continue
+                        other_box_jid = ""
 
-                # Exclude parallel same-direction adjacent lane (never a crossing conflict)
-                if cos_dt > 0.75 and abs(rel_lat) >= 2.2:
-                    continue
-                # Exclude pure opposite-lane oncoming traffic in separate lane
-                if cos_dt < -0.90 and abs(sin_dt) < 0.20 and abs(rel_lat) >= 2.4:
-                    continue
+                    dx = float(other.x) - float(veh.x)
+                    dy = float(other.y) - float(veh.y)
+                    if dx * dx + dy * dy > 42.0 * 42.0:
+                        continue
+                    rel_long = dx * fx + dy * fy
+                    if rel_long <= 0.0:
+                        continue
+                    rel_lat = dx * lx + dy * ly
 
-                d_obb = compute_obb_distance(veh, other)
-                if d_obb < 34.0:
-                    in_occ_corridor = (abs(rel_lat) <= 2.2) or (
-                        abs(rel_lat) <= 3.6
-                        and (
-                            d_obb < 2.2
-                            or compute_obb_ttc(veh, other, margin=0.35, horizon=3.2) < 3.0
-                        )
-                    )
-                    if in_occ_corridor:
-                        if (
-                            not veh.is_in_junction
-                            and d_obb <= float(veh.dist_to_junction) + 8.0
-                        ):
-                            d_clear = max(
-                                0.0,
-                                min(float(veh.dist_to_junction) - 1.2, d_obb - 1.8),
+                    o_rad = math.radians(float(other.angle_deg))
+                    ofx, ofy = math.sin(o_rad), math.cos(o_rad)
+                    cos_dt = ofx * fx + ofy * fy
+                    sin_dt = ofx * lx + ofy * ly
+
+                    # Exclude parallel same-direction adjacent lane (never a crossing conflict)
+                    if cos_dt > 0.75 and abs(rel_lat) >= 2.2:
+                        continue
+                    # Exclude pure opposite-lane oncoming traffic in separate lane
+                    if cos_dt < -0.90 and abs(sin_dt) < 0.20 and abs(rel_lat) >= 2.4:
+                        continue
+
+                    d_obb = compute_obb_distance(veh, other)
+                    if d_obb < 34.0:
+                        in_occ_corridor = (abs(rel_lat) <= 2.2) or (
+                            abs(rel_lat) <= 3.6
+                            and (
+                                d_obb < 2.2
+                                or compute_obb_ttc(veh, other, margin=0.35, horizon=3.2) < 3.0
                             )
-                        else:
-                            d_clear = max(0.0, d_obb - 1.6)
-                        v_cap = min(v_cap, math.sqrt(2.0 * 2.4 * d_clear))
+                        )
+                        if in_occ_corridor:
+                            same_box_foe_yielded = (
+                                ego_box_jid is not None
+                                and other_box_jid is not None
+                                and ego_box_jid == other_box_jid
+                                and float(other.speed) < 0.20
+                            )
+                            if same_box_foe_yielded and d_obb > 3.5:
+                                # Aligned with Section 3 mutual in-box stalemate break
+                                v_cap = min(v_cap, 3.0)
+                            elif (
+                                same_box_foe_yielded
+                                and d_obb > 1.2
+                                and abs(rel_lat) > 2.2
+                                and static_row is not None
+                                and ego_via_link is not None
+                                and other.lane_id
+                            ):
+                                # Non-conflicting opposite/diverging in-box lanes with
+                                # verified collision-free creep path (e.g. :322634672_0 vs _13)
+                                other_via_link = static_row.get_link_by_via(other.lane_id)
+                                non_conflicting = (
+                                    other_via_link is not None
+                                    and other_via_link.junction_id == ego_via_link.junction_id
+                                    and (ego_via_link.from_edge, ego_via_link.from_lane)
+                                    != (other_via_link.from_edge, other_via_link.from_lane)
+                                    and other_via_link.link_index not in ego_via_link.resp_indices
+                                    and other_via_link.link_index not in ego_via_link.foe_indices
+                                    and ego_via_link.link_index not in other_via_link.resp_indices
+                                    and ego_via_link.link_index not in other_via_link.foe_indices
+                                )
+                                if (
+                                    non_conflicting
+                                    and compute_obb_ttc(
+                                        replace(veh, speed=2.5),
+                                        other,
+                                        margin=0.30,
+                                        horizon=2.5,
+                                    )
+                                    >= 2.5
+                                ):
+                                    v_cap = min(v_cap, 2.5)
+                                else:
+                                    d_clear = max(0.0, d_obb - 1.6)
+                                    v_cap = min(v_cap, math.sqrt(2.0 * 2.4 * d_clear))
+                            else:
+                                if (
+                                    not veh.is_in_junction
+                                    and d_obb <= float(veh.dist_to_junction) + 8.0
+                                ):
+                                    d_clear = max(
+                                        0.0,
+                                        min(float(veh.dist_to_junction) - 1.2, d_obb - 1.8),
+                                    )
+                                else:
+                                    d_clear = max(0.0, d_obb - 1.6)
+                                v_cap = min(v_cap, math.sqrt(2.0 * 2.4 * d_clear))
 
         return max(0.0, float(v_cap))
 

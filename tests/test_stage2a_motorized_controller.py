@@ -597,6 +597,210 @@ class TestStage2AMotorizedController(unittest.TestCase):
         finally:
             env.close()
 
+    def test_blocker1_motorized_vs_bicycle_micro_junction_classification(self) -> None:
+        """Blocker #1: distinguish motorized conflict junctions from pure bicycle-crossing micro-junctions."""
+        row_2int = build_static_junction_row_table(REPO_ROOT / "maps/utbm/utbm_2int.net.xml")
+        for main_jid in ("321625749", "321625750", "322634672", "336719737", "989303577"):
+            self.assertIn(main_jid, row_2int.motorized_conflict_junctions)
+            self.assertTrue(row_2int.is_motorized_conflict_junction(main_jid))
+        for micro_jid in ("9873830132", "9873830134", "401529235", "401529236", "10754560308"):
+            self.assertNotIn(micro_jid, row_2int.motorized_conflict_junctions)
+            self.assertFalse(row_2int.is_motorized_conflict_junction(micro_jid))
+            self.assertIn(micro_jid, row_2int.conflict_junctions)
+
+        # OOD 4-intersection map preserves both motorized classification and full junction_links table
+        row_trim = build_static_junction_row_table(REPO_ROOT / "maps/utbm/utbm_trimmed.net.xml")
+        for main_jid in ("322634672", "321625749", "321625750", "36310240", "310527396"):
+            self.assertIn(main_jid, row_trim.motorized_conflict_junctions)
+        for micro_jid in ("9873830132", "9873830134", "401529235", "401529236", "5486882939", "5486882933"):
+            self.assertNotIn(micro_jid, row_trim.motorized_conflict_junctions)
+        self.assertGreater(len(row_trim.junction_links), 20)
+
+        # Legally yielding vehicles downstream of bicycle micro-junctions MUST NOT be flagged as overhanging
+        for stub_edge in ("-30694533#0", "572710286#3", "-30765041#0", "-711422949#0"):
+            yield_veh = VehicleState(
+                "hdv_yield", 0.0, 0.0, speed=0.0, road_id=stub_edge, lane_id=f"{stub_edge}_0",
+                lane_pos=0.1, lane_length=0.2, length=4.5, is_in_junction=False,
+            )
+            self.assertFalse(row_2int.is_tail_in_upstream_junction(yield_veh))
+            self.assertIsNone(row_2int.occupied_motorized_junction(yield_veh))
+
+        # Vehicle sitting inside pure bicycle micro-junction :9873830132_8_0 is NOT in a motorized conflict box
+        micro_veh = VehicleState(
+            "av_micro", 0.0, 0.0, speed=0.0, road_id=":9873830132_8", lane_id=":9873830132_8_0",
+            is_in_junction=True,
+        )
+        self.assertIsNone(row_2int.is_in_motorized_junction_box(micro_veh))
+        self.assertIsNone(row_2int.occupied_motorized_junction(micro_veh))
+
+        # Vehicles truly overhanging or occupying motorized junctions ARE still detected
+        for stub_edge, expected_jid in (
+            ("29278782", "321625749"),
+            ("-29278782", "321625750"),
+            ("30694533#0", "322634672"),
+        ):
+            overhang_veh = VehicleState(
+                "hdv_oh", 0.0, 0.0, speed=0.0, road_id=stub_edge, lane_id=f"{stub_edge}_0",
+                lane_pos=0.1, lane_length=0.2, length=4.5, is_in_junction=False,
+            )
+            self.assertTrue(row_2int.is_tail_in_upstream_junction(overhang_veh))
+            self.assertEqual(row_2int.occupied_motorized_junction(overhang_veh), expected_jid)
+
+        box_veh = VehicleState(
+            "hdv_box", 0.0, 0.0, speed=0.0, road_id=":322634672_5", lane_id=":322634672_5_0",
+            is_in_junction=True,
+        )
+        self.assertEqual(row_2int.occupied_motorized_junction(box_veh), "322634672")
+
+    def test_blocker1_micro_junction_and_cross_junction_isolation(self) -> None:
+        """Blocker #1: micro-junction yields and non-target junctions never deadlock ego, while same-junction threats still cap."""
+        cfg_v2 = load_config(REPO_ROOT / "configs/env/utbm_hard_v2.yaml")
+        env = AVCyclistParallelEnv(cfg_v2, backend="libsumo", control_mode="rl")
+        try:
+            env._ensure_network_loaded()
+            mask_av0 = {"av_0": np.array([True, True, True, True, True, False, False], dtype=bool)}
+
+            # Case 1 (seed=2000): av_0 exiting 322634672 across :9873830132_0 vs opposite car stopped on :9873830132_8
+            # MUST NOT lock at 0 m/s!
+            ego_exit = VehicleState(
+                "av_0", 0.0, 0.0, speed=0.0, angle_deg=235.9, is_av=True,
+                road_id=":9873830132_0", lane_id=":9873830132_0_0", lane_pos=1.8, lane_length=3.0,
+                dist_to_junction=0.0, is_in_junction=True, allowed_speed=13.89,
+                route=("30694533#0", "30694533#1", "30694533#2"), route_index=0,
+            )
+            opp_micro = VehicleState(
+                "av_3", -3.05, -5.03, speed=0.0, angle_deg=73.6, vclass="passenger",
+                road_id=":9873830132_8", lane_id=":9873830132_8_0", lane_pos=1.7, lane_length=3.0,
+                is_in_junction=True,
+            )
+            veh_api1 = _MockVehApi(foes=())
+            env._apply_rl_substep_actions(
+                _MockConn(veh_api1), ["av_0"], {"av_0": 1}, {"av_0": ego_exit, "av_3": opp_micro}, mask_av0, 0
+            )
+            self.assertGreater(veh_api1.speed_cmds[-1][1], 0.0)
+
+            # Case 2 (seed=2016): major-arm av_0 inside :322634672_13 vs minor av_1 waiting OUTSIDE 322634672
+            # on :9873830132_8 -> Section 3 major-arm check MUST NOT falsely freeze av_0!
+            env._prev_cmd_accel.clear()
+            ego_major = VehicleState(
+                "av_0", 0.0, 0.0, speed=0.0, angle_deg=168.9, is_av=True,
+                road_id=":322634672_13", lane_id=":322634672_13_0", lane_pos=2.7, lane_length=14.9,
+                dist_to_junction=0.0, is_in_junction=True, allowed_speed=13.89,
+                route=("-923147757#0", "-711422949#3"), route_index=0,
+            )
+            minor_in_micro = VehicleState(
+                "av_1", -5.0, -10.5, speed=0.0, angle_deg=73.6, vclass="passenger",
+                road_id=":9873830132_8", lane_id=":9873830132_8_0", is_in_junction=True,
+            )
+            veh_api2 = _MockVehApi(
+                foes=(("av_1", 1.5, 1.5, 8.0, 8.4, ":322634672_13_0", ":322634672_10_0", False, True),)
+            )
+            env._apply_rl_substep_actions(
+                _MockConn(veh_api2), ["av_0"], {"av_0": 1}, {"av_0": ego_major, "av_1": minor_in_micro}, mask_av0, 0
+            )
+            self.assertGreater(veh_api2.speed_cmds[-1][1], 0.0)
+
+            # Once av_1 actually enters :322634672_10_0 inside 322634672, major-arm av_0 MUST cap!
+            env._prev_cmd_accel.clear()
+            minor_in_main = VehicleState(
+                "av_1", -2.0, -5.0, speed=1.0, angle_deg=73.6, vclass="passenger",
+                road_id=":322634672_10", lane_id=":322634672_10_0", is_in_junction=True,
+            )
+            veh_api2b = _MockVehApi(
+                foes=(("av_1", 1.5, 1.5, 8.0, 8.4, ":322634672_13_0", ":322634672_10_0", False, True),)
+            )
+            env._apply_rl_substep_actions(
+                _MockConn(veh_api2b), ["av_0"], {"av_0": 1}, {"av_0": ego_major, "av_1": minor_in_main}, mask_av0, 0
+            )
+            self.assertAlmostEqual(veh_api2b.speed_cmds[-1][1], 0.0, places=6)
+
+            # Case 3 (seed=2008 cross-junction isolation): ego straight inside :321625749_4_1
+            # vs car inside adjacent non-target junction :321625750_4_0 -> MUST NOT cap!
+            env._prev_cmd_accel.clear()
+            ego_321 = VehicleState(
+                "av_0", 0.0, 0.0, speed=4.0, angle_deg=81.3, is_av=True,
+                road_id=":321625749_4", lane_id=":321625749_4_1", lane_index=1,
+                dist_to_junction=0.0, is_in_junction=True, allowed_speed=13.89,
+                route=("93656334#6", "929171240#0"), route_index=0,
+            )
+            other_adj_junc = VehicleState(
+                "hdv_9", 6.0, 3.3, speed=0.3, angle_deg=33.4, vclass="passenger",
+                road_id=":321625750_4", lane_id=":321625750_4_0", is_in_junction=True,
+            )
+            veh_api3 = _MockVehApi(foes=())
+            env._apply_rl_substep_actions(
+                _MockConn(veh_api3), ["av_0"], {"av_0": 2}, {"av_0": ego_321, "hdv_9": other_adj_junc}, mask_av0, 0
+            )
+            self.assertGreater(veh_api3.speed_cmds[-1][1], 4.0)
+
+            # Whereas if hdv_9 is on 29278782 overhanging 321625749 (same motorized junction), MUST cap!
+            env._prev_cmd_accel.clear()
+            other_same_oh = VehicleState(
+                "hdv_9", 6.0, 3.3, speed=0.0, angle_deg=33.4, vclass="passenger",
+                road_id="29278782", lane_id="29278782_0", lane_pos=0.1, lane_length=0.2,
+                length=4.5, is_in_junction=False,
+            )
+            veh_api3b = _MockVehApi(foes=())
+            env._apply_rl_substep_actions(
+                _MockConn(veh_api3b), ["av_0"], {"av_0": 2}, {"av_0": ego_321, "hdv_9": other_same_oh}, mask_av0, 0
+            )
+            self.assertLess(veh_api3b.speed_cmds[-1][1], 4.0)
+        finally:
+            env.close()
+
+    def test_blocker1_section5_inbox_low_speed_stalemate_alignment(self) -> None:
+        """Blocker #1: Section 5 aligns with Section 3 in-box low-speed stalemate breaking without unlocking colliding blocks."""
+        cfg_v2 = load_config(REPO_ROOT / "configs/env/utbm_hard_v2.yaml")
+        env = AVCyclistParallelEnv(cfg_v2, backend="libsumo", control_mode="rl")
+        try:
+            env._ensure_network_loaded()
+            mask = {"av_0": np.array([True, True, True, True, True, False, False], dtype=bool)}
+
+            # Case 1 (seed=2003): av_0 on :322634672_0_0 (right turn) vs stopped av_5 on non-conflicting
+            # opposite lane :322634672_13_0 (d_obb ~ 1.6m, abs(rlat) ~ 2.5m, collision-free creep) -> unlocks > 0!
+            ego_rt = VehicleState(
+                "av_0", 0.0, 0.0, speed=0.0, angle_deg=321.8, is_av=True,
+                road_id=":322634672_0", lane_id=":322634672_0_0", lane_pos=6.0, lane_length=7.2,
+                dist_to_junction=0.0, is_in_junction=True, allowed_speed=13.89,
+                route=("572710286#3", "923147757#0"), route_index=0,
+            )
+            # Place av_5 at rel_long=4.84, rel_lat=2.51 in ego_rt's frame (angle=321.8 deg)
+            rad = math.radians(321.8)
+            fx, fy = math.sin(rad), math.cos(rad)
+            lx, ly = -fy, fx
+            ox = 4.84 * fx + 2.51 * lx
+            oy = 4.84 * fy + 2.51 * ly
+            opp_stopped = VehicleState(
+                "av_5", ox, oy, speed=0.0, angle_deg=168.9, vclass="passenger",
+                road_id=":322634672_13", lane_id=":322634672_13_0", is_in_junction=True,
+            )
+            veh_unlock = _MockVehApi(foes=())
+            env._apply_rl_substep_actions(
+                _MockConn(veh_unlock), ["av_0"], {"av_0": 1}, {"av_0": ego_rt, "av_5": opp_stopped}, mask, 0
+            )
+            self.assertGreater(veh_unlock.speed_cmds[-1][1], 0.0)
+            self.assertLessEqual(veh_unlock.speed_cmds[-1][1], 2.5)
+
+            # Case 2 (Safety guard): conflicting link directly ahead at d_obb <= 1.6m -> MUST stay capped at 0.0!
+            env._prev_cmd_accel.clear()
+            ego_lt = VehicleState(
+                "av_0", 0.0, 0.0, speed=0.0, angle_deg=0.0, is_av=True,
+                road_id=":322634672_6", lane_id=":322634672_6_0", is_in_junction=True,
+                dist_to_junction=0.0, allowed_speed=13.89,
+                route=("711422949#3", "30694533#0"), route_index=0,
+            )
+            blocking_foe = VehicleState(
+                "hdv_blk", 0.2, 5.5, speed=0.0, angle_deg=180.0, vclass="passenger",
+                road_id=":322634672_13", lane_id=":322634672_13_0", is_in_junction=True,
+            )
+            veh_stop = _MockVehApi(foes=())
+            env._apply_rl_substep_actions(
+                _MockConn(veh_stop), ["av_0"], {"av_0": 2}, {"av_0": ego_lt, "hdv_blk": blocking_foe}, mask, 0
+            )
+            self.assertAlmostEqual(veh_stop.speed_cmds[-1][1], 0.0, places=6)
+        finally:
+            env.close()
+
 
 if __name__ == "__main__":
     unittest.main()
