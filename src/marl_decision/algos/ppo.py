@@ -395,17 +395,104 @@ class CheckpointPolicy:
         assert xai is not None
         return xai
 
+    @torch.no_grad()
     def select_actions(
         self,
         observations: Mapping[str, np.ndarray],
         infos: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> dict[str, int]:
-        actions: dict[str, int] = {}
+        actions: dict[str, int] = {aid: 0 for aid in observations}
+        active_aids: list[str] = []
+        active_obs_list: list[np.ndarray] = []
+        active_mask_list: list[np.ndarray] = []
+        active_rnn_list: list[torch.Tensor] = []
+
         for aid, obs in observations.items():
             info = infos.get(aid, {}) if infos is not None else {}
             mask = info.get("action_mask")
             active = bool(info.get("active", True))
-            actions[aid] = self.select_action(obs, mask, agent_id=aid, active=active)
+            if not active:
+                self._rnn_states[aid] = self.policy.init_rnn_state(1, self.device)[0]
+                if mask is not None:
+                    eff = ensure_feasible_mask_np(mask)
+                    actions[aid] = int(np.flatnonzero(eff)[0])
+                else:
+                    actions[aid] = 0
+                continue
+
+            active_aids.append(aid)
+            active_obs_list.append(np.asarray(obs, dtype=np.float32))
+            active_mask_list.append(
+                np.ones((self.num_actions,), dtype=bool)
+                if mask is None
+                else np.asarray(mask, dtype=bool)
+            )
+            rnn_in = self._rnn_states.get(aid)
+            if rnn_in is None:
+                rnn_in = self.policy.init_rnn_state(1, self.device)[0]
+            active_rnn_list.append(rnn_in)
+
+        k = len(active_aids)
+        if k == 0:
+            return actions
+
+        obs_batch_np = np.stack(active_obs_list, axis=0)
+        env_mask_batch_np = np.stack(active_mask_list, axis=0)
+        obs_t = torch.as_tensor(obs_batch_np, dtype=torch.float32, device=self.device)
+        rnn_t = torch.stack(active_rnn_list, dim=0)
+
+        feat_t, next_rnn_t, b_logits_t, _ = self.policy.encode_actor_step(
+            obs_t,
+            rnn_t,
+            return_attn=False,
+        )
+        belief_probs_np = (
+            torch.sigmoid(b_logits_t).cpu().numpy() if b_logits_t is not None else None
+        )
+        shield_mask_np, vis_mask_np, bel_mask_np = self.shield.evaluate_masks(
+            obs_batch_np,
+            env_mask_batch_np,
+            belief_probs=belief_probs_np,
+            agent_ids=active_aids,
+        )
+        env_mask_t = torch.as_tensor(env_mask_batch_np, dtype=torch.bool, device=self.device)
+        shield_mask_t = (
+            torch.as_tensor(shield_mask_np, dtype=torch.bool, device=self.device)
+            if self.shield.enabled
+            else None
+        )
+        masked_logits_t, raw_argmax_t, _, _ = self.policy.logits_from_features(
+            feat_t,
+            b_logits_t,
+            env_mask=env_mask_t,
+            shield_mask=shield_mask_t,
+        )
+
+        next_rnn_det = next_rnn_t.detach()
+        for idx, aid in enumerate(active_aids):
+            self._rnn_states[aid] = next_rnn_det[idx]
+
+        if self.stochastic:
+            acts_arr = Categorical(logits=masked_logits_t).sample().cpu().numpy()
+        else:
+            acts_arr = masked_logits_t.argmax(dim=-1).cpu().numpy()
+        raw_acts_arr = raw_argmax_t.cpu().numpy()
+
+        self._ep_active_decisions += k
+        if self.shield.enabled:
+            row_idx = np.arange(k)
+            self._ep_shield_interventions += int(
+                np.sum(~shield_mask_np[row_idx, raw_acts_arr])
+            )
+            self._ep_vis_shield_triggers += int(
+                np.sum(~vis_mask_np[row_idx, raw_acts_arr])
+            )
+            self._ep_bel_shield_triggers += int(
+                np.sum(~bel_mask_np[row_idx, raw_acts_arr])
+            )
+
+        for idx, aid in enumerate(active_aids):
+            actions[aid] = int(acts_arr[idx])
         return actions
 
 
@@ -542,22 +629,28 @@ class MAPPOTrainer:
         self.update_count: int = 0
         self.completed_episodes: list[dict[str, Any]] = []
 
-    def _flush_belief_episode(self, agent_idx: int) -> None:
-        preds = self._ep_belief_preds.get(agent_idx)
-        targs = self._ep_belief_targets.get(agent_idx)
-        if preds and targs and self.shield.enabled and (not self.shield.static_calib):
-            self.shield.record_episode(
-                np.stack(preds, axis=0),
-                np.stack(targs, axis=0),
-            )
-        if preds is not None:
-            preds.clear()
-        if targs is not None:
-            targs.clear()
+    def _clear_belief_episode_buffers(self) -> None:
+        for i in range(self.num_agents):
+            self._ep_belief_preds[i].clear()
+            self._ep_belief_targets[i].clear()
 
     def _flush_all_belief_episodes(self) -> None:
-        for i in range(self.num_agents):
-            self._flush_belief_episode(i)
+        """Record one aggregated episode trajectory across all active AVs for Mondrian calibration."""
+        if self.shield.enabled and (not self.shield.static_calib):
+            ep_preds_list: list[np.ndarray] = []
+            ep_targs_list: list[np.ndarray] = []
+            for i in range(self.num_agents):
+                preds = self._ep_belief_preds.get(i)
+                targs = self._ep_belief_targets.get(i)
+                if preds and targs:
+                    ep_preds_list.append(np.stack(preds, axis=0))
+                    ep_targs_list.append(np.stack(targs, axis=0))
+            if ep_preds_list and ep_targs_list:
+                self.shield.record_episode(
+                    np.concatenate(ep_preds_list, axis=0),
+                    np.concatenate(ep_targs_list, axis=0),
+                )
+        self._clear_belief_episode_buffers()
 
     def reset_rollout_cursor(self) -> None:
         """Reset cached rollout cursor (call before recreating a fresh train env)."""
@@ -572,12 +665,10 @@ class MAPPOTrainer:
         self._cur_ep_active_agent_steps = 0
         self._rollout_ep_costs = []
         self._rollout_ep_coll_costs = []
-        for i in range(self.num_agents):
-            self._ep_belief_preds[i].clear()
-            self._ep_belief_targets[i].clear()
+        self._clear_belief_episode_buffers()
 
     def _start_episode(self, env: Any) -> None:
-        self._flush_all_belief_episodes()
+        self._clear_belief_episode_buffers()
         self.shield.reset_hysteresis()
         ep_seed = int(self.rng.integers(0, 2**31 - 1))
         obs, infos = env.reset(seed=ep_seed)
@@ -718,9 +809,7 @@ class MAPPOTrainer:
                     rew_arr[i] = r_val
                     self._cur_ep_returns[aid] = self._cur_ep_returns.get(aid, 0.0) + r_val
                 n_info = next_infos.get(aid, {})
-                spawned_now = bool(n_info.get("spawned", False))
-                in_step = aid in rewards
-                pre_active = bool(was_active_arr[i] or (in_step and spawned_now))
+                pre_active = bool(was_active_arr[i])
                 pre_active_arr[i] = pre_active
                 term_arr[i] = bool(terms.get(aid, False))
                 trunc_arr[i] = bool(truncs.get(aid, False))
@@ -796,15 +885,13 @@ class MAPPOTrainer:
             self.total_agent_steps += int(np.sum(pre_active_arr))
             self._step_in_ep += 1
 
-            for i in range(self.num_agents):
-                if term_arr[i] or trunc_arr[i]:
-                    self._flush_belief_episode(i)
-
-            # Keep RNN state only for still-active continuing agents; zero all others
-            keep_rnn = post_active_arr & (~term_arr) & (~trunc_arr)
+            # Keep RNN state only for agents already active pre-step that remain active;
+            # newly spawned agents start their first active decision from zero RNN state.
+            keep_rnn = was_active_arr & post_active_arr & (~term_arr) & (~trunc_arr)
             self._cur_rnn = np.where(keep_rnn[:, None], next_rnn_np, 0.0).astype(np.float32)
 
             if not env.agents:
+                self._flush_all_belief_episodes()
                 ep_m: dict[str, Any] | None = None
                 for info in next_infos.values():
                     if "episode_metrics" in info:
@@ -1335,7 +1422,7 @@ class MAPPOTrainer:
         return ckpt
 
     def load_weights_only(self, path: str | Path) -> dict[str, Any]:
-        """Load model (and shield thresholds if non-static) for curriculum transfer with step=0."""
+        """Load model (and shield/lagrangian state if enabled) for curriculum transfer with step=0."""
         ckpt = torch.load(str(path), map_location=self.device, weights_only=False)
         _validate_ckpt_schema(str(ckpt.get("schema_version", "")), self.config)
         self.policy.load_state_dict(ckpt["model_state_dict"])
@@ -1345,4 +1432,14 @@ class MAPPOTrainer:
             and isinstance(ckpt["shield_state"], Mapping)
         ):
             self.shield.load_state_dict(ckpt["shield_state"])
+        if (
+            self.config.use_lagrangian
+            and "lagrangian_state" in ckpt
+            and isinstance(ckpt["lagrangian_state"], Mapping)
+        ):
+            saved_lag = ckpt["lagrangian_state"]
+            if saved_lag.get("enabled", True) and "value" in saved_lag:
+                self.lagrangian.value = float(
+                    np.clip(float(saved_lag["value"]), 0.0, self.lagrangian.lambda_max)
+                )
         return ckpt

@@ -689,6 +689,27 @@ def _dist_to_upcoming_junction(
     return min(dist, perception_range)
 
 
+def _route_suffix_lengths(
+    conn: Any,
+    net: Any,
+    route: tuple[str, ...],
+    edge_len_cache: dict[str, float],
+    suffix_cache: dict[tuple[str, ...], tuple[float, ...]],
+) -> tuple[float, ...]:
+    cached = suffix_cache.get(route)
+    if cached is not None:
+        return cached
+    n = len(route)
+    suf = [0.0] * (n + 1)
+    acc = 0.0
+    for k in range(n - 1, -1, -1):
+        acc += _edge_length(conn, net, route[k], edge_len_cache)
+        suf[k] = acc
+    out = tuple(suf)
+    suffix_cache[route] = out
+    return out
+
+
 def collect_snapshot(
     conn: Any,
     av_ids: Sequence[str],
@@ -698,6 +719,7 @@ def collect_snapshot(
     perception_range: float = 60.0,
     monitored_edges: Sequence[str] | None = None,
     vclass_cache: dict[str, str] | None = None,
+    route_cache: dict[str, tuple[str, ...]] | None = None,
 ) -> SimSnapshot:
     """Collect a pure-Python ``SimSnapshot`` from an active ``traci``/``libsumo`` connection."""
     sim_time = float(conn.simulation.getTime())
@@ -709,11 +731,13 @@ def collect_snapshot(
     av_id_set = set(av_id_tuple)
 
     edge_len_cache: dict[str, float] = {}
+    route_suffix_cache: dict[tuple[str, ...], tuple[float, ...]] = {}
     vehicles: dict[str, VehicleState] = {}
     cyclist_ids_list: list[str] = []
     edge_counts: dict[str, int] = {str(e): 0 for e in (monitored_edges or ())}
 
     for vid in active_ids:
+        is_av = vid in av_id_set
         pos = conn.vehicle.getPosition(vid)
         front_x, front_y = float(pos[0]), float(pos[1])
         speed = float(conn.vehicle.getSpeed(vid))
@@ -729,15 +753,18 @@ def collect_snapshot(
         else:
             # Clamp to physical bounds to protect against Unity MoveToXY teleport spikes.
             accel = max(-6.0, min(4.0, raw_accel))
-        vclass = str(conn.vehicle.getVehicleClass(vid))
-        if vclass_cache is not None:
-            vclass_cache[vid] = vclass
+        if vclass_cache is not None and vid in vclass_cache:
+            vclass = vclass_cache[vid]
+        else:
+            vclass = str(conn.vehicle.getVehicleClass(vid))
+            if vclass_cache is not None:
+                vclass_cache[vid] = vclass
 
         road_id = str(conn.vehicle.getRoadID(vid))
         lane_id = str(conn.vehicle.getLaneID(vid))
         lane_index = int(conn.vehicle.getLaneIndex(vid))
         lane_pos = float(conn.vehicle.getLanePosition(vid))
-        dist_traveled = max(0.0, float(conn.vehicle.getDistance(vid)))
+        dist_traveled = max(0.0, float(conn.vehicle.getDistance(vid))) if is_av else 0.0
         length = float(conn.vehicle.getLength(vid))
         width = float(conn.vehicle.getWidth(vid))
         max_speed = float(conn.vehicle.getMaxSpeed(vid))
@@ -760,7 +787,8 @@ def collect_snapshot(
         if net is not None and road_id and not is_in_junction:
             try:
                 edge = net.getEdge(road_id)
-                num_lanes = int(edge.getLaneNumber())
+                if is_av:
+                    num_lanes = int(edge.getLaneNumber())
                 lane_length = max(1e-3, float(edge.getLength()))
                 edge_len_cache[road_id] = lane_length
             except Exception:
@@ -772,7 +800,7 @@ def collect_snapshot(
                     lane_length = max(1e-3, float(conn.lane.getLength(lane_id)))
                 except Exception:
                     lane_length = 1.0
-            if road_id and not is_in_junction:
+            if is_av and road_id and not is_in_junction:
                 try:
                     num_lanes = max(1, int(conn.edge.getLaneNumber(road_id)))
                 except Exception:
@@ -780,87 +808,101 @@ def collect_snapshot(
 
         route: tuple[str, ...] = ()
         route_idx = 0
-        try:
-            route = tuple(str(e) for e in conn.vehicle.getRoute(vid))
-            route_idx = int(conn.vehicle.getRouteIndex(vid))
-        except Exception:
-            route = ()
-            route_idx = 0
+        if route_cache is not None and vid in route_cache:
+            route = route_cache[vid]
+            try:
+                route_idx = int(conn.vehicle.getRouteIndex(vid))
+            except Exception:
+                route_idx = 0
+        else:
+            try:
+                route = tuple(str(e) for e in conn.vehicle.getRoute(vid))
+                route_idx = int(conn.vehicle.getRouteIndex(vid))
+                if route_cache is not None and route:
+                    route_cache[vid] = route
+            except Exception:
+                route = ()
+                route_idx = 0
 
         rem_on_lane = max(0.0, lane_length - lane_pos)
         if route:
-            total_route_len = sum(_edge_length(conn, net, e, edge_len_cache) for e in route)
-            if total_route_len > 1e-3:
+            suf = _route_suffix_lengths(conn, net, route, edge_len_cache, route_suffix_cache)
+            total_route_len = suf[0]
+            if is_av and total_route_len > 1e-3:
                 if dist_traveled > 0.0:
                     route_progress = min(max(dist_traveled / total_route_len, 0.0), 1.0)
                 else:
-                    completed = sum(
-                        _edge_length(conn, net, e, edge_len_cache) for e in route[: max(route_idx, 0)]
-                    ) + (0.0 if is_in_junction else lane_pos)
+                    clamped_idx = max(0, min(route_idx, len(route)))
+                    completed = (total_route_len - suf[clamped_idx]) + (
+                        0.0 if is_in_junction else lane_pos
+                    )
                     route_progress = min(max(completed / total_route_len, 0.0), 1.0)
             else:
                 route_progress = 0.0
 
             if 0 <= route_idx < len(route):
-                remaining_distance = rem_on_lane + sum(
-                    _edge_length(conn, net, e, edge_len_cache) for e in route[route_idx + 1 :]
-                )
+                remaining_distance = rem_on_lane + suf[route_idx + 1]
             else:
                 remaining_distance = max(0.0, total_route_len - dist_traveled)
         else:
             route_progress = 0.0
             remaining_distance = rem_on_lane
 
-        next_turn_intent = _extract_next_turn_intent(
-            conn,
-            vid,
-            net=net,
-            route=route,
-            route_index=route_idx,
-            road_id=road_id,
-            lane_id=lane_id,
-            is_in_junction=is_in_junction,
-            rem_on_lane=rem_on_lane,
-            perception_range=perception_range,
-        )
+        if is_av:
+            next_turn_intent = _extract_next_turn_intent(
+                conn,
+                vid,
+                net=net,
+                route=route,
+                route_index=route_idx,
+                road_id=road_id,
+                lane_id=lane_id,
+                is_in_junction=is_in_junction,
+                rem_on_lane=rem_on_lane,
+                perception_range=perception_range,
+            )
 
-        leader_gap = float(perception_range)
-        try:
-            leader_info = conn.vehicle.getLeader(vid, float(perception_range))
-        except Exception:
-            leader_info = None
-        if leader_info is not None and len(leader_info) >= 2:
-            leader_id = str(leader_info[0]) if leader_info[0] is not None else ""
-            raw_gap = float(leader_info[1])
-            if leader_id and math.isfinite(raw_gap) and raw_gap >= 0.0:
-                leader_gap = raw_gap
+            leader_gap = float(perception_range)
+            try:
+                leader_info = conn.vehicle.getLeader(vid, float(perception_range))
+            except Exception:
+                leader_info = None
+            if leader_info is not None and len(leader_info) >= 2:
+                leader_id = str(leader_info[0]) if leader_info[0] is not None else ""
+                raw_gap = float(leader_info[1])
+                if leader_id and math.isfinite(raw_gap) and raw_gap >= 0.0:
+                    leader_gap = raw_gap
 
-        dist_to_junction = _dist_to_upcoming_junction(
-            road_id=road_id,
-            lane_pos=lane_pos,
-            lane_length=lane_length,
-            route=route,
-            route_index=route_idx,
-            net=net,
-            perception_range=perception_range,
-        )
+            dist_to_junction = _dist_to_upcoming_junction(
+                road_id=road_id,
+                lane_pos=lane_pos,
+                lane_length=lane_length,
+                route=route,
+                route_index=route_idx,
+                net=net,
+                perception_range=perception_range,
+            )
+        else:
+            next_turn_intent = (0.0, 1.0, 0.0)
+            leader_gap = float(perception_range)
+            dist_to_junction = float(perception_range)
 
         tls_dist = float(perception_range)
         tls_state = ""
         tls_is_green_or_none = True
-        try:
-            next_tls = conn.vehicle.getNextTLS(vid)
-        except Exception:
-            next_tls = ()
-        if next_tls:
-            _, _, raw_dist, raw_state = next_tls[0]
-            tls_dist = max(0.0, float(raw_dist))
-            tls_state = str(raw_state)
-            tls_is_green_or_none = (tls_dist > perception_range) or (
-                tls_state in _GREEN_OR_OFF_TLS_STATES
-            )
+        if is_av or vclass == cyclist_vclass:
+            try:
+                next_tls = conn.vehicle.getNextTLS(vid)
+            except Exception:
+                next_tls = ()
+            if next_tls:
+                _, _, raw_dist, raw_state = next_tls[0]
+                tls_dist = max(0.0, float(raw_dist))
+                tls_state = str(raw_state)
+                tls_is_green_or_none = (tls_dist > perception_range) or (
+                    tls_state in _GREEN_OR_OFF_TLS_STATES
+                )
 
-        is_av = vid in av_id_set
         if vclass == cyclist_vclass:
             cyclist_ids_list.append(vid)
 

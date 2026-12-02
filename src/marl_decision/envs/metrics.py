@@ -55,6 +55,7 @@ class EpisodeMetrics:
     av_stopline_stop_substeps: int = 0
     av_in_junction_stop_time: float = 0.0
     av_stopline_stop_time: float = 0.0
+    drain_handed_over_collisions: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize metrics to a plain Python dictionary."""
@@ -115,8 +116,10 @@ class MetricsTracker:
         self._collided_vehicles: set[str] = set()
 
         self._active_collision_pairs: set[frozenset[str]] = set()
+        self._active_drain_collision_pairs: set[frozenset[str]] = set()
         self._total_collisions: int = 0
         self._cyclist_collisions: int = 0
+        self._drain_handed_over_collisions: int = 0
         self._collision_pair_counts: dict[str, int] = {
             "av_av": 0,
             "av_hdv": 0,
@@ -172,6 +175,32 @@ class MetricsTracker:
             self._gridlock = bool(gridlock)
         if occluded_idm_blind_substeps is not None:
             self._occluded_idm_blind_substeps = max(0, int(occluded_idm_blind_substeps))
+
+    def record_drain_handed_over_collisions(self, collisions: Sequence[Any]) -> None:
+        """Record post-episode collisions of SUMO-handed-over AVs separately from RL collision gates."""
+        current_pairs: set[frozenset[str]] = set()
+        for col in collisions:
+            if not col.collider and not col.victim:
+                continue
+            pair = frozenset((col.collider, col.victim))
+            if pair in current_pairs:
+                continue
+            current_pairs.add(pair)
+            collider_seen = bool(col.collider) and (col.collider in self._collided_vehicles)
+            victim_seen = bool(col.victim) and (col.victim in self._collided_vehicles)
+            already = (
+                pair in self._active_drain_collision_pairs
+                or pair in self._active_collision_pairs
+                or collider_seen
+                or victim_seen
+            )
+            if col.collider:
+                self._collided_vehicles.add(col.collider)
+            if col.victim:
+                self._collided_vehicles.add(col.victim)
+            if not already:
+                self._drain_handed_over_collisions += 1
+        self._active_drain_collision_pairs = current_pairs
 
     def update(self, snapshot: SimSnapshot) -> None:
         """Ingest one 0.1s physics sub-step snapshot."""
@@ -484,4 +513,5 @@ class MetricsTracker:
             av_stopline_stop_substeps=self._av_stopline_stop_substeps,
             av_in_junction_stop_time=av_in_junc_stop_time,
             av_stopline_stop_time=av_stopline_stop_time,
+            drain_handed_over_collisions=self._drain_handed_over_collisions,
         )

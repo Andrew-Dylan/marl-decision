@@ -321,6 +321,7 @@ def train(argv: Sequence[str] | None = None) -> Path:
     if trainer.total_env_steps > 0 and use_progress:
         bar.set_current(trainer.total_env_steps)
 
+    last_log_row: dict[str, Any] | None = None
     try:
         t_start = time.perf_counter()
         while trainer.total_env_steps < algo_cfg.total_timesteps:
@@ -529,8 +530,12 @@ def train(argv: Sequence[str] | None = None) -> Path:
 
             with metrics_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(log_row, ensure_ascii=False) + "\n")
+            last_log_row = log_row
 
-        trainer.save_checkpoint(latest_ckpt)
+        trainer.save_checkpoint(
+            latest_ckpt,
+            extra={"metrics": last_log_row} if last_log_row is not None else None,
+        )
         if not best_ckpt.exists():
             trainer.save_checkpoint(best_ckpt, extra={"eval_score": best_eval_score})
     finally:

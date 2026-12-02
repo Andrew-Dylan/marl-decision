@@ -20,6 +20,7 @@ HARD_STEPS="${HARD_STEPS:-1024000}"    # 500 updates * 2048 (1M+)
 TRAIN_EVAL_INTERVAL="${TRAIN_EVAL_INTERVAL:-50}"
 TRAIN_EVAL_EPISODES="${TRAIN_EVAL_EPISODES:-50}"
 EVAL_EPISODES="${EVAL_EPISODES:-100}"
+EVAL_SEED="${EVAL_SEED:-auto}"         # 'auto': seed>=1000 -> 2000 (Screening), else -> 0 (Confirmation)
 DRY_RUN="${DRY_RUN:-0}"
 
 export PYTHONPATH="$REPO_ROOT/src:${PYTHONPATH:-}"
@@ -124,17 +125,28 @@ run_one_seed() {
     --run-dir "$hard_dir" \
     --log-lines --no-progress
 
+  local resolved_eval_seed
+  if [[ "$EVAL_SEED" == "auto" ]]; then
+    if [[ "$seed" =~ ^[0-9]+$ ]] && (( 10#$seed >= 1000 )); then
+      resolved_eval_seed=2000
+    else
+      resolved_eval_seed=0
+    fi
+  else
+    resolved_eval_seed="$EVAL_SEED"
+  fi
+
   for ckpt_tag in best_model latest; do
     local ckpt_path="${hard_dir}/${ckpt_tag}.pt"
     if [[ "$DRY_RUN" == "1" || -f "$ckpt_path" ]]; then
-      echo "=== [seed=${seed}] Official ${EVAL_EPISODES}-ep Eval (${ckpt_tag}) ==="
+      echo "=== [seed=${seed}] Official ${EVAL_EPISODES}-ep Eval (${ckpt_tag}, eval_seed=${resolved_eval_seed}) ==="
       run_cmd "$PYTHON_BIN" scripts/run_baseline.py \
         --env-config configs/env/utbm_hard_v2.yaml \
         --backend libsumo \
         --policy checkpoint \
         --checkpoint "$ckpt_path" \
         --episodes "$EVAL_EPISODES" \
-        --seed 0 \
+        --seed "$resolved_eval_seed" \
         --no-progress \
         --output-json "outputs/runs/${RUN_PREFIX}_${TAG}_s${seed}_${ckpt_tag}_hard_${EVAL_EPISODES}ep.json"
     fi

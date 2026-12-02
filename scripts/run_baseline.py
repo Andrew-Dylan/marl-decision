@@ -600,14 +600,15 @@ def evaluate_baseline(
             ep_metrics: dict[str, Any] | None = None
 
             while env.agents:
-                t0 = time.perf_counter()
                 if collect_xai and (xai_limit == 0 or len(xai_frames) < xai_limit):
                     assert isinstance(policy, CheckpointPolicy)
                     actions = {}
+                    pending_xai: list[tuple[str, dict[str, Any]]] = []
+                    t0 = time.perf_counter()
                     for aid, a_obs in obs.items():
                         a_info = infos.get(aid, {})
                         a_active = bool(a_info.get("active", True))
-                        if xai_limit == 0 or len(xai_frames) < xai_limit:
+                        if xai_limit == 0 or (len(xai_frames) + len(pending_xai)) < xai_limit:
                             xai_rec = policy.explain_step(
                                 a_obs,
                                 a_info.get("action_mask"),
@@ -617,17 +618,7 @@ def evaluate_baseline(
                             )
                             actions[aid] = int(xai_rec["action"])
                             if a_active:
-                                ctx = _collect_xai_context(env, aid, belief_dim=xai_belief_dim)
-                                xai_frames.append(
-                                    {
-                                        "episode": ep_idx + 1,
-                                        "seed": ep_seed,
-                                        "step": rl_steps,
-                                        "agent_id": aid,
-                                        **ctx,
-                                        **xai_rec,
-                                    }
-                                )
+                                pending_xai.append((aid, xai_rec))
                         else:
                             actions[aid] = policy.select_action(
                                 a_obs,
@@ -635,9 +626,23 @@ def evaluate_baseline(
                                 agent_id=aid,
                                 active=a_active,
                             )
+                    infer_total_s += time.perf_counter() - t0
+                    for aid, xai_rec in pending_xai:
+                        ctx = _collect_xai_context(env, aid, belief_dim=xai_belief_dim)
+                        xai_frames.append(
+                            {
+                                "episode": ep_idx + 1,
+                                "seed": ep_seed,
+                                "step": rl_steps,
+                                "agent_id": aid,
+                                **ctx,
+                                **xai_rec,
+                            }
+                        )
                 else:
+                    t0 = time.perf_counter()
                     actions = policy.select_actions(obs, infos)
-                infer_total_s += time.perf_counter() - t0
+                    infer_total_s += time.perf_counter() - t0
                 obs, rewards, terminations, truncations, infos = env.step(actions)
                 rl_steps += 1
                 for aid, r in rewards.items():

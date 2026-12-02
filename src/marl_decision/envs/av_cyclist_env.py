@@ -236,6 +236,7 @@ class AVCyclistParallelEnv(ParallelEnv):
         self._zone_center_xy: tuple[float, float] = (0.0, 0.0)
         self._connector_edge_ids: list[str] = []
         self._vclass_cache: dict[str, str] = {}
+        self._route_cache: dict[str, tuple[str, ...]] = {}
         self._configured_avs: set[str] = set()
         self._spawned_avs: set[str] = set()
         self._expected_cyclists: set[str] = set()
@@ -1242,7 +1243,8 @@ class AVCyclistParallelEnv(ParallelEnv):
 
         # If the episode ended by max_steps truncation while any RL AV is still active,
         # hand control back to SUMO's safe IDM so it does not stall or block cyclists.
-        if self.control_mode in ("rl", "occluded_idm"):
+        isolate_handed_over_avs = self.control_mode in ("rl", "occluded_idm")
+        if isolate_handed_over_avs:
             active_now = set(conn.vehicle.getIDList())
             for aid in active_now & self._av_id_set:
                 try:
@@ -1269,6 +1271,7 @@ class AVCyclistParallelEnv(ParallelEnv):
                 perception_range=self.obs_config.perception_range,
                 monitored_edges=self._connector_edge_ids,
                 vclass_cache=self._vclass_cache,
+                route_cache=self._route_cache,
             )
             self._last_snapshot = snap
             self._record_cyclist_lifecycle(snap)
@@ -1298,10 +1301,26 @@ class AVCyclistParallelEnv(ParallelEnv):
             cyc_arrived = tuple(
                 vid for vid in snap.arrived_ids if vid in known_cyclists
             )
+            if isolate_handed_over_avs:
+                handed_over_cols = tuple(
+                    col
+                    for col in snap.collisions
+                    if col.collider in self._av_id_set or col.victim in self._av_id_set
+                )
+                forwarded_cols = tuple(
+                    col
+                    for col in snap.collisions
+                    if col.collider not in self._av_id_set
+                    and col.victim not in self._av_id_set
+                )
+                self._metrics_tracker.record_drain_handed_over_collisions(handed_over_cols)
+            else:
+                forwarded_cols = snap.collisions
+
             drain_snap = SimSnapshot(
                 sim_time=snap.sim_time,
                 vehicles=cyc_vehicles,
-                collisions=snap.collisions,
+                collisions=forwarded_cols,
                 departed_ids=cyc_departed,
                 arrived_ids=cyc_arrived,
                 av_ids=(),
@@ -1358,6 +1377,7 @@ class AVCyclistParallelEnv(ParallelEnv):
         self._step_count = 0
         self._drained_substeps = 0
         self._vclass_cache = {}
+        self._route_cache = {}
         self._configured_avs = set()
         self._spawned_avs = set()
         self._expected_cyclists = set()
@@ -1420,6 +1440,7 @@ class AVCyclistParallelEnv(ParallelEnv):
             perception_range=self.obs_config.perception_range,
             monitored_edges=self._connector_edge_ids,
             vclass_cache=self._vclass_cache,
+            route_cache=self._route_cache,
         )
         self._metrics_tracker.update(initial_snap)
         self._record_cyclist_lifecycle(initial_snap)
@@ -1515,6 +1536,7 @@ class AVCyclistParallelEnv(ParallelEnv):
                 perception_range=self.obs_config.perception_range,
                 monitored_edges=self._connector_edge_ids,
                 vclass_cache=self._vclass_cache,
+                route_cache=self._route_cache,
             )
             self._metrics_tracker.update(snap)
             self._record_cyclist_lifecycle(snap)
