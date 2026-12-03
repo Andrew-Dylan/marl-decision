@@ -2,7 +2,7 @@
 
 > **Target Venue**: *The 4th International Workshop on Causality, Agents and Large Models (CALM-27)* — Procedia Computer Science (Elsevier), **strictly <= 6 pages** (do not alter template fonts, margins, or line spacing).  
 > **Working Title**: *Ante-Hoc Explainable Multi-Agent Reinforcement Learning for Occluded AV–Cyclist Intersections via Polar Occlusion Belief and Closed-Loop Conformal Shielding*  
-> **Status**: Skeleton frozen (Todo `4.1`); verified rule-based baselines pre-filled from disk JSONs, pending RL/ablation/OOD cells explicitly marked `TBD`.
+> **Status**: Skeleton frozen (Todo `4.1`); **all `s1000` Screening tables (Table 1a Hard, Table 2 4-Arm Ablation + 8-Gate Audit, Table 3 Zero-Shot OOD) synced directly from `616bf11` 100-ep JSONs**; `utbm_medium_v2` (Table 1b) and 3-seed Confirmation (`seed=0/1/2`) pending.
 
 ---
 
@@ -29,7 +29,7 @@
 | **Module B (addresses Challenge 2)** | **Closed-Loop Region-Mondrian Conformal Pre-Sampling Shield (M4)** — a two-layer pre-sampling mask (`visible 2D OBB kinematic/hook envelope` $\cap$ `region-specific Mondrian conformal belief gate`) with graded safe-clearing creep, periodic closed-loop quantile recalibration on live rollout residuals, and episode-level Lagrangian CMDP updates. |
 | **Module C (addresses Challenge 3)** | **Ante-Hoc Causal Attribution Interface & Disentangled Control** — deterministic separation between motorized-only kinematic right-of-way guards (`vclass != bicycle`) and cyclist safety shielding, paired with a structured runtime trace (`attn_weights`, `belief_probs`, `tau_r`, `visible/belief/effective_mask`, `trigger_reason`) that explains every intervention by construction. |
 | **Contribution 1** | **Non-privileged Occlusion-Aware Belief-Shield MARL Architecture**: A zero-leakage CTDE MAPPO framework combining an 18-sector online polar occlusion belief head with a closed-loop Region-Mondrian Conformal pre-sampling shield (Section 3). |
-| **Contribution 2** | **Empirical Safety & Smoothness Gains on UTBM Digital Twin + Zero-Shot OOD**: Comprehensive multi-seed (`3 seeds × 100 episodes`) evaluation across `utbm_medium_v2`, `utbm_hard_v2`, 4-arm component ablations, and zero-shot transfer to the unseen 4-intersection `utbm_trimmed_v2` loop demonstrating `0%` AV–cyclist collisions and substantially reduced cyclist harsh-braking severity (`CycDRAC`) compared to `Occluded-IDM` and unshielded MARL baselines (Sections 4–5). |
+| **Contribution 2** | **Empirical Safety & Smoothness Gains on UTBM Digital Twin + Zero-Shot OOD**: Comprehensive multi-seed (`3 seeds × 100 episodes`) evaluation across `utbm_medium_v2`, `utbm_hard_v2`, 4-arm from-scratch ablations, and zero-shot transfer to the unseen 4-intersection `utbm_trimmed_v2` loop demonstrating `0%` AV–cyclist collisions and substantially reduced AV–cyclist conflict severity (`CycDRAC`, required avoidance deceleration) compared to `Occluded-IDM` and unshielded MARL baselines (Sections 4–5). |
 | **Contribution 3** | **Auditable Ante-Hoc Causal Explainability**: A structured causal decomposition and 4-frame intersection case study verifying how occluder attention, polar blind-spot belief, and conformal action masking causally prevent occluded right-hook collisions before the cyclist becomes visible (Sections 3.4 & 5.4). |
 
 ### 3. Self-Consistency Checks
@@ -90,51 +90,59 @@
 
 ---
 
-## Part IV. Structured Experiment Tables (Stage 3 Contract)
+## Part IV. Structured Experiment Tables (Stage 3 Contract — `s1000` Screening Synced)
 
-> **Reporting Contract**: All RL rows reported as `mean ± std` across `3 seeds × 100 episodes` (`seed=0..99`, `libsumo`); rule-based baselines across `100 episodes`. `AVMotor = av_av + av_hdv` (`hdv_hdv` reported in footnotes, never conflated with AV collisions). Total `MaxDRAC` is clipped at `20.0 m/s²`, so cyclist-specific `CycDRAC (mean / p95)` is the primary severity metric.
+> **Reporting Contract**: Final camera-ready RL rows will report `mean ± std` across `3 seeds (0/1/2) × 100 episodes` (`libsumo`); the numbers below are **machine-verified single-seed Screening (`s1000`, `204.8k` steps, commit `616bf11`)** evaluated over `100 episodes` on unified held-out seeds (`seed=2000..2099` for Hard, `seed=0..99` for OOD) with `drain_handed_over_av_cyclist_total = 0` and `drain_handed_over_av_motor_total = 0` across all `616bf11` runs. `AVMotor = av_av + av_hdv` (`hdv_hdv` / `hdv_cyclist` reported in footnotes, never conflated with AV collisions). `CycDRAC` (`av_cyclist_max_drac_mps2`) measures **AV–cyclist conflict severity / required avoidance deceleration** (clipped at `20.0 m/s²`), reported as `mean / p50 / p95` with episode count `>=20`.
 
-### Table 1. Main Performance Comparison on UTBM Digital Twin (`utbm_medium_v2` & `utbm_hard_v2`, 100 ep)
+### Table 1. Main Performance Comparison on UTBM Digital Twin (`utbm_hard_v2` & `utbm_medium_v2`, 100 ep)
 
-#### (a) `utbm_hard_v2` (11 AV / 6 Cyclist / 19 HDV, 28 s window, 600 steps)
-| Method | `CycC` (%) ↓ | `AVMotor` (/100) ↓ | `CycDRAC` m / p95 (m/s²) ↓ | `CycTTC<3s` (%) ↓ | `AVPass` (%) ↑ | `TO` (%) ↓ | `InJStop` (s) ↓ | `Shield` (%) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `Oracle-IDM` *(upper ref.)* | `0.00` | `0.0` | `4.34 / 9.03` | `4.38` | `98.91` | `11.0` | `2.03` | `0.0` |
-| `Occluded-IDM` *(fair rule)* | `1.00` *(verify JSON)* | `TBD` | `TBD` | `4.37` *(verify)* | `98.45` *(verify)* | `TBD` | `TBD` | `0.0` |
-| `IPPO` *(3 seeds)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `0.0` |
-| `MAPPO-EntityAttn-GRU` *(3 seeds)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `0.0` |
-| **`Ours` (Polar Belief + Conformal Shield)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+#### (a) `utbm_hard_v2` (11 AV / 6 Cyclist / 19 HDV, 28 s window, 600 steps, `seed=2000..2099`, `s1000` Screening)
+| Method | `CycC` (%) ↓ | `AVMotor` (/100) ↓ | `CycDRAC` m / p50 / p95 (`≥20`) ↓ | `CycTTC<3s` (%) ↓ | `AVPass` (%) ↑ | `CycPass` (%) ↑ | `TO` (%) ↓ | `InJ / SL` (s) ↓ | `Shield` (%) | `Ret` ↑ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Oracle-IDM` *(upper ref.)* | `0.00` | `0 (0+0)` | `4.34 / 3.38 / 9.63 (0)` | `4.47` | `99.27` | `100.00` | `7.0` | `2.32 / 3.81` | `0.00` | `19.88` |
+| `Occluded-IDM` *(fair rule)* | `0.00` | `0 (0+0)` | `4.26 / 3.25 / 9.26 (0)` | `4.48` | `99.27` | `100.00` | `7.0` | `2.22 / 3.88` | `0.00` | `19.90` |
+| `IPPO` *(`s1000`)* | `42.00` *(avc=49)* | `1 (0+1)` | `9.56 / 6.21 / 20.00 (29)` | `4.50` | `66.64` | `91.83` | `79.0` | `3.30 / 17.86` | `0.00` | `13.47` |
+| `MAPPO-EntityAttn-GRU` *(`s1000`)* | `48.00` *(avc=58)* | `1 (1+0)` | `10.84 / 7.74 / 20.00 (39)` | `5.49` | `89.18` | `90.33` | `18.0` | `2.19 / 6.72` | `0.00` | `16.37` |
+| **`Ours` (`verify_s1000`)** | **`0.00`** | **`1 (1+0)`** | **`3.24 / 2.68 / 7.45 (0)`** | `6.73` | **`91.09`** | **`100.00`** | `30.0` | `3.49 / 8.92` | `14.90` | **`17.78`** |
 
-*(Source verified for `Oracle-IDM`: `outputs/runs/idm_hard_v7bench_100ep.json`; re-run `Occluded-IDM` 100-ep JSON save on `utbm_hard_v2` & `utbm_medium_v2` in Stage 3.2 so every column including `CycDRAC p95`, `InJStop`, `AVMotor` is machine-verified.)*
+*(Machine-verified sources: `blocker1_idm_s2000_100ep.json`, `v8_occluded_idm_hard_s2000_100ep.json`, `baseline_ippo_s1000/eval_hard_s2000_100ep.json`, `baseline_mappo_entity_gru_s1000/eval_hard_s2000_100ep.json`, `verify_s1000/eval_hard_s2000_100ep.json`. All 5 runs have `Gridlock = 0.0%`; `IPPO` has `hdv_hdv = 1`, all others `0`. Note: on `seed=0..99`, `Occluded-IDM` records `CycC = 1.00%`, `AVMotor = 2`, `CycDRAC = 4.44 / 9.33` (`v8_occluded_idm_hard_s0_100ep.json`); never mix `seed=0` and `seed=2000` in the same row.)*
 
-#### (b) `utbm_medium_v2` (7 AV / 4 Cyclist / 13 HDV, 28 s window, 600 steps)
+#### (b) `utbm_medium_v2` (7 AV / 4 Cyclist / 13 HDV, 28 s window, 600 steps — Pending)
 | Method | `CycC` (%) ↓ | `AVMotor` (/100) ↓ | `CycDRAC` m / p95 (m/s²) ↓ | `CycTTC<3s` (%) ↓ | `AVPass` (%) ↑ | `TO` (%) ↓ | `InJStop` (s) ↓ | `Shield` (%) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `Oracle-IDM` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `0.0` |
 | `Occluded-IDM` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `0.0` |
 | `IPPO` *(3 seeds)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `0.0` |
 | `MAPPO-EntityAttn-GRU` *(3 seeds)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `0.0` |
-| **`Ours`** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **`Ours`** *(3 seeds)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
 
 ---
 
-### Table 2. Component Ablation Study (`utbm_hard_v2`, 3 seeds × 100 ep)
-| Variant | `CycC` (%) ↓ | `AVMotor` (/100) ↓ | `CycDRAC` m / p95 (m/s²) ↓ | `CycTTC<3s` (%) ↓ | `AVPass` (%) ↑ | `TO` (%) ↓ | `InJStop` (s) ↓ | `Shield` (%) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`Ours` (Full)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `w/o Belief` (`mappo_wo_belief.yaml`) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `w/o Shield` (`mappo_wo_shield.yaml`) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `0.0` |
-| `Static IDM Calib` (`mappo_static_calib.yaml`) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+### Table 2. From-Scratch Component Ablation Study & 8-Gate Audit (`utbm_hard_v2`, `seed=2000..2099`, 100 ep, `s1000` Screening)
+
+| Variant | `CycC` (%) ↓ | `AVMotor` (/100) ↓ | `CycDRAC` m / p50 / p95 (`≥20`) ↓ | `CycTTC<3s` (%) ↓ | `AVPass` (%) ↑ | `TO` (%) ↓ | `InJ / SL` (s) ↓ | `Shield` (%) | `8-Gate` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **`Ours` (Full, `verify_s1000`)** | **`0.00`** | **`1 (1+0)`** | **`3.24 / 2.68 / 7.45 (0)`** | **`6.73`** | `91.09` | `30.0` | `3.49 / 8.92` | **`14.90`** | **8/8 PASS** |
+| `w/o Belief` (`mappo_wo_belief.yaml`) | `0.00` | `2 (1+1)` ✗ | `3.29 / 2.83 / 7.46 (0)` | `7.01` ✗ | `93.36` | `25.0` | `2.97 / 8.18` | `13.28` | 6/8 *(AVM, TTC3)* |
+| `w/o Shield` (`mappo_wo_shield.yaml`)† | `12.00` *(avc=13)* ✗ | `13 (8+5)` ✗ | `4.62 / 2.20 / 20.00 (11)` ✗ | `1.64` | `80.36` ✗ | `60.0` ✗ | `1.74 / 10.96` | `0.00` | 3/8 *(5 FAIL)* |
+| `Static IDM Calib` (`mappo_static_calib.yaml`) | `0.00` | `3 (2+1)` ✗ | `3.24 / 2.81 / 6.38 (0)` | `6.91` | `91.55` | `28.0` | `3.35 / 9.02` | `28.65` *(+92%)* | 7/8 *(AVM)* |
+
+*(8 Stage-3 Hard Gates: `CycC=0%`, `AVMotor≤1/100`, `AVPass≥88%`, `TO≤35%`, `InJStop≤5.0s`, `CycTTC<3s≤7.0%`, `CycDRAC p95≤8.0 m/s²`, `Gridlock=0%`. All 4 arms achieve `Gridlock = 0.0%` and `drain_handed_over = 0/0`. Only **`Ours` (Full)** passes all 8/8 gates while avoiding the +92% shield over-intervention of `Static IDM Calib`. †Note: `s1000` `w/o Shield` ran with `lagrangian_lr=0.8` and saturated at `λ=3.0`; `configs/algo/mappo_wo_shield.yaml` has been aligned to `lagrangian_lr=0.5` for 3-seed Confirmation. Zero-privilege environment sanity check: test-time `Ours (--no-shield)` on `seed=0` yields `CycC=73.0%` / 112 crashes (`v8_ours_noshield_hard_s0_100ep.json`), confirming no hidden cyclist protection in the underlying controller.)*
 
 ---
 
-### Table 3. Zero-Shot Cross-Intersection OOD Transfer (`utbm_2int -> utbm_trimmed_v2`, 4 Intersections, 100 ep)
-| Method | `CycC` (%) ↓ | `AVMotor` (/100) ↓ | `CycDRAC` m / p95 (m/s²) ↓ | `CycTTC<3s` (%) ↓ | `AVPass` (%) ↑ | `TO` (%) ↓ | `InJStop` (s) ↓ | `Gridlock` (%) ↓ |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `Occluded-IDM` *(verified JSON)* | `3.00` (`av_cyc=3`) | `0.0` | `9.49 / 20.00` | `1.96` | `98.45` | `12.0` | `1.80` | `0.00` |
-| **`Ours` (Zero-Shot, no fine-tuning)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+### Table 3. Zero-Shot Cross-Intersection OOD Transfer (`utbm_2int -> utbm_trimmed_v2`, 4 Intersections, `seed=0..99`, 100 ep, `s1000` Screening)
 
-*(Verified `Occluded-IDM` source: `outputs/runs/occluded_idm_trimmed_v2_100ep.json`; note `hdv_cyclist=1` gives `4.00%` total collision rate and `3.00%` AV-involved / cyclist collision rate.)*
+| Method | `CycC` (%) ↓ | `AVMotor` (/100) ↓ | `CycDRAC` m / p50 / p95 (`≥20`) ↓ | `CycTTC<3s` (%) ↓ | `AVPass` (%) ↑ | `CycPass` (%) ↑ | `TO` (%) ↓ | `InJ / SL` (s) ↓ | `Gridlock` (%) ↓ | `Shield` (%) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Oracle-IDM` *(upper ref.)* | `3.00` *(avc=3)* | `0 (0+0)` | `9.48 / 6.54 / 20.00 (32)` | `1.94` | `98.45` | `99.33` | `12.0` | `1.88 / 12.45` | `0.0` | `0.00` |
+| `Occluded-IDM` *(fair rule)* | `3.00` *(avc=3)* | `0 (0+0)` | `9.49 / 6.54 / 20.00 (32)` | `1.96` | `98.45` | `99.33` | `12.0` | `1.80 / 12.53` | `0.0` | `0.00` |
+| `IPPO` *(`s1000`)* | `24.00` *(avc=25)* | `3 (1+2)` | `8.20 / 3.10 / 20.00 (27)` | `1.35` | `67.36` | `94.00` | `92.0` | `5.65 / 35.92` | `7.0` | `0.00` |
+| `MAPPO-EntityAttn-GRU` *(`s1000`)* | `32.00` *(avc=35)* | `2 (0+2)` | `12.83 / 20.00 / 20.00 (52)` | `1.93` | `90.27` | `94.00` | `29.0` | `3.44 / 15.30` | `0.0` | `0.00` |
+| `w/o Belief` *(`s1000`)* | `0.00` *(avc=0)* | `0 (0+0)` | `3.76 / 2.32 / 20.00 (6)` | `2.94` | `80.00` | `97.83` | `66.0` | `7.24 / 24.26` | `6.0` | `7.26` |
+| **`Ours` (`verify_s1000`, Zero-Shot)** | **`0.00`** *(avc=0)* | **`0 (0+0)`** | **`3.63 / 2.09 / 20.00 (6)`** | `2.98` | `80.18` | **`99.17`** | `67.0` | `7.00 / 26.61` | `4.0` | `10.31` |
+
+*(Machine-verified sources: `v8_oracle_idm_trimmed_s0_100ep.json`, `v8_occluded_idm_trimmed_s0_100ep.json`, `baseline_ippo_s1000/eval_trimmed_s0_100ep.json`, `baseline_mappo_entity_gru_s1000/eval_trimmed_s0_100ep.json`, `ablation_mappo_wo_belief_s1000/eval_trimmed_s0_100ep.json`, `verify_s1000/eval_trimmed_s0_100ep.json`. Every OOD run includes `1` non-AV background `hdv_cyclist` collision (`hdv_hdv=0`) and `drain_handed_over = 0/0`. Framing note: `Ours` achieves zero-shot safety preservation (`0.00%` AV collisions; severe-DRAC `≥20` episodes reduced from `32/100` in IDM and `52/100` in `MAPPO-EntityAttn-GRU` to `6/100`) with a transparent conservative-efficiency trade-off (`AVPass=80.18%`, `TO=67.0%`, `Gridlock=4.0%`).)*
 
 ---
 

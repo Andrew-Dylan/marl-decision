@@ -4,4 +4,4 @@ inherits: mappo_belief_shield.yaml
 use_shield: false
 shield_ordered_projection: false
 shield_imitation_coef: 0.0
-lagrangian_lr: 0.8
+lagrangian_lr: 0.5

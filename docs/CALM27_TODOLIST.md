@@ -1,7 +1,7 @@
 # CALM-27 会议论文推进 Todo List（纯仿真 6 页版）
 
 > **目标会议**：The 4th International Workshop on Causality, Agents and Large Models ([CALM-27](https://www.ciad-lab.fr/calm-27/))，ANT 2027 联合工作坊（2027-04-13~15，荷兰代尔夫特）  
-> **实际截稿日**：**2026-12-24**（内部延期后，距 11-28 共 26 天）  
+> **实际截稿日**：官方延至 **2026-12-24**；**内部全流程完稿锁定 2026-12-23**（预留 12-24 为官方最终提交兜底）。  
 > **出版与格式硬约束**：Elsevier *Procedia Computer Science*（EI / Scopus / DBLP 检索）；**严格 ≤ 6 页**（含全部图表与参考文献），**严禁修改官方模板字体与页边距**。  
 > **范围边界**：本 Todo List 专注于**纯仿真闭环**完成论文，**不包含 Unity VR 真人骑行台联调**（VR 部分留作后续扩展期刊版）。  
 > **核心评审标准**：*Causality（因果归因）+ Agents（多智能体决策）+ Ante-hoc XAI（决策前可解释性）*。  
@@ -14,12 +14,12 @@
 - **`M0 / M1 / M2 / M3 / M4`**：项目里程碑 0~4（M0 基准体检、M1/M2 基础 RL、M3 在线盲区信念、M4 Conformal 安全护盾）。
 - **`G1 / G2`**：门控实验 1（遮挡暴露度审计）/ 门控实验 2（离线监督盲区预测可行性）。
 - **`utbm_easy_v2` / `utbm_medium_v2` / `utbm_hard_v2`**：MDP v2 三档交通密度配置（12 / 24 / 36 车，开启 5 射线真实视线遮挡、92 维观测、`sidepath_aware` 专用道与混行街路线）。
-- **`Oracle-IDM`**：SUMO 全视野规则基线（可穿墙看到被挡自行车，作为理想上界参考）。
-- **`Occluded-IDM`**：受同等视线遮挡限制的规则基线（主要被打败的传统对比对象）。
+- **`Oracle-IDM`**：SUMO 全视野规则基线（可穿墙看到被挡自行车，作为理想上界参考；但在未见 4 路口 OOD `utbm_trimmed_v2` 上仍因反应式路口让行局限出现 `3.0%` 骑行者碰撞）。
+- **`Occluded-IDM`**：受同等视线遮挡限制的规则基线（主要被打败的传统对比对象；在 `utbm_hard_v2` `seed=0` 为 `CycC=1.0%`，`seed=2000` 为 `0.0%`，OOD `utbm_trimmed_v2` 为 `3.0%`）。
 - **`IPPO` / `MAPPO-EntityAttn-GRU`**：独立 PPO 基线 / 集中训练分散执行 + 实体注意力 + GRU 记忆主力 RL 架构。
 - **`24d / 18d`**：自车周围极坐标盲区网格维度（8 方位 × 3 距离环 = 24 格；去掉正后方 = 18 格）。
 - **`Mondrian Conformal`**：按危险类别/区域分桶校准的不确定性阈值，用于预采样动作屏蔽。
-- **`DRAC`**：避撞所需减速度（越小说明提前平顺礼让，越大说明急刹惊险）。
+- **`DRAC`**：`av_cyclist_max_drac` 为 **AV–骑行者冲突避撞减速度需求（Conflict Severity）**，即 $\min(20, v_{\text{close}}^2/(2 d_{\text{clear}}))$（越小说明提前平顺化解冲突、紧迫度越低；**勿**误写为“骑行者自身减速度”）。
 - **`3–5 seeds × 100 ep`**：用 3–5 个训练种子分别训练模型，每个模型在 100 个测试回合（`episodes`）上评估并汇报 `mean ± std`。
 - **易混概念区分（训练 `timesteps / epochs` vs. 评估 `100 episodes`）**：
   - **训练阶段看 `total_timesteps`（或监督学习的 `epochs`）**：RL 训练需要几十万到一百万环境步（约 2,000～3,000 个回合），看的是奖励/碰撞曲线是否收敛；只有 `pilot_belief_g2.py` 离线监督预实验按 `10–12 epochs` 训练。
@@ -67,50 +67,48 @@
   - 在 `MetricsTracker` 与 `scripts/run_baseline.py` 中输出 **`Shield Intervention Rate (%)`**（护盾干预率）与 **`DRAC`**（`max_drac` / `av_cyclist_max_drac` / `drac_risk_rate_pct`）。
 - [x] **2.4 实装 XAI 可解释性数据导出接口**
   - 评估回放时支持 `--export-xai-json` 与 `CheckpointPolicy.explain_step()`，按步导出：`belief_probs`（18d 盲区热力图）、`EntityAttn` 注意力权重、`primary_occluder_id`（主遮挡车）、`env_mask` / `visible_shield_mask` / `belief_shield_mask` / `shield_mask` 与 `trigger_reason`。
-- [ ] **2.5 单元测试与单种子闭环验证**
-  - M0–Stage 3 全套单元测试（**`71/71`**）已本机通过，Stage 2A.2+2B 护盾与回合级 CMDP 已锁定（`cost_limit=0.14`, `shield_imitation_coef=0.002`）；下一步在服务器跑通 `v7`（`Easy -> Medium -> Hard 1M+`）课程训练并经 `100` 局 Stage 3 Gate（`AVPass>=90%`, `TO<=32%`, `AVMotor<=1/100`, `CycC=0`, `CycTTC<3s<=7%`, `CycDRAC mean/p95<8`, `Gridlock=0`, `InJStop<=5s`）验收通过后勾选。
+- [x] **2.5 单元测试、代码审计修复与单种子闭环验证（已同步至 `616bf11`）**
+  - 全套单元测试 **`87/87`** 本机全绿；已完成 Commit 1 算法/评测性能优化（`a7cf32a`）、Blocker #1 主路口 vs 纯自行车微路口跨路口互锁修复（`822faec`）与排空期交权碰撞拆分审计（`616bf11`，`drain_handed_over_av_cyclist_total` / `drain_handed_over_av_motor_total`）。
+  - **重要实证修正（已证伪“需 Easy→Medium→Hard 1M+ 长步数”的旧假设）**：在 `616bf11` 上从头直训 Hard（`verify_s1000`, `204.8k` 步 / 100 upd），**`upd 20`（41k 步）即达峰值**（`100ep s=1000`: `AVPass=90.7%`, `TO=32.0%`, `AVMotor=1/100`, `CycC=0.0%`, `CycDRAC=2.66/5.16`, `InJ=3.26s`, `Shd=15.4%`, `Score=+30.82`，仅 `CycTTC3=7.17%` 超门禁 `0.17pp`），而 `upd 40–100` 反因 `lam` 爬升出现过保守漂移（`TO` 升至 `40%–57%`）。后续 Screening 改用 `50 upd` + `eval_interval=10` 捕捉 `upd 20–40` 甜蜜点。
+  - 待办跟进：将 `verify_s1000/best_model.pt` 拉回本地补跑 `seed=2000` 与 OOD `utbm_trimmed_v2` 100-ep 终验。
 
 ---
 
-## 第三阶段：6 页论文核心实验矩阵（12-08 ~ 12-16，9 天）
+## 第三阶段：6 页论文精简冲刺实验矩阵（12-03 ~ 12-11）
 
-目标：围绕 CALM-27 6 页容量聚焦最核心的 **3 组高质量纯仿真结果**，所有主表方法均按 `3–5 seeds × 100 episodes` 汇报 `mean ± std`。
+目标：围绕 CALM-27 **严格 ≤ 6 页**版面聚焦最核心的 **`utbm_hard_v2` 主对比 + 4 组消融 + 4 路口零样本 OOD + 2 张高信息密度大图**（**明确砍掉 `utbm_medium_v2`**）。训练口径**严格保持 `100 upd`（`204.8k` steps, `rollout_steps=2048`）不变**，仅对最核心的 **3 组模型**（`Ours`、`MAPPO-EntityAttn-GRU`、`w/o Shield [lagrangian_lr=0.5]`）补跑 **`seed=0, 1`**（共 6 个 run），与已有的 `s1000` 合并计算 3-seed（`s0, s1, s1000`）的 `mean ± std`。
 
-- [ ] **3.1 主性能对比实验（`utbm_medium_v2` 与 `utbm_hard_v2`）**
-  - 对比 5 个方法：
-    1. `Oracle-IDM`（全知规则上界参考）
-    2. `Occluded-IDM`（同观测公平规则基线）
-    3. `IPPO`（独立强化学习基线）
-    4. `MAPPO-EntityAttn-GRU`（无显式信念与护盾的 RL 基线）
-    5. `Ours（Polar Belief + Mondrian Conformal Shield MAPPO）`
-  - 核心汇报指标：Collision Rate / Cyclist Collision Rate、2D OBB-TTC（`CycMinTTC` / `CycTTC<3s`）、**DRAC**、**Shield Intervention Rate**、AV/Cyclist Passing Rate、AV Stop Time、Cyclist Comfort/Speed。
-- [ ] **3.2 消融实验（`utbm_hard_v2`，至少 3 seeds）**
-  - 对比 4 组配置证明每个组件缺一不可：
-    1. `Ours（完整版）`
-    2. `w/o Belief`（去掉 M3 盲区信念）
-    3. `w/o Shield`（去掉 M4 Conformal 预采样护盾）
-    4. `Static IDM Calib`（固定初始 IDM 校准阈值，不做闭环重校准）
-- [ ] **3.3 零样本跨路口泛化测试（Zero-shot OOD）**
-  - 将 `utbm_2int` 训好的策略**不经微调**直接部署到 `maps/utbm/utbm_trimmed.net.xml`（包含未见过的东侧路口），跑 100 回合对比 `Occluded-IDM` 与 `Ours`。
-- [ ] **3.4 绘制 XAI 因果案例大图（Case Study，CALM-27 核心加分项）**
-  - 选取 1 个典型“大车遮挡、自行车从右侧自行车道高速冲出”片段的 4 个时间切片（如 $t=0, 1, 2, 3\text{ s}$），同图展示：SUMO 俯视图 + `EntityAttn` 重点关注车辆 + 极坐标盲区高危扇区热力图 + 护盾屏蔽加速动作的完整因果链，并与 `Occluded-IDM` 对比。
+- [ ] **3.1 阶段 ①：核心 3 组模型 3-seed Confirmation（12-03 ~ 12-07，`utbm_hard_v2` + OOD）**
+  - **已落地（`616bf11`, `s1000` Screening, 100 ep `seed=2000`）**：全部 5 个主对比方法（`Oracle-IDM`、`Occluded-IDM`、`IPPO`、`MAPPO-EntityAttn-GRU`、`Ours`）+ 4 组消融（`Ours`、`w/o Belief`、`w/o Shield`、`Static IDM Calib`）+ 4 路口 OOD 均已冻结归档并外部备份（`~/backups/calm27_s1000_freeze.tar.gz`）。
+  - **本次 Colab 补跑（共 6 个 `100 upd` run，一键脚本 `scripts/run_calm27_3seed_confirm.sh`）**：
+    1. `Ours`（`mappo_belief_shield.yaml`，`seed=0, 1`）+ Hard (`s=2000`, 100 ep) & OOD (`s=0`, 100 ep) 双评测；
+    2. `MAPPO-EntityAttn-GRU`（`mappo_entity_gru.yaml`，`seed=0, 1`）+ Hard & OOD 双评测；
+    3. `w/o Shield`（`mappo_wo_shield.yaml`，`lagrangian_lr=0.5` 已对齐，`seed=0, 1`）+ Hard & OOD 双评测。
+  - **已砍除**：`utbm_medium_v2` 不再纳入 6 页版实验矩阵。
+- [x] **3.2 零特权环境审计与单种子 4 组消融全量归档（已完成）**
+  - `s1000` 4 组从头消融已全部验证归档（仅 **`Ours` 8/8 硬门禁全过**；`Static Calib` 护盾过度干预 `+92%`；`w/o Belief` 失守 `AVMotor`/`CycTTC<3s`；`w/o Shield` 碰撞 `12.0%` 且饱和冻结 `TO=60%`）。
+  - **零特权环境审计（Sanity Check）**：`Ours (--no-shield at test)`（`v8_ours_noshield_hard_s0_100ep.json`：`CycC=73.0% / 112 起`, `CycDRAC=15.94/20.00`）仅用于证明底层控制器对骑行者零隐式保护，**不作为 Table 2 主消融替代从头训练的 `w/o Shield`**。
+- [x] **3.3 零样本跨路口 OOD 基线与 `s1000` 验证（已完成，随 3.1 自动补齐 `s0/s1`）**
+  - `utbm_trimmed_v2`（4 路口，`seed=0`, 100 ep）：`Ours (verify_s1000)` 保持 **`0.00%` AV 碰撞**、`CycDRAC=3.63`（`≥20` 仅 `6/100`，对比 `Oracle/Occluded-IDM` `3.0% / 32/100` 与 `MAPPO` `32.0% / 52/100`），客观汇报保守通行权衡（`AVPass=80.18%, Gridlock=4.0%`）。
+- [ ] **3.4 阶段 ②：两张论文大图定稿（12-08 ~ 12-11）**
+  - [x] **Figure 2（已锁定终版，不再重画）**：`fig2_causal_counterfactual.pdf`（`utbm_hard_v2, seed=2006`，聚焦南侧四车道信号主路口 + 北侧东西向红色专用自行车道，`av_4` vs `bike_0` 4 帧零遮挡反事实剖析 + 18 扇区极坐标盲区雷达正中真实星标 ★）。
+  - [ ] **Figure 1（12-08 ~ 12-11 集中绘制）**：`fig1_arch.pdf` — 系统架构与决策前因果流图（92d LOS 遮挡观测 → EntityAttn-GRU → 18d 极坐标盲区信念 M3 + CTDE 监督 → Region-Mondrian 闭环保形预采样护盾 M4 → 可审计因果链 $\mathcal{E}_i^t$ 与精简 Causal DAG）。
 
 ---
 
-## 第四阶段：论文撰写、Procedia 排版与提交（12-17 ~ 12-24，8 天）
+## 第四阶段：论文撰写、Procedia 排版与提前提交（12-12 ~ 12-23，12-24 兜底）
 
-- [ ] **4.1 确定 6 页论文结构（12-17）**
-  - 紧扣 **Causality + MAS + Ante-hoc XAI** 组织章节：
-    1. Introduction（遮挡右钩问题、现有冻结/混叠缺陷、XAI 动机与 3 条贡献）
-    2. Related Work（精简紧凑，覆盖遮挡信念、Conformal 安全护盾与可解释 MARL）
-    3. Methodology（92/228/7 相对观测 + 极坐标盲区信念 + Mondrian 闭环校准预采样掩码 + 因果归因分解）
-    4. Experimental Setup（UTBM 数字孪生、`sidepath_aware` 路线、基准与指标）
-    5. Results & Explainability Analysis（主对比表 + 消融表 + `utbm_trimmed` OOD + XAI 4 帧案例大图）
-    6. Conclusion（总结局限与未来扩展方向）
-- [ ] **4.2 撰写英文初稿并套用 CALM-27 Elsevier Procedia 官方模板（12-18 ~ 12-21）**
-  - 从官网下载最新 **CALM-27 Template**，标题/脚注写明 `The 4th International Workshop on Causality, Agents and Large Models (CALM-27)`。
-  - **严禁更改字体、行距与页边距**，把全文字数与图表精炼压进 **6 页**以内。
-- [ ] **4.3 审稿视角自查与语言润色（12-22 ~ 12-23）**
-  - 核对所有数据表格与代码/JSON 完全一致；检查每一条引用真实准确（无幻觉文献）；检查因果/可解释性叙事是否贴合 CALM-27 评审标准。
-- [ ] **4.4 EasyChair 提交最终 PDF（12-24 截止前完成）**
-  - 提前半天上传 PDF 并二次下载预览确认排版无乱码、无超页。
+- [x] **4.1 确定 6 页论文结构**
+  - 已完成并冻结至 [`docs/CALM27_PAPER_SKELETON.md`](./CALM27_PAPER_SKELETON.md)（紧扣 **Causality + MAS + Ante-hoc XAI**，严格 6 页篇幅与 2 图预算）。
+- [ ] **4.2 撰写英文初稿并套用 CALM-27 Elsevier Procedia 官方模板（12-12 ~ 12-18）**
+  - 从官网下载最新 **CALM-27 Template**，标题/脚注写明 `The 4th International Workshop on Causality, Agents and Large Models (CALM-27)`，**严禁更改字体、行距与页边距**，全文字数与图表严格压进 **6 页**。
+  - **已证伪/禁踩口径红线（写稿前必核）**：
+    1. `CycDRAC` 一律表述为 **AV–骑行者冲突避撞减速度需求（Conflict Severity）**，不写“骑行者急刹强度”；
+    2. OOD 结论严禁写“碾压全知上界”，客观写**零样本安全保持 + 效率折中**（并如实列 `TO / Gridlock`）；
+    3. 推理期 `--no-shield` 仅写为**零特权环境审计**，Table 2 主消融一律使用**从头训练**权重；
+    4. 排空期交权碰撞审计（`drain_handed_over = 0`）写入 **Experimental Setup（评测无泄漏校验）**，不列为论文主结论；
+    5. 对比 `Occluded-IDM` 严禁跨 seed 混拼数据（`seed=0` vs `seed=2000` 必须同源对齐）。
+- [ ] **4.3 审稿视角自查、语言润色与导师过目（12-19 ~ 12-22）**
+  - 核对所有数据表格与磁盘 JSON 完全一致；检查每一条引用真实准确（无幻觉文献）；检查因果 DAG 与反事实案例是否扣紧 CALM-27 评审标准。
+- [ ] **4.4 EasyChair 完成终版提交（锁定 12-23 完成，预留 12-24 兜底）**
+  - 12-23 上传终版 PDF 并二次下载预览确认排版无乱码、无超页（≤ 6 页）。
