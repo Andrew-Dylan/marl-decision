@@ -1,5 +1,9 @@
 docs/archive/
+docs/figures/
 outputs/
 runs/
 logs/
-Track_1/map.xml
+.cache/
+.tmp.*
+curves_*/
+Track_1/
