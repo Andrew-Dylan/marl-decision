@@ -90,9 +90,10 @@
 
 ---
 
-## Part IV. Structured Experiment Tables (Stage 3 Contract — `s1000` Screening Synced)
+## Part IV. Structured Experiment Tables (Auto-Generated via `scripts/calm27_tables.py`)
 
-> **Reporting Contract**: Final camera-ready RL rows will report `mean ± std` across `3 seeds (0/1/2) × 100 episodes` (`libsumo`); the numbers below are **machine-verified single-seed Screening (`s1000`, `204.8k` steps, commit `616bf11`)** evaluated over `100 episodes` on unified held-out seeds (`seed=2000..2099` for Hard, `seed=0..99` for OOD) with `drain_handed_over_av_cyclist_total = 0` and `drain_handed_over_av_motor_total = 0` across all `616bf11` runs. `AVMotor = av_av + av_hdv` (`hdv_hdv` / `hdv_cyclist` reported in footnotes, never conflated with AV collisions). `CycDRAC` (`av_cyclist_max_drac_mps2`) measures **AV–cyclist conflict severity / required avoidance deceleration** (clipped at `20.0 m/s²`), reported as `mean / p50 / p95` with episode count `>=20`.
+> **Single Source of Truth**: Re-generate all Markdown/LaTeX tables and 8-gate checks directly from frozen JSONs via `python scripts/calm27_tables.py --format markdown` (or `--format latex`) — never transcribe numbers manually.  
+> **Reporting Contract**: Final camera-ready RL rows will report `mean ± std` across `3 seeds (0, 1, 1000) × 100 episodes` (`libsumo`); the snapshot below reflects `s1000` (`204.8k` steps, `616bf11`) on unified held-out seeds (`seed=2000..2099` for Hard, `seed=0..99` for OOD) with `drain_handed_over = 0/0`. `AVMotor = av_av + av_hdv`. `CycDRAC` (`av_cyclist_max_drac_mps2`) measures **AV–cyclist conflict severity / required avoidance deceleration** (clipped at `20.0 m/s²`), reported as `mean / p50 / p95` with episode count `>=20`.
 
 ### Table 1. Main Performance Comparison on UTBM Digital Twin (`utbm_hard_v2` & `utbm_medium_v2`, 100 ep)
 
