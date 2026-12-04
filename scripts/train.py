@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from marl_decision.algos import AlgoConfig, MAPPOTrainer
 from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
+from marl_decision.envs.vec_env import SubprocAVCyclistVecEnv
 from marl_decision.utils.config import load_config
 from marl_decision.utils.progress import ProgressBar
 from scripts.run_baseline import evaluate_baseline
@@ -215,6 +216,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument(
+        "--num-envs",
+        type=int,
+        default=1,
+        help="Number of parallel SUMO worker processes for rollout collection (>1 uses SubprocAVCyclistVecEnv).",
+    )
+    parser.add_argument(
+        "--eval-workers",
+        type=int,
+        default=None,
+        help="Number of parallel worker processes for periodic evaluation (defaults to --num-envs).",
+    )
+    parser.add_argument(
         "--log-lines",
         action="store_true",
         help="Print one log line per PPO update instead of a single-line progress bar.",
@@ -257,6 +270,10 @@ def train(argv: Sequence[str] | None = None) -> Path:
         algo_raw["device"] = str(args.device)
 
     algo_cfg = AlgoConfig.from_dict(algo_raw)
+    num_envs = max(1, int(args.num_envs))
+    eval_workers = (
+        max(1, int(args.eval_workers)) if args.eval_workers is not None else num_envs
+    )
     scenario_name = str(env_cfg.get("scenario", {}).get("name", "utbm"))
     default_run_dir = Path("outputs/runs") / f"{algo_cfg.algo}_{scenario_name}_s{args.seed}"
     run_dir = Path(args.run_dir) if args.run_dir is not None else default_run_dir
@@ -267,6 +284,8 @@ def train(argv: Sequence[str] | None = None) -> Path:
         "algo_config_path": str(args.algo_config),
         "seed": int(args.seed),
         "backend": str(args.backend),
+        "num_envs": num_envs,
+        "eval_workers": eval_workers,
         "resume": args.resume,
         "init_weights": args.init_weights,
         "env": env_cfg,
@@ -285,23 +304,46 @@ def train(argv: Sequence[str] | None = None) -> Path:
     except Exception:
         writer = None
 
-    env = AVCyclistParallelEnv(
-        env_cfg,
-        backend=args.backend,
-        control_mode="rl",
-        gui=False,
-    )
-    trainer = MAPPOTrainer(
-        obs_dim=env.obs_builder.obs_dim,
-        state_dim=env.obs_builder.state_dim,
-        num_actions=env.num_actions,
-        agent_ids=env.possible_agents,
-        algo_cfg=algo_cfg,
-        ego_dim=env.obs_builder.ego_dim,
-        max_cyclists=env.obs_config.max_cyclists,
-        max_vehicles=env.obs_config.max_vehicles,
-        seed=int(args.seed),
-    )
+    env: AVCyclistParallelEnv | SubprocAVCyclistVecEnv
+    if num_envs > 1:
+        env = SubprocAVCyclistVecEnv(
+            env_cfg,
+            num_envs=num_envs,
+            backend=args.backend,
+            use_belief=algo_cfg.use_belief,
+            belief_dim=algo_cfg.belief_dim,
+            cost_ttc_weight=algo_cfg.cost_ttc_weight,
+            cost_ttc_threshold=algo_cfg.cost_ttc_threshold,
+        )
+        trainer = MAPPOTrainer(
+            obs_dim=env.obs_dim,
+            state_dim=env.state_dim,
+            num_actions=env.num_actions,
+            agent_ids=env.possible_agents,
+            algo_cfg=algo_cfg,
+            ego_dim=env.ego_dim,
+            max_cyclists=env.max_cyclists,
+            max_vehicles=env.max_vehicles,
+            seed=int(args.seed),
+        )
+    else:
+        env = AVCyclistParallelEnv(
+            env_cfg,
+            backend=args.backend,
+            control_mode="rl",
+            gui=False,
+        )
+        trainer = MAPPOTrainer(
+            obs_dim=env.obs_builder.obs_dim,
+            state_dim=env.obs_builder.state_dim,
+            num_actions=env.num_actions,
+            agent_ids=env.possible_agents,
+            algo_cfg=algo_cfg,
+            ego_dim=env.obs_builder.ego_dim,
+            max_cyclists=env.obs_config.max_cyclists,
+            max_vehicles=env.obs_config.max_vehicles,
+            seed=int(args.seed),
+        )
 
     latest_ckpt = run_dir / "latest.pt"
     best_ckpt = run_dir / "best_model.pt"
@@ -344,7 +386,7 @@ def train(argv: Sequence[str] | None = None) -> Path:
             stats = trainer.update(buf)
             upd_s = time.perf_counter() - t_upd
 
-            fps = float(algo_cfg.rollout_steps) / max(roll_s, 1e-6)
+            fps = float(max(buf.ptr, 1)) / max(roll_s, 1e-6)
             log_row: dict[str, Any] = {
                 "update": trainer.update_count,
                 "env_steps": trainer.total_env_steps,
@@ -422,9 +464,12 @@ def train(argv: Sequence[str] | None = None) -> Path:
                 )
             ):
                 trainer.save_checkpoint(latest_ckpt, extra={"metrics": log_row})
-                # Close training env cleanly before running libsumo checkpoint eval (single-process singleton)
-                env.close()
-                trainer.reset_rollout_cursor()
+                # Close single-process training env before single-process libsumo eval
+                # (avoid process-level libsumo singleton collision; subprocess workers stay isolated).
+                close_for_eval = num_envs == 1 and eval_workers <= 1
+                if close_for_eval:
+                    env.close()
+                    trainer.reset_rollout_cursor()
                 eval_seed = (
                     int(algo_cfg.eval_seed)
                     if algo_cfg.eval_seed is not None
@@ -439,6 +484,7 @@ def train(argv: Sequence[str] | None = None) -> Path:
                     drain_cyclists=True,
                     checkpoint_path=latest_ckpt,
                     verbose=False,
+                    num_workers=eval_workers,
                 )
                 log_row["eval"] = eval_summary
                 feasible, infeasible_reasons = check_eval_hard_constraints(eval_summary)
@@ -504,7 +550,7 @@ def train(argv: Sequence[str] | None = None) -> Path:
                         float(eval_summary["shield_intervention_rate_pct"]["mean"] or 0.0),
                         trainer.total_env_steps,
                     )
-                if trainer.total_env_steps < algo_cfg.total_timesteps:
+                if close_for_eval and trainer.total_env_steps < algo_cfg.total_timesteps:
                     env = AVCyclistParallelEnv(
                         env_cfg,
                         backend=args.backend,

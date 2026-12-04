@@ -18,7 +18,7 @@ pip install --no-deps --no-build-isolation -e .
 
 ## Quickstart
 ```bash
-# 1. Run full unit test suite (92 tests, including protocol & RewardConfig immutability guards)
+# 1. Run full unit test suite (97 tests, including protocol, RewardConfig immutability & vec-env guards)
 python -m unittest discover -s tests
 
 # 2. Evaluate a frozen checkpoint (100 ep held-out Hard or zero-shot OOD)
@@ -35,8 +35,36 @@ python scripts/calm27_tables.py --format latex --output outputs/calm27_tables.te
 bash scripts/run_calm27_3seed_confirm.sh
 ```
 
+## Multi-Process Parallel Training & Evaluation (`SubprocAVCyclistVecEnv`)
+Each worker process runs an isolated `spawn` `libsumo` instance (`--num-envs 1` / `--num-workers 1` remains the default single-process path):
+
+```bash
+conda activate sumo
+
+# 多进程训练（推荐本机用 --num-envs 8 --eval-workers 8 --device cuda --threads 1）
+python -u scripts/train.py \
+  --env-config configs/env/utbm_hard_v2.yaml \
+  --algo-config configs/algo/mappo_belief_shield.yaml \
+  --backend libsumo \
+  --num-envs 8 \
+  --eval-workers 8 \
+  --device cuda \
+  --threads 1 \
+  --seed 0
+
+# 多进程 100 局评估
+python scripts/run_baseline.py \
+  --env-config configs/env/utbm_hard_v2.yaml \
+  --policy checkpoint \
+  --checkpoint outputs/runs/mappo_utbm_hard_v2_s0/best_model.pt \
+  --backend libsumo \
+  --episodes 100 \
+  --seed 2000 \
+  --num-workers 8
+```
+
 ## Key Layout
-- `src/marl_decision/envs/` — `AVCyclistParallelEnv`, `observation.py` (92d/228d, 2D OBB-TTC), `visibility.py` (5-ray LOS, 18d polar grid), `reward.py`, `route_generator.py` (`sidepath_aware`), `static_row.py`, `metrics.py`.
+- `src/marl_decision/envs/` — `AVCyclistParallelEnv`, `vec_env.py` (`SubprocAVCyclistVecEnv`), `observation.py` (92d/228d, 2D OBB-TTC), `visibility.py` (5-ray LOS, 18d polar grid), `reward.py`, `route_generator.py` (`sidepath_aware`), `static_row.py`, `metrics.py`.
 - `src/marl_decision/algos/` — `mappo.py`, `ppo.py`, `belief.py` (M3), `shield.py` (M4 closed-loop Region-Mondrian conformal shield).
 - `src/marl_decision/protocol.py` — Typed `--split {screening,confirm}` guards & `check_stage3_gates()`.
 - `configs/env/` & `configs/algo/` — Frozen YAML presets (all routine tuning goes through YAML only).

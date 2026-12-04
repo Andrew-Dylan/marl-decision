@@ -106,6 +106,82 @@ class RolloutBuffer:
     def reset(self) -> None:
         self.ptr = 0
 
+    def set_size(self, size: int) -> None:
+        """Set active buffer length after random-access ``set_at()`` writes."""
+        n = int(size)
+        if not (0 <= n <= self.rollout_steps):
+            raise ValueError(f"Buffer size {n} out of range [0, {self.rollout_steps}].")
+        self.ptr = n
+
+    def set_at(
+        self,
+        index: int,
+        *,
+        obs: np.ndarray,
+        next_obs: np.ndarray,
+        global_state: np.ndarray,
+        next_global_state: np.ndarray,
+        actions: np.ndarray,
+        logprobs: np.ndarray,
+        rewards: np.ndarray,
+        costs: np.ndarray,
+        reward_values: np.ndarray,
+        cost_values: np.ndarray,
+        terminated: np.ndarray,
+        truncated: np.ndarray,
+        pre_step_active: np.ndarray,
+        trunc_bootstrap_values: np.ndarray,
+        env_action_mask: np.ndarray,
+        shield_mask: np.ndarray,
+        effective_mask: np.ndarray,
+        shield_intervened: np.ndarray,
+        rnn_states: np.ndarray,
+        episode_id: int,
+        step_id: int,
+        belief_targets: np.ndarray | None = None,
+        belief_preds: np.ndarray | None = None,
+        trunc_cost_bootstrap_values: np.ndarray | None = None,
+        raw_actions: np.ndarray | None = None,
+    ) -> None:
+        """Write one transition directly at slot ``index`` (used by vectorized rollouts)."""
+        t = int(index)
+        if not (0 <= t < self.rollout_steps):
+            raise IndexError(f"Buffer slot {t} out of range [0, {self.rollout_steps}).")
+        self.obs[t] = obs
+        self.next_obs[t] = next_obs
+        self.global_states[t] = global_state
+        self.next_global_states[t] = next_global_state
+        self.actions[t] = actions
+        self.raw_actions[t] = actions if raw_actions is None else raw_actions
+        self.logprobs[t] = logprobs
+        self.rewards[t] = rewards
+        self.costs[t] = costs
+        self.reward_values[t] = reward_values
+        self.cost_values[t] = cost_values
+        self.terminated[t] = terminated
+        self.truncated[t] = truncated
+        self.pre_step_active[t] = pre_step_active
+        self.trunc_bootstrap_values[t] = trunc_bootstrap_values
+        if trunc_cost_bootstrap_values is not None:
+            self.trunc_cost_bootstrap_values[t] = trunc_cost_bootstrap_values
+        else:
+            self.trunc_cost_bootstrap_values[t].fill(0.0)
+        self.env_action_mask[t] = env_action_mask
+        self.shield_mask[t] = shield_mask
+        self.effective_mask[t] = effective_mask
+        self.shield_intervened[t] = shield_intervened
+        self.rnn_states[t] = rnn_states
+        if belief_targets is not None:
+            self.belief_targets[t] = belief_targets
+        else:
+            self.belief_targets[t].fill(0.0)
+        if belief_preds is not None:
+            self.belief_preds[t] = belief_preds
+        else:
+            self.belief_preds[t].fill(0.0)
+        self.episode_ids[t] = int(episode_id)
+        self.step_ids[t] = int(step_id)
+
     def add(
         self,
         *,
@@ -137,35 +213,34 @@ class RolloutBuffer:
     ) -> None:
         if self.ptr >= self.rollout_steps:
             raise IndexError(f"RolloutBuffer is full ({self.rollout_steps} steps).")
-        t = self.ptr
-        self.obs[t] = obs
-        self.next_obs[t] = next_obs
-        self.global_states[t] = global_state
-        self.next_global_states[t] = next_global_state
-        self.actions[t] = actions
-        self.raw_actions[t] = actions if raw_actions is None else raw_actions
-        self.logprobs[t] = logprobs
-        self.rewards[t] = rewards
-        self.costs[t] = costs
-        self.reward_values[t] = reward_values
-        self.cost_values[t] = cost_values
-        self.terminated[t] = terminated
-        self.truncated[t] = truncated
-        self.pre_step_active[t] = pre_step_active
-        self.trunc_bootstrap_values[t] = trunc_bootstrap_values
-        if trunc_cost_bootstrap_values is not None:
-            self.trunc_cost_bootstrap_values[t] = trunc_cost_bootstrap_values
-        self.env_action_mask[t] = env_action_mask
-        self.shield_mask[t] = shield_mask
-        self.effective_mask[t] = effective_mask
-        self.shield_intervened[t] = shield_intervened
-        self.rnn_states[t] = rnn_states
-        if belief_targets is not None:
-            self.belief_targets[t] = belief_targets
-        if belief_preds is not None:
-            self.belief_preds[t] = belief_preds
-        self.episode_ids[t] = int(episode_id)
-        self.step_ids[t] = int(step_id)
+        self.set_at(
+            self.ptr,
+            obs=obs,
+            next_obs=next_obs,
+            global_state=global_state,
+            next_global_state=next_global_state,
+            actions=actions,
+            logprobs=logprobs,
+            rewards=rewards,
+            costs=costs,
+            reward_values=reward_values,
+            cost_values=cost_values,
+            terminated=terminated,
+            truncated=truncated,
+            pre_step_active=pre_step_active,
+            trunc_bootstrap_values=trunc_bootstrap_values,
+            env_action_mask=env_action_mask,
+            shield_mask=shield_mask,
+            effective_mask=effective_mask,
+            shield_intervened=shield_intervened,
+            rnn_states=rnn_states,
+            episode_id=episode_id,
+            step_id=step_id,
+            belief_targets=belief_targets,
+            belief_preds=belief_preds,
+            trunc_cost_bootstrap_values=trunc_cost_bootstrap_values,
+            raw_actions=raw_actions,
+        )
         self.ptr += 1
 
     def compute_returns_and_advantages(
@@ -175,6 +250,8 @@ class RolloutBuffer:
         gamma: float = 0.99,
         gae_lambda: float = 0.95,
         last_cost_bootstrap_values: np.ndarray | None = None,
+        segment_bootstrap_values: Mapping[int, np.ndarray] | None = None,
+        segment_cost_bootstrap_values: Mapping[int, np.ndarray] | None = None,
     ) -> None:
         """Compute active-masked GAE with exact terminated (0) vs truncated (bootstrap) handling."""
         t_len = self.ptr
@@ -203,6 +280,18 @@ class RolloutBuffer:
                 elif self.truncated[t, ag]:
                     next_vr = float(self.trunc_bootstrap_values[t, ag])
                     next_vc = float(self.trunc_cost_bootstrap_values[t, ag])
+                    next_gae_r = 0.0
+                    next_gae_c = 0.0
+                elif segment_bootstrap_values is not None and t in segment_bootstrap_values:
+                    next_vr = float(segment_bootstrap_values[t][ag])
+                    next_vc = (
+                        float(segment_cost_bootstrap_values[t][ag])
+                        if (
+                            segment_cost_bootstrap_values is not None
+                            and t in segment_cost_bootstrap_values
+                        )
+                        else 0.0
+                    )
                     next_gae_r = 0.0
                     next_gae_c = 0.0
                 elif (

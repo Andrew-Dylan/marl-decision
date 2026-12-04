@@ -195,9 +195,13 @@ class PreSamplingShield:
             if 0 <= a < self.num_actions:
                 mask_row[a] = False
 
-    def reset_hysteresis(self) -> None:
+    def reset_hysteresis(self, agent_ids: Sequence[str] | None = None) -> None:
         """Clear per-agent longitudinal mask hysteresis state at episode boundaries."""
-        self._hyst_state.clear()
+        if agent_ids is None:
+            self._hyst_state.clear()
+        else:
+            for aid in agent_ids:
+                self._hyst_state.pop(str(aid), None)
 
     def _longitudinal_tier(self, mask_row: np.ndarray) -> int:
         if self.num_actions <= self.ACT_YIELD_STOP:
@@ -386,12 +390,6 @@ class PreSamplingShield:
                 vy_c = ego_speed + c_dvlong
                 c_dist = math.hypot(c_long, c_lat)
                 c_spd = math.hypot(vx_c, vy_c)
-                if near_junc and c_long > -0.8 and c_dist <= 24.0 and abs(c_lat) <= 14.0:
-                    has_junc_foe = True
-                    has_cyc_junc_foe = True
-                    if c_dist <= 14.0:
-                        has_tight_foe = True
-                        has_cyc_tight_foe = True
 
                 cyc_vs = VehicleState(
                     "cyc",
@@ -416,6 +414,27 @@ class PreSamplingShield:
                 )
                 if c_long > -0.8:
                     ttc_c = min(ttc_cyc, ttc_c)
+                cyc_lat_closing = (c_lat * c_dvlat) < -0.20
+                ego_turning_toward_cyc = (turn_r and c_lat <= 0.5) or (turn_l and c_lat >= -0.5)
+                cyc_conflict_relevant = (
+                    abs(c_lat) <= 3.0
+                    or cyc_lat_closing
+                    or ego_turning_toward_cyc
+                    or ttc_c < 4.0
+                    or ttc_s < 3.5
+                )
+                if (
+                    near_junc
+                    and c_long > -0.8
+                    and c_dist <= 24.0
+                    and abs(c_lat) <= 14.0
+                    and cyc_conflict_relevant
+                ):
+                    has_junc_foe = True
+                    has_cyc_junc_foe = True
+                    if c_dist <= 14.0:
+                        has_tight_foe = True
+                        has_cyc_tight_foe = True
                 in_front_cone = c_long > -0.8 and abs(c_lat) < 2.4
                 standstill_blocked = (in_front_cone and d_obb < 2.8) or (
                     c_long > -0.8 and d_obb < 1.4
@@ -448,7 +467,13 @@ class PreSamplingShield:
                     and (
                         ttc_c < 3.6
                         or ttc_s < 3.2
-                        or (dist_junc <= 16.0 and c_dist <= 22.0 and c_spd > 0.5 and abs(c_lat) <= 8.0)
+                        or (
+                            dist_junc <= 16.0
+                            and c_dist <= 22.0
+                            and c_spd > 0.5
+                            and abs(c_lat) <= 8.0
+                            and cyc_conflict_relevant
+                        )
                     )
                 ):
                     d_stop_cyc = max(0.0, dist_junc - 1.5)

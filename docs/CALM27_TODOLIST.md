@@ -17,7 +17,8 @@
 
 > 严格保持 **`100 upd` (`204.8k` steps)** 训练口径不变；**明确砍掉 `utbm_medium_v2`** 以守住 6 页版面；仅对 3 组核心模型补跑 `seed=0, 1`（共 6 run），与 `s1000` 合并由 `scripts/calm27_tables.py` 自动计算 3-seed `mean ± std`。
 
-- [ ] **3.1 Colab 运行 6 × `100 upd` 确认任务（`scripts/run_calm27_3seed_confirm.sh`）**
+- [ ] **3.1 Colab / 本机运行 6 × `100 upd` 确认任务（`scripts/run_calm27_3seed_confirm.sh`）**
+  - 本机可直接运行：`DRIVE_ROOT=outputs/runs/calm27_3seed_confirm DEVICE=cuda bash scripts/run_calm27_3seed_confirm.sh`
   1. `Ours`（`mappo_belief_shield.yaml`，`seed=0, 1`）+ Hard (`s=2000`, 100 ep) & OOD (`s=0`, 100 ep)
   2. `MAPPO-EntityAttn-GRU`（`mappo_entity_gru.yaml`，`seed=0, 1`）+ Hard & OOD
   3. `w/o Shield`（`mappo_wo_shield.yaml`, `lagrangian_lr=0.5`, `seed=0, 1`）+ Hard & OOD
@@ -35,6 +36,20 @@
 - [ ] **4.2 撰写英文初稿并套用 CALM-27 Elsevier *Procedia* 官方模板（12-12 ~ 12-18）**。
 - [ ] **4.3 审稿视角体检、语言润色与导师过目（12-19 ~ 12-22）**：核验所有数字与 `calm27_tables.py` 输出一致、全部参考文献真实无幻觉。
 - [ ] **4.4 EasyChair 提交终版 PDF（锁定 12-23 完成，12-24 兜底）**：下载预览确认 ≤ 6 页且矢量图无乱码。
+
+---
+
+## 阶段 ④：Post-CALM-27 高性价比迭代路线（投稿后单开分支，不改动 CALM-27 冻结口径）
+
+> 目标：在保持 `0%` 碰撞与低 `CycDRAC` 的前提下，让通行效率和平顺性全面追平并超越 IDM（适用于大论文 / 顶刊下一版，**严禁混入 CALM-27 冻结表格**）。
+
+- [ ] **5.1 采样与评估并行提速（5–10×）**：实现多进程 `SubprocVecEnv`（`--num-envs`，每 worker 独立 `libsumo`）及评估多进程（`--num-workers`），保持 `--num-envs 1` 默认完全向后兼容。
+- [ ] **5.2 修复已定位的底层超时瓶颈（非策略因素）**：
+  1. 修复 `src/marl_decision/envs/av_cyclist_env.py`（L722–750）`motorized_row_guard` 路口框内车与框外静止车（`foe_speed=0, foe_dist<=6m`）双向死锁；
+  2. 评估恢复战略变道（`av_lane_change_mode=1621`）解决 4 路口 OOD 错车道卡死（20 局内存验证：OOD `AVPass 77.3%→95.9%`、`TO 70.0%→20.0%`、`CycC=0%`）；
+  3. 收紧 `src/marl_decision/algos/shield.py`（L451）Layer 1a 可视骑行者停止线包络的方向判定，避免对背向驶离骑行者无谓刹停。
+- [ ] **5.3 第一步（最快见效，替代从零硬训 160 万步）**：用现成的 `scripts/bc_warmstart.py` 做 `Oracle-IDM` 行为克隆预热（严格避开保留测试种子），再接 `20万~40万步` RL 微调。
+- [ ] **5.4 第二步（突破效率天花板，全面超越 IDM）**：升级为**连续 / 残差 IDM 动作空间** + **连续速度上限护盾（CBF / ACI 替代硬封死离散动作）** + **V2V 盲区信念协同**。
 
 ---
 

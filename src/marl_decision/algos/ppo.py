@@ -624,6 +624,24 @@ class MAPPOTrainer:
             i: [] for i in range(self.num_agents)
         }
 
+        # Persistent vectorized rollout cursor (allocated lazily when num_envs > 1)
+        self._vec_num_envs: int = 0
+        self._vec_obs: np.ndarray | None = None
+        self._vec_g_states: np.ndarray | None = None
+        self._vec_env_masks: np.ndarray | None = None
+        self._vec_active: np.ndarray | None = None
+        self._vec_belief_targets: np.ndarray | None = None
+        self._vec_rnn: np.ndarray | None = None
+        self._vec_episode_ids: list[int] = []
+        self._vec_step_in_ep: list[int] = []
+        self._vec_ep_returns: list[dict[str, float]] = []
+        self._vec_ep_cost_sum: list[float] = []
+        self._vec_ep_coll_cost_sum: list[float] = []
+        self._vec_ep_seen_avs: list[set[str]] = []
+        self._vec_ep_active_agent_steps: list[int] = []
+        self._vec_ep_belief_preds: list[dict[int, list[np.ndarray]]] = []
+        self._vec_ep_belief_targets: list[dict[int, list[np.ndarray]]] = []
+
         self.total_env_steps: int = 0
         self.total_agent_steps: int = 0
         self.update_count: int = 0
@@ -652,6 +670,28 @@ class MAPPOTrainer:
                 )
         self._clear_belief_episode_buffers()
 
+    def _flush_vec_belief_episode(self, env_idx: int) -> None:
+        """Record one completed worker's belief trajectory for Mondrian calibration."""
+        preds_map = self._vec_ep_belief_preds[env_idx]
+        targs_map = self._vec_ep_belief_targets[env_idx]
+        if self.shield.enabled and (not self.shield.static_calib):
+            ep_preds_list: list[np.ndarray] = []
+            ep_targs_list: list[np.ndarray] = []
+            for i in range(self.num_agents):
+                preds = preds_map.get(i)
+                targs = targs_map.get(i)
+                if preds and targs:
+                    ep_preds_list.append(np.stack(preds, axis=0))
+                    ep_targs_list.append(np.stack(targs, axis=0))
+            if ep_preds_list and ep_targs_list:
+                self.shield.record_episode(
+                    np.concatenate(ep_preds_list, axis=0),
+                    np.concatenate(ep_targs_list, axis=0),
+                )
+        for i in range(self.num_agents):
+            preds_map[i].clear()
+            targs_map[i].clear()
+
     def reset_rollout_cursor(self) -> None:
         """Reset cached rollout cursor (call before recreating a fresh train env)."""
         self._cur_obs = None
@@ -666,6 +706,360 @@ class MAPPOTrainer:
         self._rollout_ep_costs = []
         self._rollout_ep_coll_costs = []
         self._clear_belief_episode_buffers()
+
+        self._vec_num_envs = 0
+        self._vec_obs = None
+        self._vec_g_states = None
+        self._vec_env_masks = None
+        self._vec_active = None
+        self._vec_belief_targets = None
+        self._vec_rnn = None
+        self._vec_episode_ids = []
+        self._vec_step_in_ep = []
+        self._vec_ep_returns = []
+        self._vec_ep_cost_sum = []
+        self._vec_ep_coll_cost_sum = []
+        self._vec_ep_seen_avs = []
+        self._vec_ep_active_agent_steps = []
+        self._vec_ep_belief_preds = []
+        self._vec_ep_belief_targets = []
+        self.shield.reset_hysteresis()
+
+    def _init_vec_cursors(self, vec_env: Any) -> None:
+        num_envs = int(vec_env.num_envs)
+        self.shield.reset_hysteresis()
+        init_seeds = [int(self.rng.integers(0, 2**31 - 1)) for _ in range(num_envs)]
+        obs, g_states, env_masks, actives, belief_targets = vec_env.reset(init_seeds)
+        self._vec_num_envs = num_envs
+        self._vec_obs = obs
+        self._vec_g_states = g_states
+        self._vec_env_masks = env_masks
+        self._vec_active = actives
+        self._vec_belief_targets = belief_targets
+        self._vec_rnn = np.zeros(
+            (num_envs, self.num_agents, self.config.rnn_hidden_dim), dtype=np.float32
+        )
+        self._vec_episode_ids = []
+        for _ in range(num_envs):
+            self._episode_id += 1
+            self._vec_episode_ids.append(self._episode_id)
+        self._vec_step_in_ep = [0 for _ in range(num_envs)]
+        self._vec_ep_returns = [{aid: 0.0 for aid in self.agent_ids} for _ in range(num_envs)]
+        self._vec_ep_cost_sum = [0.0 for _ in range(num_envs)]
+        self._vec_ep_coll_cost_sum = [0.0 for _ in range(num_envs)]
+        self._vec_ep_seen_avs = [set() for _ in range(num_envs)]
+        self._vec_ep_active_agent_steps = [0 for _ in range(num_envs)]
+        self._vec_ep_belief_preds = [
+            {i: [] for i in range(self.num_agents)} for _ in range(num_envs)
+        ]
+        self._vec_ep_belief_targets = [
+            {i: [] for i in range(self.num_agents)} for _ in range(num_envs)
+        ]
+
+    def collect_rollout_vec(self, vec_env: Any) -> RolloutBuffer:
+        """Collect synchronous transitions across ``vec_env.num_envs`` parallel SUMO workers."""
+        self.policy.eval()
+        num_envs = int(vec_env.num_envs)
+        steps_per_env = max(1, (int(self.config.rollout_steps) + num_envs - 1) // num_envs)
+        total_slots = steps_per_env * num_envs
+        if self.buffer.rollout_steps < total_slots:
+            self.buffer = RolloutBuffer(
+                rollout_steps=total_slots,
+                num_agents=self.num_agents,
+                obs_dim=self.obs_dim,
+                state_dim=self.state_dim,
+                num_actions=self.num_actions,
+                rnn_hidden_dim=self.config.rnn_hidden_dim,
+                belief_dim=self.config.belief_dim,
+            )
+        self.buffer.reset()
+        self._rollout_ep_costs = []
+        self._rollout_ep_coll_costs = []
+
+        self.shield.max_speed = float(getattr(vec_env, "max_speed", self.shield.max_speed))
+        self.shield.perception_range = float(
+            getattr(vec_env, "perception_range", self.shield.perception_range)
+        )
+        self.shield.ttc_horizon = float(getattr(vec_env, "ttc_horizon", self.shield.ttc_horizon))
+
+        if self._vec_obs is None or self._vec_num_envs != num_envs:
+            self._init_vec_cursors(vec_env)
+
+        flat_agent_ids = [f"e{e}:{aid}" for e in range(num_envs) for aid in self.agent_ids]
+        env_agent_id_groups = [
+            [f"e{e}:{aid}" for aid in self.agent_ids] for e in range(num_envs)
+        ]
+        n_ag = self.num_agents
+        batch_n = num_envs * n_ag
+        last_ep_done = np.zeros((num_envs,), dtype=bool)
+
+        for step_t in range(steps_per_env):
+            assert self._vec_obs is not None
+            assert self._vec_g_states is not None
+            assert self._vec_env_masks is not None
+            assert self._vec_active is not None
+            assert self._vec_belief_targets is not None
+            assert self._vec_rnn is not None
+
+            obs_e = self._vec_obs
+            gs_e = self._vec_g_states
+            env_mask_e = self._vec_env_masks
+            was_active_e = self._vec_active
+            bel_targ_e = self._vec_belief_targets
+            rnn_in_e = self._vec_rnn.copy()
+
+            obs_flat = obs_e.reshape(batch_n, self.obs_dim)
+            env_mask_flat = env_mask_e.reshape(batch_n, self.num_actions)
+            was_active_flat = was_active_e.reshape(batch_n)
+            rnn_flat = rnn_in_e.reshape(batch_n, self.config.rnn_hidden_dim)
+            gs_flat = np.repeat(gs_e, n_ag, axis=0)
+
+            obs_t = torch.as_tensor(obs_flat, dtype=torch.float32, device=self.device)
+            gs_t = torch.as_tensor(gs_flat, dtype=torch.float32, device=self.device)
+            rnn_t = torch.as_tensor(rnn_flat, dtype=torch.float32, device=self.device)
+            env_mask_t = torch.as_tensor(env_mask_flat, dtype=torch.bool, device=self.device)
+
+            with torch.no_grad():
+                feat_t, next_rnn_t, b_logits_t, _ = self.policy.encode_actor_step(obs_t, rnn_t)
+                belief_probs_flat = (
+                    torch.sigmoid(b_logits_t).cpu().numpy()
+                    if b_logits_t is not None
+                    else np.zeros((batch_n, self.config.belief_dim), dtype=np.float32)
+                )
+                shield_mask_flat = self.shield.get_shield_mask(
+                    obs_flat,
+                    env_mask_flat,
+                    belief_probs=belief_probs_flat if b_logits_t is not None else None,
+                    active_mask=was_active_flat,
+                    agent_ids=flat_agent_ids,
+                )
+                shield_mask_t = torch.as_tensor(
+                    shield_mask_flat, dtype=torch.bool, device=self.device
+                )
+                logits_t, raw_argmax_t, eff_mask_t, _ = self.policy.logits_from_features(
+                    feat_t,
+                    b_logits_t,
+                    env_mask=env_mask_t,
+                    shield_mask=shield_mask_t if self.shield.enabled else None,
+                )
+                dist = Categorical(logits=logits_t)
+                acts_t = dist.sample()
+                logp_t = dist.log_prob(acts_t)
+                critic_gs = gs_t if self.config.centralized_critic else None
+                val_t = self.policy.forward_value(obs_t, critic_gs)
+                if self.config.use_lagrangian:
+                    cost_val_t = self.policy.forward_cost_value(obs_t, critic_gs)
+                else:
+                    cost_val_t = torch.zeros((batch_n,), dtype=torch.float32, device=self.device)
+                intervened_t = (
+                    ~shield_mask_t.gather(-1, raw_argmax_t.unsqueeze(-1)).squeeze(-1)
+                    if self.shield.enabled
+                    else torch.zeros_like(acts_t, dtype=torch.bool)
+                )
+
+            acts_e = acts_t.cpu().numpy().reshape(num_envs, n_ag)
+            raw_acts_e = raw_argmax_t.cpu().numpy().reshape(num_envs, n_ag)
+            logp_e = logp_t.cpu().numpy().reshape(num_envs, n_ag)
+            val_e = val_t.cpu().numpy().reshape(num_envs, n_ag)
+            cost_val_e = cost_val_t.cpu().numpy().reshape(num_envs, n_ag)
+            next_rnn_e = next_rnn_t.cpu().numpy().reshape(
+                num_envs, n_ag, self.config.rnn_hidden_dim
+            )
+            shield_mask_e = shield_mask_flat.reshape(num_envs, n_ag, self.num_actions)
+            eff_mask_e = eff_mask_t.cpu().numpy().reshape(num_envs, n_ag, self.num_actions)
+            intervened_e = (
+                intervened_t.cpu().numpy().reshape(num_envs, n_ag) & was_active_e
+            )
+            belief_probs_e = belief_probs_flat.reshape(num_envs, n_ag, self.config.belief_dim)
+
+            next_reset_seeds = [int(self.rng.integers(0, 2**31 - 1)) for _ in range(num_envs)]
+            step_out = vec_env.step(acts_e, next_reset_seeds)
+
+            next_obs_e = step_out["next_obs"]
+            next_gs_e = step_out["next_global_states"]
+            rew_e = step_out["rewards"]
+            raw_cost_e = step_out["costs"]
+            cost_e = np.where(was_active_e, raw_cost_e, 0.0).astype(np.float32)
+            collided_e = step_out["collided"] & was_active_e
+            term_e = step_out["terminated"]
+            trunc_e = step_out["truncated"]
+            post_active_e = step_out["post_active"]
+            ep_done_e = step_out["ep_done"]
+            ep_metrics_list = step_out["episode_metrics"]
+            last_ep_done = ep_done_e
+
+            trunc_boot_e = np.zeros((num_envs, n_ag), dtype=np.float32)
+            trunc_cost_boot_e = np.zeros((num_envs, n_ag), dtype=np.float32)
+            trunc_mask_e = trunc_e & was_active_e
+            if np.any(trunc_mask_e):
+                with torch.no_grad():
+                    n_obs_t = torch.as_tensor(
+                        next_obs_e.reshape(batch_n, self.obs_dim),
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
+                    n_gs_t = torch.as_tensor(
+                        np.repeat(next_gs_e, n_ag, axis=0),
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
+                    n_critic_gs = n_gs_t if self.config.centralized_critic else None
+                    boot_v = self.policy.forward_value(n_obs_t, n_critic_gs).cpu().numpy().reshape(
+                        num_envs, n_ag
+                    )
+                    trunc_boot_e = np.where(trunc_mask_e, boot_v, 0.0).astype(np.float32)
+                    if self.config.use_lagrangian:
+                        boot_cv = (
+                            self.policy.forward_cost_value(n_obs_t, n_critic_gs)
+                            .cpu()
+                            .numpy()
+                            .reshape(num_envs, n_ag)
+                        )
+                        trunc_cost_boot_e = np.where(trunc_mask_e, boot_cv, 0.0).astype(np.float32)
+
+            for e in range(num_envs):
+                slot_idx = e * steps_per_env + step_t
+                self.buffer.set_at(
+                    slot_idx,
+                    obs=obs_e[e],
+                    next_obs=next_obs_e[e],
+                    global_state=gs_e[e],
+                    next_global_state=next_gs_e[e],
+                    actions=acts_e[e],
+                    raw_actions=raw_acts_e[e],
+                    logprobs=logp_e[e],
+                    rewards=rew_e[e],
+                    costs=cost_e[e],
+                    reward_values=val_e[e],
+                    cost_values=cost_val_e[e],
+                    terminated=term_e[e],
+                    truncated=trunc_e[e],
+                    pre_step_active=was_active_e[e],
+                    trunc_bootstrap_values=trunc_boot_e[e],
+                    trunc_cost_bootstrap_values=trunc_cost_boot_e[e],
+                    env_action_mask=env_mask_e[e],
+                    shield_mask=shield_mask_e[e],
+                    effective_mask=eff_mask_e[e],
+                    shield_intervened=intervened_e[e],
+                    rnn_states=rnn_in_e[e],
+                    episode_id=self._vec_episode_ids[e],
+                    step_id=self._vec_step_in_ep[e],
+                    belief_targets=bel_targ_e[e],
+                    belief_preds=belief_probs_e[e],
+                )
+
+                for i, aid in enumerate(self.agent_ids):
+                    if was_active_e[e, i]:
+                        self._vec_ep_returns[e][aid] = (
+                            self._vec_ep_returns[e].get(aid, 0.0) + float(rew_e[e, i])
+                        )
+                        self._vec_ep_cost_sum[e] += float(cost_e[e, i])
+                        if bool(collided_e[e, i]):
+                            self._vec_ep_coll_cost_sum[e] += 1.0
+                        self._vec_ep_seen_avs[e].add(aid)
+                        self._vec_ep_active_agent_steps[e] += 1
+                        if self.config.use_belief:
+                            self._vec_ep_belief_preds[e][i].append(belief_probs_e[e, i].copy())
+                            self._vec_ep_belief_targets[e][i].append(bel_targ_e[e, i].copy())
+
+                self.total_env_steps += 1
+                self.total_agent_steps += int(np.sum(was_active_e[e]))
+                self._vec_step_in_ep[e] += 1
+
+                if bool(ep_done_e[e]):
+                    self._flush_vec_belief_episode(e)
+                    self.shield.reset_hysteresis(env_agent_id_groups[e])
+                    ep_m = dict(ep_metrics_list[e]) if ep_metrics_list[e] is not None else {}
+                    n_seen_avs = max(len(self._vec_ep_seen_avs[e]), 1)
+                    ep_cost = float(self._vec_ep_cost_sum[e]) / float(n_seen_avs)
+                    ep_coll_cost = float(self._vec_ep_coll_cost_sum[e]) / float(n_seen_avs)
+                    ep_m["episode_id"] = self._vec_episode_ids[e]
+                    ep_m["mean_av_return"] = float(
+                        np.mean(list(self._vec_ep_returns[e].values()))
+                    )
+                    ep_m["mean_step_cost"] = self._vec_ep_cost_sum[e] / max(
+                        self._vec_ep_active_agent_steps[e], 1
+                    )
+                    ep_m["episode_cost"] = ep_cost
+                    ep_m["episode_coll_cost"] = ep_coll_cost
+                    ep_m["episode_total_cost"] = float(self._vec_ep_cost_sum[e])
+                    self._rollout_ep_costs.append(ep_cost)
+                    self._rollout_ep_coll_costs.append(ep_coll_cost)
+                    self.completed_episodes.append(ep_m)
+
+                    self._episode_id += 1
+                    self._vec_episode_ids[e] = self._episode_id
+                    self._vec_step_in_ep[e] = 0
+                    self._vec_ep_returns[e] = {aid: 0.0 for aid in self.agent_ids}
+                    self._vec_ep_cost_sum[e] = 0.0
+                    self._vec_ep_coll_cost_sum[e] = 0.0
+                    self._vec_ep_seen_avs[e] = set()
+                    self._vec_ep_active_agent_steps[e] = 0
+                    self._vec_rnn[e].fill(0.0)
+                else:
+                    keep_rnn = was_active_e[e] & post_active_e[e] & (~term_e[e]) & (~trunc_e[e])
+                    self._vec_rnn[e] = np.where(
+                        keep_rnn[:, None], next_rnn_e[e], 0.0
+                    ).astype(np.float32)
+
+            self._vec_obs = step_out["cur_obs"]
+            self._vec_g_states = step_out["cur_global_states"]
+            self._vec_env_masks = step_out["cur_env_masks"]
+            self._vec_active = step_out["cur_active"]
+            self._vec_belief_targets = step_out["cur_belief_targets"]
+
+        self.buffer.set_size(total_slots)
+
+        assert self._vec_obs is not None
+        assert self._vec_g_states is not None
+        assert self._vec_active is not None
+        tail_active_e = self._vec_active & (~last_ep_done[:, None])
+        tail_boot_e = np.zeros((num_envs, n_ag), dtype=np.float32)
+        tail_cost_boot_e = np.zeros((num_envs, n_ag), dtype=np.float32)
+        if np.any(tail_active_e):
+            with torch.no_grad():
+                t_obs_t = torch.as_tensor(
+                    self._vec_obs.reshape(batch_n, self.obs_dim),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                t_gs_t = torch.as_tensor(
+                    np.repeat(self._vec_g_states, n_ag, axis=0),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                t_critic_gs = t_gs_t if self.config.centralized_critic else None
+                v_tail = (
+                    self.policy.forward_value(t_obs_t, t_critic_gs)
+                    .cpu()
+                    .numpy()
+                    .reshape(num_envs, n_ag)
+                )
+                tail_boot_e = np.where(tail_active_e, v_tail, 0.0).astype(np.float32)
+                if self.config.use_lagrangian:
+                    cv_tail = (
+                        self.policy.forward_cost_value(t_obs_t, t_critic_gs)
+                        .cpu()
+                        .numpy()
+                        .reshape(num_envs, n_ag)
+                    )
+                    tail_cost_boot_e = np.where(tail_active_e, cv_tail, 0.0).astype(np.float32)
+
+        seg_boot = {
+            (e + 1) * steps_per_env - 1: tail_boot_e[e] for e in range(num_envs)
+        }
+        seg_cost_boot = {
+            (e + 1) * steps_per_env - 1: tail_cost_boot_e[e] for e in range(num_envs)
+        }
+        self.buffer.compute_returns_and_advantages(
+            tail_boot_e[-1],
+            gamma=self.config.gamma,
+            gae_lambda=self.config.gae_lambda,
+            last_cost_bootstrap_values=tail_cost_boot_e[-1],
+            segment_bootstrap_values=seg_boot,
+            segment_cost_bootstrap_values=seg_cost_boot,
+        )
+        return self.buffer
 
     def _start_episode(self, env: Any) -> None:
         self._clear_belief_episode_buffers()
@@ -685,6 +1079,8 @@ class MAPPOTrainer:
 
     def collect_rollout(self, env: Any) -> RolloutBuffer:
         """Collect ``config.rollout_steps`` synchronous transitions and compute reward/cost GAE."""
+        if getattr(env, "is_vector_env", False):
+            return self.collect_rollout_vec(env)
         self.policy.eval()
         self.buffer.reset()
         self._rollout_ep_costs = []

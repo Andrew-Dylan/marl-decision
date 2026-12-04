@@ -801,6 +801,69 @@ class TestStage2AMotorizedController(unittest.TestCase):
         finally:
             env.close()
 
+    def test_inbox_ego_vs_stopped_outside_foe_deadlock_unlock(self) -> None:
+        """Regression guard (Hard seed=2004/2019, OOD seed=11/12): when ego is ALREADY inside the
+        junction box and a major-arm foe is stopped outside behind the stop line (speed=0,
+        foe_dist>1.2m, d_obb>3.5m), ego unlocks smoothly (<=3.0 m/s) instead of mutual 0 m/s
+        deadlock; if the outside foe is moving or too close, ego must still yield at 0 m/s.
+        """
+        cfg_v2 = load_config(REPO_ROOT / "configs/env/utbm_hard_v2.yaml")
+        env = AVCyclistParallelEnv(cfg_v2, backend="libsumo", control_mode="rl")
+        try:
+            ego = VehicleState(
+                "av_0", 0.0, 0.0, speed=0.0, angle_deg=180.0, is_av=True,
+                road_id=":322634672_9", lane_id=":322634672_9_0", is_in_junction=True,
+                dist_to_junction=0.0, allowed_speed=13.89,
+            )
+            mask = {"av_0": np.array([True, True, True, True, True, False, False], dtype=bool)}
+
+            # Case 1: Major foe stopped outside junction at foe_dist=5.9m, d_obb>3.5m -> unlock!
+            stopped_outside = VehicleState(
+                "av_8", 6.0, -8.0, speed=0.0, angle_deg=0.0, vclass="passenger",
+                road_id="711422949#2", lane_id="711422949#2_0", is_in_junction=False,
+                dist_to_junction=0.3,
+            )
+            veh_unlock = _MockVehApi(
+                foes=(("av_8", 1.5, 5.9, 5.0, 9.1, ":322634672_9_0", ":322634672_5_0", True, False),)
+            )
+            env._apply_rl_substep_actions(
+                _MockConn(veh_unlock), ["av_0"], {"av_0": 2}, {"av_0": ego, "av_8": stopped_outside}, mask, 0
+            )
+            self.assertGreater(veh_unlock.speed_cmds[-1][1], 0.0)
+            self.assertLessEqual(veh_unlock.speed_cmds[-1][1], 3.0)
+
+            # Case 2: Same outside foe is MOVING (speed=2.5 m/s) -> MUST yield at 0.0 m/s!
+            env._prev_cmd_accel.clear()
+            moving_outside = VehicleState(
+                "av_8", 6.0, -8.0, speed=2.5, angle_deg=0.0, vclass="passenger",
+                road_id="711422949#2", lane_id="711422949#2_0", is_in_junction=False,
+                dist_to_junction=0.3,
+            )
+            veh_yield = _MockVehApi(
+                foes=(("av_8", 1.5, 5.9, 5.0, 9.1, ":322634672_9_0", ":322634672_5_0", True, False),)
+            )
+            env._apply_rl_substep_actions(
+                _MockConn(veh_yield), ["av_0"], {"av_0": 2}, {"av_0": ego, "av_8": moving_outside}, mask, 0
+            )
+            self.assertAlmostEqual(veh_yield.speed_cmds[-1][1], 0.0, places=6)
+
+            # Case 3: Ego is OUTSIDE the junction (not in_j) -> MUST NOT unlock even if foe stopped!
+            env._prev_cmd_accel.clear()
+            ego_outside = VehicleState(
+                "av_0", 0.0, 0.0, speed=0.0, angle_deg=180.0, is_av=True,
+                road_id="572710286#3", lane_id="572710286#3_0", is_in_junction=False,
+                dist_to_junction=1.5, allowed_speed=13.89,
+            )
+            veh_wait = _MockVehApi(
+                foes=(("av_8", 1.5, 5.9, 5.0, 9.1, ":322634672_9_0", ":322634672_5_0", True, False),)
+            )
+            env._apply_rl_substep_actions(
+                _MockConn(veh_wait), ["av_0"], {"av_0": 2}, {"av_0": ego_outside, "av_8": stopped_outside}, mask, 0
+            )
+            self.assertAlmostEqual(veh_wait.speed_cmds[-1][1], 0.0, places=6)
+        finally:
+            env.close()
+
 
 if __name__ == "__main__":
     unittest.main()

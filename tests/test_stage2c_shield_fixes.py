@@ -152,6 +152,44 @@ class TestStage2CShieldFixes(unittest.TestCase):
         self.assertFalse(bool(vis_c[0] or vis_c[1] or vis_c[2] or shd_c[1]))
         self.assertTrue(bool(shd_c[4]))
 
+    def test_layer1a_direction_filter_skips_receding_sidepath_cyclist_keeps_crossing_and_turn_hook(self) -> None:
+        """Direction filter must avoid false braking for a sidepath cyclist moving away on straight-through,
+        while strictly gating crossing cyclists and right-turn hook cyclists."""
+        shield = self._make_shield(motor_gating=False, hyst=0)
+        env_mask = np.ones((7,), dtype=bool)
+
+        # Case 1: Ego going STRAIGHT at 9 m/s, 10m before junction; cyclist 6m to the right on sidepath
+        # moving laterally AWAY (c_lat=-6.0, c_dvlat=-2.0 => c_lat*c_dvlat=+12.0 > 0) with ttc=5.0s -> NO block!
+        obs_away = np.zeros((92,), dtype=np.float32)
+        obs_away[0] = 9.0 / 13.89
+        obs_away[4] = 10.0 / 60.0
+        obs_away[5] = 0.0
+        obs_away[7] = 1.0  # straight (ego indices: 6=turn_l, 7=straight, 8=turn_r)
+        obs_away[11] = 1.0
+        obs_away[12] = 12.0 / 60.0   # c_long = 12m
+        obs_away[13] = -6.0 / 60.0   # c_lat = -6m (right side)
+        obs_away[14] = -4.0 / 15.0   # c_dvlong = -4 m/s (cyc speed_y = 5 m/s)
+        obs_away[15] = -2.0 / 15.0   # c_dvlat = -2 m/s (moving further right, away from ego)
+        obs_away[16] = 1.0           # ttc = 5.0s (no collision)
+        shd_away, vis_away, _ = shield.evaluate_masks(obs_away, env_mask)
+        self.assertTrue(bool(vis_away[0] and vis_away[1] and shd_away[1]))
+
+        # Case 2: Same position, but cyclist moving laterally TOWARD ego's path (c_dvlat=+2.5) -> MUST gate!
+        obs_cross = obs_away.copy()
+        obs_cross[15] = 2.5 / 15.0   # c_lat*c_dvlat = -15.0 < -0.20 (closing)
+        shd_cross, vis_cross, _ = shield.evaluate_masks(obs_cross, env_mask)
+        self.assertFalse(bool(vis_cross[1] and shd_cross[1]))
+        self.assertTrue(bool(shd_cross[4]))
+
+        # Case 3: Ego turning RIGHT with parallel right-sidepath cyclist (c_dvlat=0.0) -> MUST gate right-hook!
+        obs_rh = obs_away.copy()
+        obs_rh[7] = 0.0
+        obs_rh[8] = 1.0              # turn_r = True
+        obs_rh[15] = 0.0             # parallel along sidepath
+        shd_rh, vis_rh, _ = shield.evaluate_masks(obs_rh, env_mask)
+        self.assertFalse(bool(vis_rh[1] and shd_rh[1]))
+        self.assertTrue(bool(shd_rh[4]))
+
 
 if __name__ == "__main__":
     unittest.main()

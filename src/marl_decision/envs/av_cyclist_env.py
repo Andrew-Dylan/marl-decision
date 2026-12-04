@@ -727,16 +727,19 @@ class AVCyclistParallelEnv(ParallelEnv):
                         foe_dist <= foe_window and (foe_speed > 0.35 or foe_dist <= 6.0)
                     )
                     if foe_active:
-                        # Mutual in-box stalemate break: if BOTH ego and motorized foe are
-                        # inside the junction box and the foe has yielded to a full stop
-                        # with clear physical separation (foe_dist > 0.5m, OBB > 3.5m),
-                        # allow ego to clear the box smoothly instead of locking at 0 m/s.
+                        # Mutual stalemate break: if ego is already inside the junction
+                        # box and the motorized foe has yielded to a full stop (either
+                        # inside the box or waiting outside the stop line) with clear
+                        # physical separation, allow ego to clear the box smoothly
+                        # instead of locking both vehicles at 0 m/s until timeout.
                         in_box_foe_yielded = (
                             veh.is_in_junction
-                            and fv.is_in_junction
                             and foe_speed < 0.20
-                            and foe_dist > 0.5
                             and compute_obb_distance(veh, fv) > 3.5
+                            and (
+                                (fv.is_in_junction and foe_dist > 0.5)
+                                or ((not fv.is_in_junction) and foe_dist > 1.2)
+                            )
                         )
                         if in_box_foe_yielded:
                             v_cap = min(v_cap, 3.0)

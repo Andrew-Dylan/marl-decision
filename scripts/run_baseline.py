@@ -7,9 +7,12 @@ from collections.abc import Sequence
 import copy
 import json
 import math
+import multiprocessing as mp
+import os
 from pathlib import Path
 import sys
 import time
+import traceback
 from typing import Any
 
 import numpy as np
@@ -169,6 +172,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=("screening", "confirm"),
         default=None,
         help="Optional anti-leakage protocol split guard ('screening' blocks Confirmation seed=0 & OOD; 'confirm' requires 100 ep).",
+    )
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=1,
+        help="Number of parallel spawn worker processes for headless evaluation (>1 isolates libsumo per worker).",
     )
     return parser.parse_args(argv)
 
@@ -487,6 +496,173 @@ def _collect_xai_context(
     }
 
 
+def _build_policy_for_env(
+    env: AVCyclistParallelEnv,
+    *,
+    policy_name: str,
+    seed: int,
+    checkpoint_path: str | Path | None = None,
+    stochastic: bool = False,
+    shield_motor_vehicle_gating: bool | None = None,
+    use_shield_override: bool | None = None,
+) -> RandomPolicy | IDMPolicy | OccludedIDMPolicy | CheckpointPolicy:
+    if policy_name == "random":
+        policy: RandomPolicy | IDMPolicy | OccludedIDMPolicy | CheckpointPolicy = RandomPolicy(
+            num_actions=env.num_actions, seed=seed
+        )
+    elif policy_name == "idm":
+        policy = IDMPolicy(env=env, num_actions=env.num_actions, seed=seed)
+    elif policy_name == "occluded_idm":
+        policy = OccludedIDMPolicy(env=env, num_actions=env.num_actions, seed=seed)
+    elif policy_name == "checkpoint":
+        if not checkpoint_path:
+            raise ValueError("--checkpoint path is required when --policy checkpoint is used.")
+        policy = CheckpointPolicy.from_path(
+            checkpoint_path,
+            stochastic=stochastic,
+            device="cpu",
+            shield_motor_vehicle_gating=shield_motor_vehicle_gating,
+            use_shield=use_shield_override,
+        )
+    else:
+        raise ValueError(
+            f"Unsupported policy '{policy_name}'. Expected 'random', 'idm', 'occluded_idm', or 'checkpoint'."
+        )
+    policy.configure_env(env)
+    return policy
+
+
+def _eval_worker_run_chunk(
+    worker_id: int,
+    result_queue: Any,
+    cfg: dict[str, Any],
+    policy_name: str,
+    base_seed: int,
+    episode_indices: list[int],
+    drain_cyclists: bool,
+    checkpoint_path: str | None,
+    stochastic: bool,
+    shield_motor_vehicle_gating: bool | None,
+    use_shield_override: bool | None,
+) -> None:
+    """Isolated spawn worker evaluating a slice of episode seeds with its own libsumo instance."""
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    env: AVCyclistParallelEnv | None = None
+    try:
+        if policy_name == "checkpoint":
+            import torch
+
+            torch.set_num_threads(1)
+
+        control_mode = policy_name if policy_name in ("idm", "occluded_idm") else "rl"
+        env = AVCyclistParallelEnv(
+            cfg,
+            backend=cfg.get("sim", {}).get("backend"),
+            control_mode=control_mode,
+        )
+        policy = _build_policy_for_env(
+            env,
+            policy_name=policy_name,
+            seed=base_seed,
+            checkpoint_path=checkpoint_path,
+            stochastic=stochastic,
+            shield_motor_vehicle_gating=shield_motor_vehicle_gating,
+            use_shield_override=use_shield_override,
+        )
+        num_avs = len(env.possible_agents)
+
+        for ep_idx in episode_indices:
+            ep_seed = int(base_seed + ep_idx)
+            policy.reset(seed=ep_seed)
+            obs, infos = env.reset(seed=ep_seed)
+
+            ep_returns: dict[str, float] = {a: 0.0 for a in env.possible_agents}
+            rl_steps = 0
+            infer_total_s = 0.0
+            ep_metrics: dict[str, Any] | None = None
+
+            while env.agents:
+                t0 = time.perf_counter()
+                actions = policy.select_actions(obs, infos)
+                infer_total_s += time.perf_counter() - t0
+                obs, rewards, terminations, truncations, infos = env.step(actions)
+                rl_steps += 1
+                for aid, r in rewards.items():
+                    ep_returns[aid] = ep_returns.get(aid, 0.0) + float(r)
+                for agent_info in infos.values():
+                    if "episode_metrics" in agent_info:
+                        ep_metrics = dict(agent_info["episode_metrics"])
+                        break
+                if all(terminations.get(a, False) or truncations.get(a, False) for a in rewards):
+                    break
+
+            if drain_cyclists:
+                ep_metrics = env.drain_remaining_cyclists().to_dict()
+            elif ep_metrics is None:
+                ep_metrics = env.get_episode_metrics().to_dict()
+
+            mean_av_ret = float(np.mean(list(ep_returns.values()))) if ep_returns else 0.0
+            av_spawned_count = int(ep_metrics.get("av_spawned", 0))
+            av_spawn_rate = float(av_spawned_count) / float(num_avs) if num_avs > 0 else 0.0
+            mean_infer_ms = (1000.0 * infer_total_s / float(rl_steps)) if rl_steps > 0 else 0.0
+            sh_stats = (
+                policy.get_episode_shield_stats()
+                if hasattr(policy, "get_episode_shield_stats")
+                else {}
+            )
+            record: dict[str, Any] = dict(ep_metrics)
+            record["episode"] = ep_idx + 1
+            record["seed"] = ep_seed
+            record["rl_steps"] = rl_steps
+            record["num_avs"] = num_avs
+            record["av_spawn_rate"] = av_spawn_rate
+            record["mean_av_return"] = mean_av_ret
+            record["mean_inference_ms"] = mean_infer_ms
+            record["shield_intervention_rate"] = float(
+                sh_stats.get("shield_intervention_rate", 0.0)
+            )
+            record["visible_shield_rate"] = float(sh_stats.get("visible_shield_rate", 0.0))
+            record["belief_shield_rate"] = float(sh_stats.get("belief_shield_rate", 0.0))
+            result_queue.put(("record", record))
+
+        result_queue.put(("done", worker_id))
+    except BaseException:
+        result_queue.put(("error", traceback.format_exc()))
+    finally:
+        if env is not None:
+            try:
+                env.close()
+            except Exception:
+                pass
+
+
+def _format_episode_row(record: dict[str, Any]) -> str:
+    ep_num = int(record["episode"])
+    ep_seed = int(record["seed"])
+    rl_steps = int(record["rl_steps"])
+    num_avs = int(record.get("num_avs", 0))
+    av_spawned_count = int(record.get("av_spawned", 0))
+    av_spwn_str = f"{av_spawned_count}/{num_avs}"
+    to_str = "Y" if record.get("av_timeout", False) else "N"
+    gl_str = "Y" if record.get("gridlock", False) else "N"
+    return (
+        f"{ep_num:3d} | {ep_seed:5d} | {rl_steps:5d} | {to_str:>2s} | {gl_str:>2s} | {av_spwn_str:>6s} | "
+        f"{int(record['total_collisions']):4d} | {int(record['cyclist_collisions']):4d} | "
+        f"{_format_min_ttc(float(record['min_ttc'])):>9s} | "
+        f"{100.0 * float(record['ttc_risk_rate']):9.2f} | "
+        f"{_format_min_ttc(float(record.get('av_cyclist_min_ttc', float('inf')))):>12s} | "
+        f"{100.0 * float(record.get('av_cyclist_ttc_risk_rate', 0.0)):12.2f} | "
+        f"{100.0 * float(record['av_passing_rate']):9.2f} | "
+        f"{100.0 * float(record['cyclist_passing_rate']):10.2f} | "
+        f"{float(record['av_mean_speed']):10.2f} | "
+        f"{float(record.get('av_mean_stop_time', 0.0)):8.2f} | "
+        f"{float(record['cyclist_mean_speed']):11.2f} | "
+        f"{int(record['max_connector_queue']):8d} | "
+        f"{float(record['mean_av_return']):8.2f}"
+    )
+
+
 def evaluate_baseline(
     env_config: dict[str, Any],
     policy_name: str,
@@ -508,10 +684,13 @@ def evaluate_baseline(
     verbose: bool = True,
     show_episodes: bool = False,
     show_progress: bool = True,
+    num_workers: int = 1,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run ``episodes`` evaluation rollouts and return per-episode and aggregated metrics."""
     if episodes <= 0:
         raise ValueError(f"episodes must be positive, got {episodes}")
+    if int(num_workers) < 1:
+        raise ValueError(f"num_workers must be >= 1, got {num_workers}")
 
     cfg = copy.deepcopy(env_config)
     sim_cfg = cfg.setdefault("sim", {})
@@ -528,38 +707,162 @@ def evaluate_baseline(
     if max_steps is not None:
         cfg.setdefault("scenario", {})["max_steps"] = int(max_steps)
 
+    use_parallel = (
+        int(num_workers) > 1
+        and episodes > 1
+        and not bool(sim_cfg.get("gui", False))
+        and export_xai_path is None
+    )
+
+    scenario_cfg = cfg.get("scenario", {})
+    if use_parallel:
+        if policy_name == "checkpoint" and not checkpoint_path:
+            raise ValueError("--checkpoint path is required when --policy checkpoint is used.")
+        if policy_name not in ("random", "idm", "occluded_idm", "checkpoint"):
+            raise ValueError(
+                f"Unsupported policy '{policy_name}'. Expected 'random', 'idm', 'occluded_idm', or 'checkpoint'."
+            )
+        n_workers = min(int(num_workers), int(episodes))
+        backend_label = str(sim_cfg.get("backend", "traci"))
+        max_steps_label = int(scenario_cfg.get("max_steps", 600))
+        num_avs = int(scenario_cfg.get("num_avs", 0))
+        print_episode_rows = bool(verbose and show_episodes)
+        use_progress_bar = bool(verbose and show_progress and not print_episode_rows)
+        if verbose:
+            print(
+                f"=== Baseline Evaluation: policy={policy_name} | scenario={scenario_cfg.get('name', 'unknown')} "
+                f"| backend={backend_label} | gui=False | workers={n_workers} "
+                f"| episodes={episodes} | seed={seed} | max_steps={max_steps_label} "
+                f"| drain_cyclists={bool(drain_cyclists)} ==="
+            )
+            print(
+                f"Traffic: AVs={scenario_cfg.get('num_avs', '?')}, "
+                f"Cyclists={scenario_cfg.get('num_cyclists', '?')}, "
+                f"HDVs={scenario_cfg.get('num_hdvs', '?')}, "
+                f"depart_window_s={scenario_cfg.get('depart_window_s', 'default')}"
+            )
+
+        ctx = mp.get_context("spawn")
+        result_queue = ctx.Queue()
+        slices = [[i for i in range(episodes) if i % n_workers == w] for w in range(n_workers)]
+        ckpt_str = str(checkpoint_path) if checkpoint_path is not None else None
+        procs: list[mp.process.BaseProcess] = []
+        episode_records: list[dict[str, Any]] = []
+        bar = ProgressBar(
+            total=episodes,
+            desc=f"Eval {policy_name}/{scenario_cfg.get('name', 'unknown')} (x{n_workers})",
+            unit="ep",
+            enabled=use_progress_bar,
+            leave=True,
+        )
+        coll_eps = 0
+        cyc_coll_eps = 0
+        gl_eps = 0
+        av_pass_sum = 0.0
+        cyc_pass_sum = 0.0
+        try:
+            for w_idx, ep_slice in enumerate(slices):
+                proc = ctx.Process(
+                    target=_eval_worker_run_chunk,
+                    name=f"eval_sumo_worker_{w_idx}",
+                    args=(
+                        w_idx,
+                        result_queue,
+                        cfg,
+                        policy_name,
+                        int(seed),
+                        ep_slice,
+                        bool(drain_cyclists),
+                        ckpt_str,
+                        bool(stochastic),
+                        shield_motor_vehicle_gating,
+                        use_shield_override,
+                    ),
+                    daemon=True,
+                )
+                proc.start()
+                procs.append(proc)
+
+            workers_done = 0
+            while workers_done < n_workers:
+                kind, payload = result_queue.get()
+                if kind == "error":
+                    raise RuntimeError(f"Evaluation worker failed:\n{payload}")
+                if kind == "done":
+                    workers_done += 1
+                    continue
+                if kind == "record":
+                    record = payload
+                    episode_records.append(record)
+                    if num_avs <= 0:
+                        num_avs = int(record.get("num_avs", 0))
+                    if record.get("collision_occurred", False):
+                        coll_eps += 1
+                    if record.get("cyclist_collision_occurred", False):
+                        cyc_coll_eps += 1
+                    if record.get("gridlock", False):
+                        gl_eps += 1
+                    av_pass_sum += 100.0 * float(record["av_passing_rate"])
+                    cyc_pass_sum += 100.0 * float(record["cyclist_passing_rate"])
+                    if use_progress_bar:
+                        done_n = len(episode_records)
+                        bar.update(
+                            1,
+                            postfix=(
+                                f"Coll={coll_eps} CycC={cyc_coll_eps} GL={gl_eps} "
+                                f"AVPass={av_pass_sum / done_n:.1f}% CycPass={cyc_pass_sum / done_n:.1f}%"
+                            ),
+                        )
+        finally:
+            bar.close()
+            for proc in procs:
+                proc.join(timeout=5.0)
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=2.0)
+            result_queue.close()
+
+        episode_records.sort(key=lambda r: int(r["episode"]))
+        if print_episode_rows:
+            print()
+            header = (
+                f"{'Ep':>3s} | {'Seed':>5s} | {'Steps':>5s} | {'TO':>2s} | {'GL':>2s} | {'AVSpwn':>6s} | {'Coll':>4s} | {'CycC':>4s} | "
+                f"{'MinTTC(s)':>9s} | {'TTC<3s(%)':>9s} | {'CycMinTTC(s)':>12s} | {'CycTTC<3s(%)':>12s} | "
+                f"{'AVPass(%)':>9s} | {'CycPass(%)':>10s} | "
+                f"{'AVSpd(m/s)':>10s} | {'StopT(s)':>8s} | {'CycSpd(m/s)':>11s} | {'MaxConnQ':>8s} | {'MeanRet':>8s}"
+            )
+            print(header)
+            print("-" * len(header))
+            for rec in episode_records:
+                print(_format_episode_row(rec))
+
+        summary = aggregate_metrics(episode_records)
+        if verbose and episode_records:
+            _print_aggregated_summary(
+                episode_records=episode_records,
+                summary=summary,
+                policy_name=policy_name,
+                num_avs=num_avs,
+            )
+        return episode_records, summary
+
     control_mode = (
         policy_name if policy_name in ("idm", "occluded_idm") else "rl"
     )
     env = AVCyclistParallelEnv(cfg, backend=sim_cfg.get("backend"), control_mode=control_mode)
-
-    if policy_name == "random":
-        policy: RandomPolicy | IDMPolicy | OccludedIDMPolicy | CheckpointPolicy = RandomPolicy(
-            num_actions=env.num_actions, seed=seed
-        )
-    elif policy_name == "idm":
-        policy = IDMPolicy(env=env, num_actions=env.num_actions, seed=seed)
-    elif policy_name == "occluded_idm":
-        policy = OccludedIDMPolicy(env=env, num_actions=env.num_actions, seed=seed)
-    elif policy_name == "checkpoint":
-        if not checkpoint_path:
-            env.close()
-            raise ValueError("--checkpoint path is required when --policy checkpoint is used.")
-        policy = CheckpointPolicy.from_path(
-            checkpoint_path,
+    try:
+        policy = _build_policy_for_env(
+            env,
+            policy_name=policy_name,
+            seed=seed,
+            checkpoint_path=checkpoint_path,
             stochastic=stochastic,
             shield_motor_vehicle_gating=shield_motor_vehicle_gating,
-            use_shield=use_shield_override,
+            use_shield_override=use_shield_override,
         )
-    else:
+    except Exception:
         env.close()
-        raise ValueError(
-            f"Unsupported policy '{policy_name}'. Expected 'random', 'idm', 'occluded_idm', or 'checkpoint'."
-        )
-
-    policy.configure_env(env)
-
-    scenario_cfg = cfg.get("scenario", {})
+        raise
     num_avs = len(env.possible_agents)
     interactive_gui = bool(env.gui and env.backend_name == "traci")
     print_episode_rows = bool(verbose and (show_episodes or interactive_gui))
@@ -781,242 +1084,257 @@ def evaluate_baseline(
     summary = aggregate_metrics(episode_records)
 
     if verbose and episode_records:
-        valid_records = [r for r in episode_records if not r.get("gridlock", False)]
-        valid_av_passing_rate = [
-            100.0 * float(r["av_passing_rate"]) for r in valid_records
-        ]
-        valid_cyclist_passing_rate = [
-            100.0 * float(r["cyclist_passing_rate"]) for r in valid_records
-        ]
-        print()
-        print("=== Aggregated Metrics (mean ± std) ===")
-        finite_ttcs = [
-            float(r["min_ttc"]) for r in episode_records if math.isfinite(float(r["min_ttc"]))
-        ]
-        min_ttc_str = (
-            f"{_format_mean_std(finite_ttcs, precision=2, suffix=' s')} "
-            f"({len(finite_ttcs)}/{len(episode_records)} finite)"
-            if finite_ttcs
-            else "inf (no finite TTC events within horizon)"
+        _print_aggregated_summary(
+            episode_records=episode_records,
+            summary=summary,
+            policy_name=policy_name,
+            num_avs=num_avs,
         )
-        finite_cyc_ttcs = [
-            float(r["av_cyclist_min_ttc"])
-            for r in episode_records
-            if "av_cyclist_min_ttc" in r and math.isfinite(float(r["av_cyclist_min_ttc"]))
-        ]
-        cyc_min_ttc_str = (
-            f"{_format_mean_std(finite_cyc_ttcs, precision=2, suffix=' s')} "
-            f"({len(finite_cyc_ttcs)}/{len(episode_records)} finite)"
-            if finite_cyc_ttcs
-            else "inf (no finite AV-cyclist TTC events within horizon)"
-        )
-        av_spwn_counts = [float(r.get("av_spawned", 0)) for r in episode_records]
-        av_spwn_pcts = [100.0 * float(r["av_spawn_rate"]) for r in episode_records]
-        max_q_vals = [float(r["max_connector_queue"]) for r in episode_records]
-        max_q_overall = int(max(max_q_vals)) if max_q_vals else 0
-
-        rows = [
-            (
-                "AV Spawned (AVSpwn)",
-                f"{_format_mean_std(av_spwn_counts, precision=2)} / {num_avs} "
-                f"({_format_mean_std(av_spwn_pcts, precision=2, suffix='%')})",
-            ),
-            (
-                "Collision Rate (%)",
-                _format_mean_std(
-                    [100.0 if r["collision_occurred"] else 0.0 for r in episode_records],
-                    precision=2,
-                    suffix="%",
-                ),
-            ),
-            (
-                "AV-Involved Collision Rate (%)",
-                f"{summary.get('av_involved_collision_rate_pct', {}).get('mean', 0.0):.2f} ± "
-                f"{summary.get('av_involved_collision_rate_pct', {}).get('std', 0.0):.2f}%",
-            ),
-            (
-                "Cyclist Collision Rate (%)",
-                _format_mean_std(
-                    [100.0 if r["cyclist_collision_occurred"] else 0.0 for r in episode_records],
-                    precision=2,
-                    suffix="%",
-                ),
-            ),
-            (
-                "Collision Pair Counts",
-                ", ".join(
-                    f"{k}={v}"
-                    for k, v in summary.get("collision_pair_totals", {}).items()
-                    if v > 0
-                )
-                or "none",
-            ),
-            ("Min TTC (s)", min_ttc_str),
-            (
-                "TTC<3s Risk Rate (%)",
-                _format_mean_std(
-                    [100.0 * float(r["ttc_risk_rate"]) for r in episode_records],
-                    precision=2,
-                    suffix="%",
-                ),
-            ),
-            ("CycMinTTC (s)", cyc_min_ttc_str),
-            (
-                "CycTTC<3s (%)",
-                _format_mean_std(
-                    [100.0 * float(r.get("av_cyclist_ttc_risk_rate", 0.0)) for r in episode_records],
-                    precision=2,
-                    suffix="%",
-                ),
-            ),
-            (
-                "Max DRAC (m/s^2)",
-                _format_mean_std(
-                    [float(r.get("max_drac", 0.0)) for r in episode_records],
-                    precision=2,
-                    suffix=" m/s^2",
-                ),
-            ),
-            (
-                "Cyc Max DRAC (m/s^2)",
-                _format_mean_std(
-                    [float(r.get("av_cyclist_max_drac", 0.0)) for r in episode_records],
-                    precision=2,
-                    suffix=" m/s^2",
-                ),
-            ),
-            (
-                "Shield Intervention Rate (%)",
-                _format_mean_std(
-                    [100.0 * float(r.get("shield_intervention_rate", 0.0)) for r in episode_records],
-                    precision=2,
-                    suffix="%",
-                ),
-            ),
-            (
-                "AV Passing Rate (%)",
-                _format_mean_std(
-                    [100.0 * float(r["av_passing_rate"]) for r in episode_records],
-                    precision=2,
-                    suffix="%",
-                ),
-            ),
-            (
-                "Cyclist Passing Rate (%)",
-                _format_mean_std(
-                    [100.0 * float(r["cyclist_passing_rate"]) for r in episode_records],
-                    precision=2,
-                    suffix="%",
-                ),
-            ),
-            (
-                "AV Mean Speed (m/s)",
-                _format_mean_std(
-                    [float(r["av_mean_speed"]) for r in episode_records],
-                    precision=2,
-                    suffix=" m/s",
-                ),
-            ),
-            (
-                "Cyclist Mean Speed (m/s)",
-                _format_mean_std(
-                    [float(r["cyclist_mean_speed"]) for r in episode_records],
-                    precision=2,
-                    suffix=" m/s",
-                ),
-            ),
-            (
-                "AV Mean Stop Time (s)",
-                _format_mean_std(
-                    [float(r.get("av_mean_stop_time", 0.0)) for r in episode_records],
-                    precision=2,
-                    suffix=" s",
-                ),
-            ),
-            (
-                "AV In-Junction / Stopline Stop (s)",
-                f"{_format_mean_std([float(r.get('av_in_junction_stop_time', 0.0)) for r in episode_records], precision=2, suffix=' s')} / "
-                f"{_format_mean_std([float(r.get('av_stopline_stop_time', 0.0)) for r in episode_records], precision=2, suffix=' s')}",
-            ),
-            (
-                "AV Timeout Rate (%)",
-                _format_mean_std(
-                    [100.0 if r.get("av_timeout", False) else 0.0 for r in episode_records],
-                    precision=2,
-                    suffix="%",
-                ),
-            ),
-            (
-                "AVPass (non-timeout)",
-                f"{_format_mean_std([100.0 * float(r['av_passing_rate']) for r in episode_records if not r.get('av_timeout', False)], precision=2, suffix='%')} "
-                f"({sum(1 for r in episode_records if not r.get('av_timeout', False))}/{len(episode_records)})",
-            ),
-            (
-                "Cyclist Drain Censored (%)",
-                _format_mean_std(
-                    [
-                        100.0 if r.get("cyclist_drain_censored", False) else 0.0
-                        for r in episode_records
-                    ],
-                    precision=2,
-                    suffix="%",
-                ),
-            ),
-            (
-                "Gridlock Rate (%)",
-                _format_mean_std(
-                    [100.0 if r.get("gridlock", False) else 0.0 for r in episode_records],
-                    precision=2,
-                    suffix="%",
-                ),
-            ),
-            (
-                "Valid Episodes (non-gridlock)",
-                f"{len(valid_records)}/{len(episode_records)}",
-            ),
-            (
-                "AVPass (valid, non-gridlock)",
-                _format_mean_std(valid_av_passing_rate, precision=2, suffix="%"),
-            ),
-            (
-                "CycPass (valid, non-gridlock)",
-                _format_mean_std(valid_cyclist_passing_rate, precision=2, suffix="%"),
-            ),
-            (
-                "Mean Inference Time (ms)",
-                _format_mean_std(
-                    [float(r.get("mean_inference_ms", 0.0)) for r in episode_records],
-                    precision=4,
-                    suffix=" ms",
-                ),
-            ),
-            (
-                "Max Connector Queue",
-                f"{_format_mean_std(max_q_vals, precision=2)} (overall max={max_q_overall})",
-            ),
-            (
-                "Mean AV Episode Return",
-                _format_mean_std(
-                    [float(r["mean_av_return"]) for r in episode_records],
-                    precision=2,
-                ),
-            ),
-        ]
-        if policy_name == "occluded_idm":
-            rows.append(
-                (
-                    "Occluded-IDM Blind Substeps",
-                    _format_mean_std(
-                        [float(r.get("occluded_idm_blind_substeps", 0.0)) for r in episode_records],
-                        precision=2,
-                    ),
-                )
-            )
-        label_width = max(len(label) for label, _ in rows)
-        for label, value in rows:
-            print(f"  {label:<{label_width}s} : {value}")
 
     return episode_records, summary
+
+
+def _print_aggregated_summary(
+    *,
+    episode_records: list[dict[str, Any]],
+    summary: dict[str, Any],
+    policy_name: str,
+    num_avs: int,
+) -> None:
+    valid_records = [r for r in episode_records if not r.get("gridlock", False)]
+    valid_av_passing_rate = [
+        100.0 * float(r["av_passing_rate"]) for r in valid_records
+    ]
+    valid_cyclist_passing_rate = [
+        100.0 * float(r["cyclist_passing_rate"]) for r in valid_records
+    ]
+    print()
+    print("=== Aggregated Metrics (mean ± std) ===")
+    finite_ttcs = [
+        float(r["min_ttc"]) for r in episode_records if math.isfinite(float(r["min_ttc"]))
+    ]
+    min_ttc_str = (
+        f"{_format_mean_std(finite_ttcs, precision=2, suffix=' s')} "
+        f"({len(finite_ttcs)}/{len(episode_records)} finite)"
+        if finite_ttcs
+        else "inf (no finite TTC events within horizon)"
+    )
+    finite_cyc_ttcs = [
+        float(r["av_cyclist_min_ttc"])
+        for r in episode_records
+        if "av_cyclist_min_ttc" in r and math.isfinite(float(r["av_cyclist_min_ttc"]))
+    ]
+    cyc_min_ttc_str = (
+        f"{_format_mean_std(finite_cyc_ttcs, precision=2, suffix=' s')} "
+        f"({len(finite_cyc_ttcs)}/{len(episode_records)} finite)"
+        if finite_cyc_ttcs
+        else "inf (no finite AV-cyclist TTC events within horizon)"
+    )
+    av_spwn_counts = [float(r.get("av_spawned", 0)) for r in episode_records]
+    av_spwn_pcts = [100.0 * float(r["av_spawn_rate"]) for r in episode_records]
+    max_q_vals = [float(r["max_connector_queue"]) for r in episode_records]
+    max_q_overall = int(max(max_q_vals)) if max_q_vals else 0
+
+    rows = [
+        (
+            "AV Spawned (AVSpwn)",
+            f"{_format_mean_std(av_spwn_counts, precision=2)} / {num_avs} "
+            f"({_format_mean_std(av_spwn_pcts, precision=2, suffix='%')})",
+        ),
+        (
+            "Collision Rate (%)",
+            _format_mean_std(
+                [100.0 if r["collision_occurred"] else 0.0 for r in episode_records],
+                precision=2,
+                suffix="%",
+            ),
+        ),
+        (
+            "AV-Involved Collision Rate (%)",
+            f"{summary.get('av_involved_collision_rate_pct', {}).get('mean', 0.0):.2f} ± "
+            f"{summary.get('av_involved_collision_rate_pct', {}).get('std', 0.0):.2f}%",
+        ),
+        (
+            "Cyclist Collision Rate (%)",
+            _format_mean_std(
+                [100.0 if r["cyclist_collision_occurred"] else 0.0 for r in episode_records],
+                precision=2,
+                suffix="%",
+            ),
+        ),
+        (
+            "Collision Pair Counts",
+            ", ".join(
+                f"{k}={v}"
+                for k, v in summary.get("collision_pair_totals", {}).items()
+                if v > 0
+            )
+            or "none",
+        ),
+        ("Min TTC (s)", min_ttc_str),
+        (
+            "TTC<3s Risk Rate (%)",
+            _format_mean_std(
+                [100.0 * float(r["ttc_risk_rate"]) for r in episode_records],
+                precision=2,
+                suffix="%",
+            ),
+        ),
+        ("CycMinTTC (s)", cyc_min_ttc_str),
+        (
+            "CycTTC<3s (%)",
+            _format_mean_std(
+                [100.0 * float(r.get("av_cyclist_ttc_risk_rate", 0.0)) for r in episode_records],
+                precision=2,
+                suffix="%",
+            ),
+        ),
+        (
+            "Max DRAC (m/s^2)",
+            _format_mean_std(
+                [float(r.get("max_drac", 0.0)) for r in episode_records],
+                precision=2,
+                suffix=" m/s^2",
+            ),
+        ),
+        (
+            "Cyc Max DRAC (m/s^2)",
+            _format_mean_std(
+                [float(r.get("av_cyclist_max_drac", 0.0)) for r in episode_records],
+                precision=2,
+                suffix=" m/s^2",
+            ),
+        ),
+        (
+            "Shield Intervention Rate (%)",
+            _format_mean_std(
+                [100.0 * float(r.get("shield_intervention_rate", 0.0)) for r in episode_records],
+                precision=2,
+                suffix="%",
+            ),
+        ),
+        (
+            "AV Passing Rate (%)",
+            _format_mean_std(
+                [100.0 * float(r["av_passing_rate"]) for r in episode_records],
+                precision=2,
+                suffix="%",
+            ),
+        ),
+        (
+            "Cyclist Passing Rate (%)",
+            _format_mean_std(
+                [100.0 * float(r["cyclist_passing_rate"]) for r in episode_records],
+                precision=2,
+                suffix="%",
+            ),
+        ),
+        (
+            "AV Mean Speed (m/s)",
+            _format_mean_std(
+                [float(r["av_mean_speed"]) for r in episode_records],
+                precision=2,
+                suffix=" m/s",
+            ),
+        ),
+        (
+            "Cyclist Mean Speed (m/s)",
+            _format_mean_std(
+                [float(r["cyclist_mean_speed"]) for r in episode_records],
+                precision=2,
+                suffix=" m/s",
+            ),
+        ),
+        (
+            "AV Mean Stop Time (s)",
+            _format_mean_std(
+                [float(r.get("av_mean_stop_time", 0.0)) for r in episode_records],
+                precision=2,
+                suffix=" s",
+            ),
+        ),
+        (
+            "AV In-Junction / Stopline Stop (s)",
+            f"{_format_mean_std([float(r.get('av_in_junction_stop_time', 0.0)) for r in episode_records], precision=2, suffix=' s')} / "
+            f"{_format_mean_std([float(r.get('av_stopline_stop_time', 0.0)) for r in episode_records], precision=2, suffix=' s')}",
+        ),
+        (
+            "AV Timeout Rate (%)",
+            _format_mean_std(
+                [100.0 if r.get("av_timeout", False) else 0.0 for r in episode_records],
+                precision=2,
+                suffix="%",
+            ),
+        ),
+        (
+            "AVPass (non-timeout)",
+            f"{_format_mean_std([100.0 * float(r['av_passing_rate']) for r in episode_records if not r.get('av_timeout', False)], precision=2, suffix='%')} "
+            f"({sum(1 for r in episode_records if not r.get('av_timeout', False))}/{len(episode_records)})",
+        ),
+        (
+            "Cyclist Drain Censored (%)",
+            _format_mean_std(
+                [
+                    100.0 if r.get("cyclist_drain_censored", False) else 0.0
+                    for r in episode_records
+                ],
+                precision=2,
+                suffix="%",
+            ),
+        ),
+        (
+            "Gridlock Rate (%)",
+            _format_mean_std(
+                [100.0 if r.get("gridlock", False) else 0.0 for r in episode_records],
+                precision=2,
+                suffix="%",
+            ),
+        ),
+        (
+            "Valid Episodes (non-gridlock)",
+            f"{len(valid_records)}/{len(episode_records)}",
+        ),
+        (
+            "AVPass (valid, non-gridlock)",
+            _format_mean_std(valid_av_passing_rate, precision=2, suffix="%"),
+        ),
+        (
+            "CycPass (valid, non-gridlock)",
+            _format_mean_std(valid_cyclist_passing_rate, precision=2, suffix="%"),
+        ),
+        (
+            "Mean Inference Time (ms)",
+            _format_mean_std(
+                [float(r.get("mean_inference_ms", 0.0)) for r in episode_records],
+                precision=4,
+                suffix=" ms",
+            ),
+        ),
+        (
+            "Max Connector Queue",
+            f"{_format_mean_std(max_q_vals, precision=2)} (overall max={max_q_overall})",
+        ),
+        (
+            "Mean AV Episode Return",
+            _format_mean_std(
+                [float(r["mean_av_return"]) for r in episode_records],
+                precision=2,
+            ),
+        ),
+    ]
+    if policy_name == "occluded_idm":
+        rows.append(
+            (
+                "Occluded-IDM Blind Substeps",
+                _format_mean_std(
+                    [float(r.get("occluded_idm_blind_substeps", 0.0)) for r in episode_records],
+                    precision=2,
+                ),
+            )
+        )
+    label_width = max(len(label) for label, _ in rows)
+    for label, value in rows:
+        print(f"  {label:<{label_width}s} : {value}")
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -1062,6 +1380,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         verbose=True,
         show_episodes=args.show_episodes,
         show_progress=args.progress,
+        num_workers=args.num_workers,
     )
 
     if args.output_json:
