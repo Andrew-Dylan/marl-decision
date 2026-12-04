@@ -64,6 +64,7 @@ run_one() {
       --env-config "${ENV_HARD}" \
       --algo-config "${algo_cfg}" \
       --seed "${seed}" \
+      --split confirm \
       --total-timesteps "${TOTAL_TIMESTEPS}" \
       --rollout-steps "${ROLLOUT_STEPS}" \
       --eval-episodes "${EVAL_EPISODES}" \
@@ -92,6 +93,7 @@ run_one() {
       --checkpoint "${best_ckpt}" \
       --episodes 100 \
       --seed 2000 \
+      --split confirm \
       --backend libsumo \
       --output-json "${hard_json}" \
       --no-progress
@@ -108,6 +110,7 @@ run_one() {
       --checkpoint "${best_ckpt}" \
       --episodes 100 \
       --seed 0 \
+      --split confirm \
       --backend libsumo \
       --output-json "${ood_json}" \
       --no-progress

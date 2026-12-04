@@ -163,6 +163,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=True,
         help="Disable the live progress bar.",
     )
+    parser.add_argument(
+        "--split",
+        type=str,
+        choices=("screening", "confirm"),
+        default=None,
+        help="Optional anti-leakage protocol split guard ('screening' blocks Confirmation seed=0 & OOD; 'confirm' requires 100 ep).",
+    )
     return parser.parse_args(argv)
 
 
@@ -1014,6 +1021,15 @@ def evaluate_baseline(
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
+    if args.split is not None:
+        from marl_decision.protocol import validate_eval_split
+
+        validate_eval_split(
+            args.split,
+            seed=args.seed,
+            env_config_path=args.env_config,
+            episodes=args.episodes,
+        )
     cfg_path = Path(args.env_config)
     if not cfg_path.exists():
         raise FileNotFoundError(f"Environment config not found: {cfg_path}")

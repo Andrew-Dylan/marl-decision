@@ -176,6 +176,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Path to algorithm YAML configuration.",
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--split",
+        type=str,
+        choices=("screening", "confirm"),
+        default=None,
+        help="Optional anti-leakage protocol split guard ('screening' enforces seed 1000..1002; 'confirm' enforces seed 0..2).",
+    )
     parser.add_argument("--total-timesteps", type=int, default=None)
     parser.add_argument("--rollout-steps", type=int, default=None)
     parser.add_argument(
@@ -224,6 +231,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def train(argv: Sequence[str] | None = None) -> Path:
     args = parse_args(argv)
+    if args.split is not None:
+        from marl_decision.protocol import validate_train_split
+
+        validate_train_split(args.split, seed=args.seed, env_config_path=args.env_config)
     if args.resume and args.init_weights:
         raise ValueError("Cannot specify both --resume and --init-weights.")
     torch.set_num_threads(max(1, int(args.threads)))
