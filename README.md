@@ -36,8 +36,20 @@ bash scripts/run_calm27_3seed_confirm.sh
 ```
 
 ## Multi-Process Parallel Training & Evaluation (`SubprocAVCyclistVecEnv`)
-Each worker process runs an isolated `spawn` `libsumo` instance (`--num-envs 1` / `--num-workers 1` remains the default single-process path):
+Each worker process runs an isolated `spawn` `libsumo` instance (`--num-envs 1` / `--num-workers 1` remains the default single-process path).
 
+**One-command runner (`scripts/run_vec_train_eval.sh`)**:
+```bash
+conda activate sumo
+bash scripts/run_vec_train_eval.sh test      # 全量单测（97 tests）
+bash scripts/run_vec_train_eval.sh baseline  # 8 进程跑 Occluded-IDM 基线（Hard + OOD 各 100 局）
+bash scripts/run_vec_train_eval.sh train     # 8 进程训练（支持 latest.pt 自动断点续训）
+bash scripts/run_vec_train_eval.sh eval      # 8 进程评估 best_model.pt（Hard + OOD 各 100 局）
+bash scripts/run_vec_train_eval.sh all       # 一键串联：test -> train -> eval
+# 纯 CPU 多核机示例：DEVICE=cpu THREADS=4 NUM_ENVS=12 EVAL_WORKERS=12 bash scripts/run_vec_train_eval.sh all
+```
+
+Or invoke the CLIs directly:
 ```bash
 conda activate sumo
 
