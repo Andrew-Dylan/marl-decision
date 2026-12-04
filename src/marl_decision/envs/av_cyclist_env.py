@@ -895,8 +895,10 @@ class AVCyclistParallelEnv(ParallelEnv):
                     cos_dt = ofx * fx + ofy * fy
                     sin_dt = ofx * lx + ofy * ly
 
-                    # Exclude parallel same-direction adjacent lane (never a crossing conflict)
-                    if cos_dt > 0.75 and abs(rel_lat) >= 2.2:
+                    # Exclude truly parallel same-direction adjacent lane (never a crossing conflict);
+                    # keep angled merging/turning vehicles inside the junction box (e.g. cos_dt~0.81)
+                    # eligible for OBB-TTC checks so fast approachers brake in time.
+                    if cos_dt > 0.94 and abs(sin_dt) < 0.34 and abs(rel_lat) >= 2.2:
                         continue
                     # Exclude pure opposite-lane oncoming traffic in separate lane
                     if cos_dt < -0.90 and abs(sin_dt) < 0.20 and abs(rel_lat) >= 2.4:

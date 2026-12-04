@@ -414,11 +414,10 @@ class PreSamplingShield:
                 )
                 if c_long > -0.8:
                     ttc_c = min(ttc_cyc, ttc_c)
-                cyc_lat_closing = (c_lat * c_dvlat) < -0.20
+                cyc_lat_receding = (abs(c_lat) > 3.5) and ((c_lat * c_dvlat) > 0.25)
                 ego_turning_toward_cyc = (turn_r and c_lat <= 0.5) or (turn_l and c_lat >= -0.5)
                 cyc_conflict_relevant = (
-                    abs(c_lat) <= 3.0
-                    or cyc_lat_closing
+                    (not cyc_lat_receding)
                     or ego_turning_toward_cyc
                     or ttc_c < 4.0
                     or ttc_s < 3.5

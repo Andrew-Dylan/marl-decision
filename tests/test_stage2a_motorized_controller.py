@@ -864,6 +864,45 @@ class TestStage2AMotorizedController(unittest.TestCase):
         finally:
             env.close()
 
+    def test_section5_angled_junction_foe_not_excluded_as_parallel(self) -> None:
+        """Regression guard (Hard seed=2055): a stopped vehicle angled ~36 deg across the
+        junction box (cos_dt~0.81, rlat~2.5m, finite TTC<3s) MUST NOT be skipped as a
+        parallel adjacent-lane vehicle; truly parallel traffic (cos_dt>0.94, rlat>=2.2m) is skipped.
+        """
+        cfg_v2 = load_config(REPO_ROOT / "configs/env/utbm_hard_v2.yaml")
+        env = AVCyclistParallelEnv(cfg_v2, backend="libsumo", control_mode="rl")
+        try:
+            env._ensure_network_loaded()
+            ego = VehicleState(
+                "av_0", 0.0, 0.0, speed=13.0, angle_deg=0.0, is_av=True,
+                road_id="929173018#8", lane_id="929173018#8_1", is_in_junction=False,
+                dist_to_junction=15.0, allowed_speed=13.89,
+                route=("929173018#8", "93392008#0"), route_index=0,
+            )
+            mask = {"av_0": np.array([True, True, True, True, True, False, False], dtype=bool)}
+
+            # Angled vehicle inside :321625750 at rel_long=20m, rel_lat=2.5m, angle=-36 deg (cos_dt=0.81)
+            angled_foe = VehicleState(
+                "av_1", -2.5, 20.0, speed=0.0, angle_deg=324.0, vclass="passenger",
+                road_id=":321625750_3", lane_id=":321625750_3_0", is_in_junction=True,
+            )
+            v_cap_angled = env._motorized_safe_speed_cap(
+                _MockConn(_MockVehApi()), "av_0", ego, {"av_0": ego, "av_1": angled_foe}
+            )
+            self.assertLess(v_cap_angled, 10.0)
+
+            # Truly parallel vehicle in adjacent lane (angle=0 deg, cos_dt=1.0, rel_lat=3.2m) -> NOT capped!
+            parallel_foe = VehicleState(
+                "av_2", -3.2, 20.0, speed=0.0, angle_deg=0.0, vclass="passenger",
+                road_id=":321625750_1", lane_id=":321625750_1_0", is_in_junction=True,
+            )
+            v_cap_parallel = env._motorized_safe_speed_cap(
+                _MockConn(_MockVehApi()), "av_0", ego, {"av_0": ego, "av_2": parallel_foe}
+            )
+            self.assertGreater(v_cap_parallel, 13.0)
+        finally:
+            env.close()
+
 
 if __name__ == "__main__":
     unittest.main()
