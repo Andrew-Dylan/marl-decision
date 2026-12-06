@@ -9,6 +9,7 @@ import unittest
 
 import numpy as np
 import torch
+from tests.test_utils import sumo_integration
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
@@ -168,6 +169,7 @@ class TestM2BCWarmstart(unittest.TestCase):
         trainer.update(buf)
         self.assertTrue(any(not torch.equal(b, p.detach()) for b, p in zip(actor_before, trainer._actor_params)))
 
+    @sumo_integration
     def test_mini_bc_collect_train_and_load_checkpoint(self) -> None:
         env_cfg = load_config(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml")
         env_cfg["scenario"]["max_steps"] = 20

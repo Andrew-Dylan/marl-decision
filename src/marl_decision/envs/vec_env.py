@@ -48,7 +48,17 @@ def _compute_belief_targets_worker(
     out = np.zeros((len(agent_ids), dim), dtype=np.float32)
     if snapshot is None or not snapshot.vehicles:
         return out
-    prep = prepare_occluders(snapshot.vehicles.values(), cyclist_vclass=cyclist_vclass)
+    vis_cache_all = getattr(snapshot, "_cyc_vis_cache", None)
+    has_vis_cache = bool(
+        vis_cache_all
+        and (float(perception_range), float(min_vis_ratio), int(num_rays), str(cyclist_vclass))
+        in vis_cache_all
+    )
+    prep = (
+        None
+        if has_vis_cache
+        else prepare_occluders(snapshot.vehicles.values(), cyclist_vclass=cyclist_vclass)
+    )
     for i, aid in enumerate(agent_ids):
         if aid not in snapshot.vehicles:
             continue
@@ -268,10 +278,10 @@ def _vec_worker_main(
                             post_active_arr,
                             ep_done,
                             ep_m,
-                            cur_obs,
-                            cur_g_state,
+                            cur_obs if ep_done else None,
+                            cur_g_state if ep_done else None,
                             cur_env_mask,
-                            cur_active,
+                            cur_active if ep_done else None,
                             cur_belief,
                         ),
                     )
@@ -430,21 +440,24 @@ class SubprocAVCyclistVecEnv:
             raise RuntimeError("step_wait() called without a matching step_async().")
         self._waiting = False
         results = [self._recv_checked(r) for r in self._remotes]
+        next_obs = np.stack([res[0] for res in results], axis=0)
+        next_gs = np.stack([res[1] for res in results], axis=0)
+        post_act = np.stack([res[7] for res in results], axis=0)
         return {
-            "next_obs": np.stack([res[0] for res in results], axis=0),
-            "next_global_states": np.stack([res[1] for res in results], axis=0),
+            "next_obs": next_obs,
+            "next_global_states": next_gs,
             "rewards": np.stack([res[2] for res in results], axis=0),
             "costs": np.stack([res[3] for res in results], axis=0),
             "collided": np.stack([res[4] for res in results], axis=0),
             "terminated": np.stack([res[5] for res in results], axis=0),
             "truncated": np.stack([res[6] for res in results], axis=0),
-            "post_active": np.stack([res[7] for res in results], axis=0),
+            "post_active": post_act,
             "ep_done": np.asarray([bool(res[8]) for res in results], dtype=bool),
             "episode_metrics": [res[9] for res in results],
-            "cur_obs": np.stack([res[10] for res in results], axis=0),
-            "cur_global_states": np.stack([res[11] for res in results], axis=0),
+            "cur_obs": np.stack([res[10] if res[10] is not None else res[0] for res in results], axis=0),
+            "cur_global_states": np.stack([res[11] if res[11] is not None else res[1] for res in results], axis=0),
             "cur_env_masks": np.stack([res[12] for res in results], axis=0),
-            "cur_active": np.stack([res[13] for res in results], axis=0),
+            "cur_active": np.stack([res[13] if res[13] is not None else res[7] for res in results], axis=0),
             "cur_belief_targets": np.stack([res[14] for res in results], axis=0),
         }
 

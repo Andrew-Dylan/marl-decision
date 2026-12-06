@@ -36,3 +36,6 @@ target-version = "py312"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "sumo_integration: tests that launch live SUMO/libsumo simulations",
+]

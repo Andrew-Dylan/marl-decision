@@ -14,8 +14,9 @@ observation:
   los_num_rays: 5
 
 action:
+  av_lane_change_mode: 1621
   motorized_row_guard: true
-  smooth_accel_alpha: 0.55
+  smooth_accel_alpha: 0.42
 
 reward:
   w_collision: -180.0

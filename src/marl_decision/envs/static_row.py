@@ -213,7 +213,8 @@ class StaticJunctionRowTable:
         seen_jids: set[str] = set()
 
         # 1. If vehicle is currently on an internal junction lane, record it as in_box=True
-        if veh.is_in_junction and veh.lane_id:
+        in_j = veh.is_in_junction
+        if in_j and veh.lane_id:
             cur_hit = self.via_to_link.get(veh.lane_id)
             if cur_hit is not None:
                 results.append((cur_hit[0], cur_hit[1], 0.0, True))
@@ -224,15 +225,29 @@ class StaticJunctionRowTable:
             return results
 
         n_route = len(route)
-        r_idx = max(0, min(int(veh.route_index), n_route - 1))
-        rem_on_lane = max(0.0, float(veh.lane_length) - float(veh.lane_pos))
+        r_idx = veh.route_index
+        if r_idx < 0:
+            r_idx = 0
+        elif r_idx >= n_route:
+            r_idx = n_route - 1
+        rem_on_lane = veh.lane_length - veh.lane_pos
+        if rem_on_lane < 0.0:
+            rem_on_lane = 0.0
 
-        if veh.is_in_junction:
-            # Locate the outgoing edge right after the current internal lane
+        edge_lengths = self.edge_lengths
+        lane_lengths = self.lane_lengths
+        junction_links = self.junction_links
+        conn_lane_to_link = self.conn_lane_to_link
+        all_conn_via_lengths = self.all_conn_via_lengths
+
+        if in_j:
             next_edge = self.internal_lane_to_to_edge.get(veh.lane_id, "")
             start_i: int | None = None
             if next_edge:
-                for cand_i in range(max(0, r_idx), min(n_route, r_idx + 4)):
+                hi = r_idx + 4
+                if hi > n_route:
+                    hi = n_route
+                for cand_i in range(r_idx, hi):
                     if route[cand_i] == next_edge:
                         start_i = cand_i
                         break
@@ -240,34 +255,41 @@ class StaticJunctionRowTable:
                 start_i = r_idx + 1 if r_idx + 1 < n_route else n_route
             if start_i >= n_route:
                 return results
-            dist = rem_on_lane + float(self.edge_lengths.get(route[start_i], 0.0))
+            dist = rem_on_lane + edge_lengths.get(route[start_i], 0.0)
             cur_i = start_i
             use_exact_lane = False
         else:
             cur_i = r_idx
-            if veh.road_id and route[cur_i] != veh.road_id:
-                for cand_i in range(max(0, r_idx - 1), min(n_route, r_idx + 3)):
-                    if route[cand_i] == veh.road_id:
+            road_id = veh.road_id
+            if road_id and route[cur_i] != road_id:
+                lo = r_idx - 1 if r_idx > 0 else 0
+                hi = r_idx + 3 if r_idx + 3 < n_route else n_route
+                for cand_i in range(lo, hi):
+                    if route[cand_i] == road_id:
                         cur_i = cand_i
                         break
             dist = rem_on_lane
             use_exact_lane = True
 
-        while cur_i + 1 < n_route and dist <= max_dist:
+        v_lidx = veh.lane_index
+        n_m1 = n_route - 1
+        while cur_i < n_m1 and dist <= max_dist:
             e_from = route[cur_i]
             e_to = route[cur_i + 1]
-            lane_idx = int(veh.lane_index) if use_exact_lane else 0
-            hit = self._lookup_edge_pair_link(e_from, lane_idx, e_to)
+            lane_idx = v_lidx if use_exact_lane else 0
+            hit = conn_lane_to_link.get((e_from, lane_idx, e_to))
+            if hit is None:
+                hit = self._lookup_edge_pair_link(e_from, lane_idx, e_to)
             if hit is not None:
                 jid, lidx = hit
                 if jid not in seen_jids:
-                    results.append((jid, lidx, float(dist), False))
+                    results.append((jid, lidx, dist, False))
                     seen_jids.add(jid)
-                via_lane = self.junction_links[jid][lidx].via_lane
-                dist += float(self.lane_lengths.get(via_lane, 0.0))
+                via_lane = junction_links[jid][lidx].via_lane
+                dist += lane_lengths.get(via_lane, 0.0)
             else:
-                dist += float(self.all_conn_via_lengths.get((e_from, e_to), 0.0))
-            dist += float(self.edge_lengths.get(e_to, 0.0))
+                dist += all_conn_via_lengths.get((e_from, e_to), 0.0)
+            dist += edge_lengths.get(e_to, 0.0)
             cur_i += 1
             use_exact_lane = False
 

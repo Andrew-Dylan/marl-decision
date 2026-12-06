@@ -96,7 +96,7 @@ class CollisionRecord:
     collision_type: str = ""
 
 
-@dataclass
+@dataclass(slots=True)
 class VehicleState:
     """Pure-Python per-vehicle snapshot decoupled from TraCI/libsumo.
 
@@ -142,15 +142,31 @@ class VehicleState:
     allowed_speed: float = 13.89
     route: tuple[str, ...] = ()
     route_index: int = 0
+    _ux: float = field(default=0.0, init=False, repr=False)
+    _uy: float = field(default=1.0, init=False, repr=False)
+    _hl: float = field(default=2.25, init=False, repr=False)
+    _hw: float = field(default=0.9, init=False, repr=False)
+    _radius: float = field(default=2.4233241632105268, init=False, repr=False)
+    _leader_id: str | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         rad = math.radians(float(self.angle_deg))
+        ux = math.sin(rad)
+        uy = math.cos(rad)
+        hl = 0.5 * max(0.0, float(self.length))
+        hw = 0.5 * max(0.0, float(self.width))
+        self._ux = ux
+        self._uy = uy
+        self._hl = hl
+        self._hw = hw
+        self._radius = math.hypot(hl, hw)
+        self._leader_id = None
         if self.vx is None:
-            self.vx = float(self.speed) * math.sin(rad)
+            self.vx = float(self.speed) * ux
         else:
             self.vx = float(self.vx)
         if self.vy is None:
-            self.vy = float(self.speed) * math.cos(rad)
+            self.vy = float(self.speed) * uy
         else:
             self.vy = float(self.vy)
         if len(self.next_turn_intent) == 3:
@@ -163,7 +179,7 @@ class VehicleState:
             self.next_turn_intent = (0.0, 1.0, 0.0)
 
 
-@dataclass
+@dataclass(slots=True)
 class SimSnapshot:
     """Pure-Python simulation state for one 0.1s physics sub-step."""
 
@@ -176,8 +192,16 @@ class SimSnapshot:
     arrived_ids: tuple[str, ...] = ()
     edge_vehicle_counts: dict[str, int] = field(default_factory=dict)
     tls_states: dict[str, tuple[float, float]] = field(default_factory=dict)
+    _av_ttc_cache: dict[tuple[float, float], dict[str, float]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _cyc_vis_cache: dict[tuple[float, float, int, str], dict[tuple[str, str], bool]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
+        self._av_ttc_cache = {}
+        self._cyc_vis_cache = {}
         self.av_ids = tuple(self.av_ids)
         self.cyclist_ids = tuple(self.cyclist_ids)
         self.collisions = tuple(self.collisions)
@@ -256,6 +280,89 @@ def compute_2d_ttc(
     return float(horizon)
 
 
+def _obb_distance_raw(
+    x1: float,
+    y1: float,
+    u1x: float,
+    u1y: float,
+    hl1: float,
+    hw1: float,
+    x2: float,
+    y2: float,
+    u2x: float,
+    u2y: float,
+    hl2: float,
+    hw2: float,
+) -> float:
+    """Fast pure-float 2D Euclidean surface-to-surface distance between two OBBs."""
+    n1x = -u1y
+    n1y = u1x
+    n2x = -u2y
+    n2y = u2x
+
+    rx = x2 - x1
+    ry = y2 - y1
+
+    c12 = abs(u1x * u2x + u1y * u2y)
+    s12 = abs(u1x * n2x + u1y * n2y)
+
+    if not (
+        abs(rx * u1x + ry * u1y) > hl1 + hl2 * c12 + hw2 * s12
+        or abs(rx * n1x + ry * n1y) > hw1 + hl2 * s12 + hw2 * c12
+        or abs(rx * u2x + ry * u2y) > hl1 * c12 + hw1 * s12 + hl2
+        or abs(rx * n2x + ry * n2y) > hl1 * s12 + hw1 * c12 + hw2
+    ):
+        return 0.0
+
+    min_dist_sq = math.inf
+
+    # 4 corners of box 2 projected into box 1 frame
+    l2x = hl2 * u2x
+    l2y = hl2 * u2y
+    w2x = hw2 * n2x
+    w2y = hw2 * n2y
+    for dx, dy in (
+        (rx - l2x - w2x, ry - l2y - w2y),
+        (rx - l2x + w2x, ry - l2y + w2y),
+        (rx + l2x - w2x, ry + l2y - w2y),
+        (rx + l2x + w2x, ry + l2y + w2y),
+    ):
+        ex = abs(dx * u1x + dy * u1y) - hl1
+        if ex < 0.0:
+            ex = 0.0
+        ey = abs(dx * n1x + dy * n1y) - hw1
+        if ey < 0.0:
+            ey = 0.0
+        d_sq = ex * ex + ey * ey
+        if d_sq < min_dist_sq:
+            min_dist_sq = d_sq
+
+    # 4 corners of box 1 projected into box 2 frame
+    l1x = hl1 * u1x
+    l1y = hl1 * u1y
+    w1x = hw1 * n1x
+    w1y = hw1 * n1y
+    nrx = -rx
+    nry = -ry
+    for dx, dy in (
+        (nrx - l1x - w1x, nry - l1y - w1y),
+        (nrx - l1x + w1x, nry - l1y + w1y),
+        (nrx + l1x - w1x, nry + l1y - w1y),
+        (nrx + l1x + w1x, nry + l1y + w1y),
+    ):
+        ex = abs(dx * u2x + dy * u2y) - hl2
+        if ex < 0.0:
+            ex = 0.0
+        ey = abs(dx * n2x + dy * n2y) - hw2
+        if ey < 0.0:
+            ey = 0.0
+        d_sq = ex * ex + ey * ey
+        if d_sq < min_dist_sq:
+            min_dist_sq = d_sq
+
+    return math.sqrt(min_dist_sq)
+
+
 def compute_obb_distance(v1: VehicleState, v2: VehicleState) -> float:
     """Compute exact 2D Euclidean surface-to-surface distance between two vehicle OBBs.
 
@@ -263,61 +370,172 @@ def compute_obb_distance(v1: VehicleState, v2: VehicleState) -> float:
     returns the exact minimum Euclidean distance in meters between their boundaries.
     Invariant to translation, rigid rotation, and argument order.
     """
-    hl1 = 0.5 * max(0.0, float(v1.length))
-    hw1 = 0.5 * max(0.0, float(v1.width))
-    hl2 = 0.5 * max(0.0, float(v2.length))
-    hw2 = 0.5 * max(0.0, float(v2.width))
+    return _obb_distance_raw(
+        v1.x,
+        v1.y,
+        v1._ux,
+        v1._uy,
+        v1._hl,
+        v1._hw,
+        v2.x,
+        v2.y,
+        v2._ux,
+        v2._uy,
+        v2._hl,
+        v2._hw,
+    )
 
-    rad1 = math.radians(float(v1.angle_deg))
-    u1x = math.sin(rad1)
-    u1y = math.cos(rad1)
+
+def _obb_ttc_raw(
+    x1: float,
+    y1: float,
+    v1x: float,
+    v1y: float,
+    u1x: float,
+    u1y: float,
+    hl1: float,
+    hw1: float,
+    r1: float,
+    x2: float,
+    y2: float,
+    v2x: float,
+    v2y: float,
+    u2x: float,
+    u2y: float,
+    hl2: float,
+    hw2: float,
+    r2: float,
+    half_margin: float,
+    h: float,
+) -> float:
+    """Fast pure-float continuous 2D swept OBB/SAT TTC with exact circumcircle broad-phase."""
+    rx = x2 - x1
+    ry = y2 - y1
+    wx = v2x - v1x
+    wy = v2y - v1y
+
+    # Exact circumcircle broad-phase: if inflated bounding circles stay strictly
+    # separated over all t in [0, h], exact SAT is guaranteed to return h.
+    r_bound = r1 + r2 + half_margin * 2.84
+    rb_sq = r_bound * r_bound
+    dist_sq = rx * rx + ry * ry
+    if dist_sq > rb_sq:
+        r_dot_w = rx * wx + ry * wy
+        if r_dot_w >= 0.0:
+            return h
+        v_rel_sq = wx * wx + wy * wy
+        if v_rel_sq <= 1e-12:
+            return h
+        t_star = -r_dot_w / v_rel_sq
+        if t_star > h:
+            t_star = h
+        cx = rx + wx * t_star
+        cy = ry + wy * t_star
+        if cx * cx + cy * cy > rb_sq:
+            return h
+
+    ihl1 = hl1 + half_margin
+    ihw1 = hw1 + half_margin
+    ihl2 = hl2 + half_margin
+    ihw2 = hw2 + half_margin
+
     n1x = -u1y
     n1y = u1x
-
-    rad2 = math.radians(float(v2.angle_deg))
-    u2x = math.sin(rad2)
-    u2y = math.cos(rad2)
     n2x = -u2y
     n2y = u2x
-
-    rx = float(v2.x) - float(v1.x)
-    ry = float(v2.y) - float(v1.y)
 
     c12 = abs(u1x * u2x + u1y * u2y)
     s12 = abs(u1x * n2x + u1y * n2y)
 
-    separated = (
-        abs(rx * u1x + ry * u1y) > hl1 + hl2 * c12 + hw2 * s12
-        or abs(rx * n1x + ry * n1y) > hw1 + hl2 * s12 + hw2 * c12
-        or abs(rx * u2x + ry * u2y) > hl1 * c12 + hw1 * s12 + hl2
-        or abs(rx * n2x + ry * n2y) > hl1 * s12 + hw1 * c12 + hw2
-    )
-    if not separated:
-        return 0.0
+    t_enter = 0.0
+    t_exit = h
 
-    min_dist_sq = math.inf
+    # Axis 1: u1
+    r = ihl1 + ihl2 * c12 + ihw2 * s12
+    d0 = rx * u1x + ry * u1y
+    dv = wx * u1x + wy * u1y
+    if abs(dv) <= 1e-12:
+        if abs(d0) > r:
+            return h
+    else:
+        inv_dv = 1.0 / dv
+        t0 = (-r - d0) * inv_dv
+        t1 = (r - d0) * inv_dv
+        if t0 > t1:
+            t0, t1 = t1, t0
+        if t0 > t_enter:
+            t_enter = t0
+        if t1 < t_exit:
+            t_exit = t1
+        if t_enter > t_exit:
+            return h
 
-    for sl in (-1.0, 1.0):
-        for sw in (-1.0, 1.0):
-            dx = rx + sl * hl2 * u2x + sw * hw2 * n2x
-            dy = ry + sl * hl2 * u2y + sw * hw2 * n2y
-            ex = max(0.0, abs(dx * u1x + dy * u1y) - hl1)
-            ey = max(0.0, abs(dx * n1x + dy * n1y) - hw1)
-            d_sq = ex * ex + ey * ey
-            if d_sq < min_dist_sq:
-                min_dist_sq = d_sq
+    # Axis 2: n1
+    r = ihw1 + ihl2 * s12 + ihw2 * c12
+    d0 = rx * n1x + ry * n1y
+    dv = wx * n1x + wy * n1y
+    if abs(dv) <= 1e-12:
+        if abs(d0) > r:
+            return h
+    else:
+        inv_dv = 1.0 / dv
+        t0 = (-r - d0) * inv_dv
+        t1 = (r - d0) * inv_dv
+        if t0 > t1:
+            t0, t1 = t1, t0
+        if t0 > t_enter:
+            t_enter = t0
+        if t1 < t_exit:
+            t_exit = t1
+        if t_enter > t_exit:
+            return h
 
-    for sl in (-1.0, 1.0):
-        for sw in (-1.0, 1.0):
-            dx = -rx + sl * hl1 * u1x + sw * hw1 * n1x
-            dy = -ry + sl * hl1 * u1y + sw * hw1 * n1y
-            ex = max(0.0, abs(dx * u2x + dy * u2y) - hl2)
-            ey = max(0.0, abs(dx * n2x + dy * n2y) - hw2)
-            d_sq = ex * ex + ey * ey
-            if d_sq < min_dist_sq:
-                min_dist_sq = d_sq
+    # Axis 3: u2
+    r = ihl1 * c12 + ihw1 * s12 + ihl2
+    d0 = rx * u2x + ry * u2y
+    dv = wx * u2x + wy * u2y
+    if abs(dv) <= 1e-12:
+        if abs(d0) > r:
+            return h
+    else:
+        inv_dv = 1.0 / dv
+        t0 = (-r - d0) * inv_dv
+        t1 = (r - d0) * inv_dv
+        if t0 > t1:
+            t0, t1 = t1, t0
+        if t0 > t_enter:
+            t_enter = t0
+        if t1 < t_exit:
+            t_exit = t1
+        if t_enter > t_exit:
+            return h
 
-    return math.sqrt(min_dist_sq)
+    # Axis 4: n2
+    r = ihl1 * s12 + ihw1 * c12 + ihw2
+    d0 = rx * n2x + ry * n2y
+    dv = wx * n2x + wy * n2y
+    if abs(dv) <= 1e-12:
+        if abs(d0) > r:
+            return h
+    else:
+        inv_dv = 1.0 / dv
+        t0 = (-r - d0) * inv_dv
+        t1 = (r - d0) * inv_dv
+        if t0 > t1:
+            t0, t1 = t1, t0
+        if t0 > t_enter:
+            t_enter = t0
+        if t1 < t_exit:
+            t_exit = t1
+        if t_enter > t_exit:
+            return h
+
+    if t_enter <= 0.0:
+        if dist_sq <= 1e-12:
+            return 0.0
+        return 0.0 if (rx * wx + ry * wy) < 0.0 else h
+
+    return t_enter
 
 
 def compute_obb_ttc(
@@ -346,75 +564,34 @@ def compute_obb_ttc(
         - ``float(horizon)`` otherwise (separated on at least one axis over
           ``[0.0, horizon]``, or overlapping at ``t = 0`` while moving apart / stationary).
     """
-    h = max(0.0, float(horizon))
-    half_margin = 0.5 * max(0.0, float(margin))
-
-    hl1 = 0.5 * max(0.0, float(v1.length)) + half_margin
-    hw1 = 0.5 * max(0.0, float(v1.width)) + half_margin
-    hl2 = 0.5 * max(0.0, float(v2.length)) + half_margin
-    hw2 = 0.5 * max(0.0, float(v2.width)) + half_margin
-
-    rad1 = math.radians(float(v1.angle_deg))
-    u1x = math.sin(rad1)
-    u1y = math.cos(rad1)
-    n1x = -u1y
-    n1y = u1x
-
-    rad2 = math.radians(float(v2.angle_deg))
-    u2x = math.sin(rad2)
-    u2y = math.cos(rad2)
-    n2x = -u2y
-    n2y = u2x
-
-    v1x = float(v1.vx) if v1.vx is not None else float(v1.speed) * u1x
-    v1y = float(v1.vy) if v1.vy is not None else float(v1.speed) * u1y
-    v2x = float(v2.vx) if v2.vx is not None else float(v2.speed) * u2x
-    v2y = float(v2.vy) if v2.vy is not None else float(v2.speed) * u2y
-
-    rx = float(v2.x) - float(v1.x)
-    ry = float(v2.y) - float(v1.y)
-    wx = v2x - v1x
-    wy = v2y - v1y
-
-    c12 = abs(u1x * u2x + u1y * u2y)
-    s12 = abs(u1x * n2x + u1y * n2y)
-
-    t_enter = 0.0
-    t_exit = h
-
-    for ax, ay, r in (
-        (u1x, u1y, hl1 + hl2 * c12 + hw2 * s12),
-        (n1x, n1y, hw1 + hl2 * s12 + hw2 * c12),
-        (u2x, u2y, hl1 * c12 + hw1 * s12 + hl2),
-        (n2x, n2y, hl1 * s12 + hw1 * c12 + hw2),
-    ):
-        d0 = rx * ax + ry * ay
-        dv = wx * ax + wy * ay
-        if abs(dv) <= 1e-12:
-            if abs(d0) > r:
-                return h
-            continue
-
-        t0 = (-r - d0) / dv
-        t1 = (r - d0) / dv
-        if t0 > t1:
-            t0, t1 = t1, t0
-
-        if t0 > t_enter:
-            t_enter = t0
-        if t1 < t_exit:
-            t_exit = t1
-        if t_enter > t_exit:
-            return h
-
-    if t_enter <= 0.0:
-        dist_sq = rx * rx + ry * ry
-        if dist_sq <= 1e-12:
-            return 0.0
-        r_dot_w = rx * wx + ry * wy
-        return 0.0 if r_dot_w < 0.0 else h
-
-    return float(t_enter)
+    h = 0.0 if horizon < 0.0 else float(horizon)
+    half_margin = 0.0 if margin < 0.0 else 0.5 * float(margin)
+    v1x = v1.vx if v1.vx is not None else v1.speed * v1._ux
+    v1y = v1.vy if v1.vy is not None else v1.speed * v1._uy
+    v2x = v2.vx if v2.vx is not None else v2.speed * v2._ux
+    v2y = v2.vy if v2.vy is not None else v2.speed * v2._uy
+    return _obb_ttc_raw(
+        v1.x,
+        v1.y,
+        v1x,
+        v1y,
+        v1._ux,
+        v1._uy,
+        v1._hl,
+        v1._hw,
+        v1._radius,
+        v2.x,
+        v2.y,
+        v2x,
+        v2y,
+        v2._ux,
+        v2._uy,
+        v2._hl,
+        v2._hw,
+        v2._radius,
+        half_margin,
+        h,
+    )
 
 
 def is_forward_or_crossing_conflict(ego: VehicleState, other: VehicleState) -> bool:
@@ -428,23 +605,15 @@ def is_forward_or_crossing_conflict(ego: VehicleState, other: VehicleState) -> b
 
     Invariant to translation and rigid rotation.
     """
-    if float(ego.speed) < 0.25 and float(other.speed) < 0.25:
+    if ego.speed < 0.25 and other.speed < 0.25:
         return False
 
-    rad_ego = math.radians(float(ego.angle_deg))
-    hx_ego = math.sin(rad_ego)
-    hy_ego = math.cos(rad_ego)
-
-    rad_other = math.radians(float(other.angle_deg))
-    hx_other = math.sin(rad_other)
-    hy_other = math.cos(rad_other)
-
-    dx = float(other.x) - float(ego.x)
-    dy = float(other.y) - float(ego.y)
+    hx_ego = ego._ux
+    hy_ego = ego._uy
+    dx = other.x - ego.x
+    dy = other.y - ego.y
     rel_long = dx * hx_ego + dy * hy_ego
-    cos_hdg = hx_ego * hx_other + hy_ego * hy_other
-
-    if rel_long < -0.5 * max(0.0, float(ego.length)) and cos_hdg > 0.7:
+    if rel_long < -ego._hl and (hx_ego * other._ux + hy_ego * other._uy) > 0.7:
         return False
 
     return True
@@ -499,6 +668,109 @@ def _connection_direction_between(
         return None
 
 
+class SnapshotStaticCache:
+    """Persistent static network and per-episode vehicle metadata cache for :func:`collect_snapshot`.
+
+    Network geometry (edge/lane lengths, lane counts, conflict junctions, connection directions,
+    route suffix lengths) is immutable across episodes for a given SUMO ``.net.xml``; per-episode
+    vehicle dimensions and TLS IDs are cleared via :meth:`reset_episode`.
+    """
+
+    def __init__(self, net: Any = None) -> None:
+        self.net = net
+        self.edge_lengths: dict[str, float] = {}
+        self.lane_lengths: dict[str, float] = {}
+        self.edge_num_lanes: dict[str, int] = {}
+        self.edge_to_conflict: dict[str, bool] = {}
+        self.edge_to_branch: dict[str, bool] = {}
+        self.conn_dir: dict[tuple[str, str], str | None] = {}
+        self.conn_via_dir: dict[tuple[str, str, str, str], tuple[str | None, bool]] = {}
+        self.route_suffix: dict[tuple[str, ...], tuple[float, ...]] = {}
+        # Per-episode resettable metadata
+        self.veh_geom: dict[str, tuple[float, float, float]] = {}
+        self.tls_ids: tuple[str, ...] | None = None
+
+        if net is not None:
+            try:
+                for edge in net.getEdges():
+                    eid = str(edge.getID())
+                    elen = max(0.0, float(edge.getLength()))
+                    self.edge_lengths[eid] = elen
+                    self.edge_num_lanes[eid] = max(1, int(edge.getLaneNumber()))
+                    to_node = edge.getToNode()
+                    if to_node is None:
+                        self.edge_to_conflict[eid] = False
+                        self.edge_to_branch[eid] = False
+                    else:
+                        ntype = str(to_node.getType())
+                        if ntype == "dead_end":
+                            self.edge_to_conflict[eid] = False
+                        elif ntype == "traffic_light":
+                            self.edge_to_conflict[eid] = True
+                        else:
+                            self.edge_to_conflict[eid] = (
+                                len(to_node.getIncoming()) > 1 or len(to_node.getOutgoing()) > 1
+                            )
+                        pass_in = sum(1 for e in to_node.getIncoming() if e.allows("passenger"))
+                        pass_out = sum(1 for e in to_node.getOutgoing() if e.allows("passenger"))
+                        self.edge_to_branch[eid] = (pass_in >= 2) or (pass_out >= 2)
+            except Exception:
+                pass
+
+    def reset_episode(self) -> None:
+        """Clear per-episode vehicle metadata while preserving immutable map geometry caches."""
+        self.veh_geom.clear()
+        self.tls_ids = None
+
+    def get_conn_dir(self, from_edge_id: str, to_edge_id: str) -> str | None:
+        key = (from_edge_id, to_edge_id)
+        if key in self.conn_dir:
+            return self.conn_dir[key]
+        val = (
+            _connection_direction_between(self.net, from_edge_id, to_edge_id)
+            if self.net is not None
+            else None
+        )
+        self.conn_dir[key] = val
+        return val
+
+    def get_conn_via_dir(
+        self, from_edge_id: str, to_edge_id: str, via_lane_id: str, via_road_id: str
+    ) -> tuple[str | None, bool]:
+        key = (from_edge_id, to_edge_id, via_lane_id, via_road_id)
+        cached = self.conn_via_dir.get(key)
+        if cached is not None:
+            return cached
+        if self.net is None:
+            res = (None, False)
+            self.conn_via_dir[key] = res
+            return res
+        d_exact = _connection_direction_between(
+            self.net,
+            from_edge_id,
+            to_edge_id,
+            via_lane_id=via_lane_id or None,
+            via_road_id=via_road_id or None,
+        )
+        exact_via = False
+        if d_exact is not None:
+            try:
+                conns = self.net.getEdge(from_edge_id).getOutgoing().get(
+                    self.net.getEdge(to_edge_id), ()
+                )
+                prefix = f"{via_road_id}_" if via_road_id else ""
+                exact_via = any(
+                    str(c.getViaLaneID()) == via_lane_id
+                    or (prefix and str(c.getViaLaneID()).startswith(prefix))
+                    for c in conns
+                )
+            except Exception:
+                exact_via = False
+        res = (d_exact, exact_via)
+        self.conn_via_dir[key] = res
+        return res
+
+
 def _extract_next_turn_intent(
     conn: Any,
     vid: str,
@@ -511,75 +783,100 @@ def _extract_next_turn_intent(
     is_in_junction: bool = False,
     rem_on_lane: float = 0.0,
     perception_range: float = 60.0,
+    static_cache: SnapshotStaticCache | None = None,
 ) -> tuple[float, float, float]:
     """Extract route-aware turn intent, holding active turn direction while inside a junction."""
     if net is not None and route and 0 <= route_index < len(route):
-        # Case 1: Vehicle is currently traversing an internal junction lane `:J_...`.
-        # Match the active route transition (route[i] -> route[i+1]) via its internal lane/road ID
-        # so left/right turn intent does NOT prematurely flip back to straight mid-junction.
         if is_in_junction or road_id.startswith(":"):
-            candidate_pairs: list[tuple[str, str]] = []
+            n_r = len(route)
             for idx in (route_index, route_index - 1, route_index + 1):
-                if 0 <= idx < len(route) - 1:
-                    candidate_pairs.append((str(route[idx]), str(route[idx + 1])))
-            for fe_id, te_id in candidate_pairs:
-                d_exact = _connection_direction_between(
-                    net, fe_id, te_id, via_lane_id=lane_id or None, via_road_id=road_id or None
-                )
-                if d_exact is not None:
-                    # Prefer exact via-lane/via-road match
-                    try:
-                        conns = net.getEdge(fe_id).getOutgoing().get(net.getEdge(te_id), ())
-                        if any(
-                            str(c.getViaLaneID()) == lane_id
-                            or (road_id and str(c.getViaLaneID()).startswith(f"{road_id}_"))
-                            for c in conns
-                        ):
+                if 0 <= idx < n_r - 1:
+                    fe_id = route[idx]
+                    te_id = route[idx + 1]
+                    if static_cache is not None:
+                        d_exact, exact_via = static_cache.get_conn_via_dir(
+                            fe_id, te_id, lane_id, road_id
+                        )
+                        if d_exact is not None and exact_via:
                             return _direction_to_turn_intent(d_exact)
-                    except Exception:
-                        pass
-            if 0 <= route_index < len(route) - 1:
-                d_cur = _connection_direction_between(
-                    net, str(route[route_index]), str(route[route_index + 1])
+                    else:
+                        d_exact = _connection_direction_between(
+                            net,
+                            fe_id,
+                            te_id,
+                            via_lane_id=lane_id or None,
+                            via_road_id=road_id or None,
+                        )
+                        if d_exact is not None:
+                            try:
+                                conns = net.getEdge(fe_id).getOutgoing().get(net.getEdge(te_id), ())
+                                if any(
+                                    str(c.getViaLaneID()) == lane_id
+                                    or (road_id and str(c.getViaLaneID()).startswith(f"{road_id}_"))
+                                    for c in conns
+                                ):
+                                    return _direction_to_turn_intent(d_exact)
+                            except Exception:
+                                pass
+            if 0 <= route_index < n_r - 1:
+                fe_id = route[route_index]
+                te_id = route[route_index + 1]
+                d_cur = (
+                    static_cache.get_conn_dir(fe_id, te_id)
+                    if static_cache is not None
+                    else _connection_direction_between(net, fe_id, te_id)
                 )
                 if d_cur is not None:
                     return _direction_to_turn_intent(d_cur)
         else:
-            # Case 2: Approaching along normal route edges. Walk forward along the vehicle's
-            # actual route within perception_range and report the first turning connection or
-            # true multi-arm passenger junction (skipping straight micro bike-crossing split stubs).
-            dist_ahead = max(0.0, float(rem_on_lane))
+            dist_ahead = 0.0 if rem_on_lane < 0.0 else float(rem_on_lane)
             first_branch_dir: str | None = None
-            for idx in range(route_index, len(route) - 1):
-                if idx > route_index and dist_ahead > float(perception_range):
+            n_r = len(route)
+            sc_elens = static_cache.edge_lengths if static_cache is not None else None
+            sc_branch = static_cache.edge_to_branch if static_cache is not None else None
+            for idx in range(route_index, n_r - 1):
+                if idx > route_index and dist_ahead > perception_range:
                     break
-                fe_id = str(route[idx])
-                te_id = str(route[idx + 1])
-                d = _connection_direction_between(net, fe_id, te_id)
+                fe_id = route[idx]
+                te_id = route[idx + 1]
+                d = (
+                    static_cache.get_conn_dir(fe_id, te_id)
+                    if static_cache is not None
+                    else _connection_direction_between(net, fe_id, te_id)
+                )
                 if d is not None:
                     if d in ("l", "L", "r", "R", "t"):
                         return _direction_to_turn_intent(d)
-                    try:
-                        node = net.getEdge(fe_id).getToNode()
-                        pass_in = sum(1 for e in node.getIncoming() if e.allows("passenger"))
-                        pass_out = sum(1 for e in node.getOutgoing() if e.allows("passenger"))
-                        if pass_in >= 2 or pass_out >= 2:
-                            if first_branch_dir is None:
-                                first_branch_dir = d
-                            # Only commit to straight at a real passenger junction if no turn
-                            # occurs immediately after a <5m micro-stub of the same cluster.
+                    is_branch = False
+                    if sc_branch is not None and fe_id in sc_branch:
+                        is_branch = sc_branch[fe_id]
+                    else:
+                        try:
+                            node = net.getEdge(fe_id).getToNode()
+                            pass_in = sum(1 for e in node.getIncoming() if e.allows("passenger"))
+                            pass_out = sum(1 for e in node.getOutgoing() if e.allows("passenger"))
+                            is_branch = (pass_in >= 2) or (pass_out >= 2)
+                        except Exception:
+                            is_branch = False
+                    if is_branch:
+                        if first_branch_dir is None:
+                            first_branch_dir = d
+                        if sc_elens is not None and te_id in sc_elens:
+                            te_len = sc_elens[te_id]
+                        else:
                             try:
                                 te_len = float(net.getEdge(te_id).getLength())
                             except Exception:
                                 te_len = 10.0
-                            if te_len >= 5.0 or idx == len(route) - 2:
-                                return _direction_to_turn_intent(d)
+                        if te_len >= 5.0 or idx == n_r - 2:
+                            return _direction_to_turn_intent(d)
+                if sc_elens is not None and te_id in sc_elens:
+                    dist_ahead += sc_elens[te_id]
+                else:
+                    try:
+                        dist_ahead += float(net.getEdge(te_id).getLength())
                     except Exception:
-                        pass
-                try:
-                    dist_ahead += float(net.getEdge(te_id).getLength())
-                except Exception:
-                    break
+                        break
             if first_branch_dir is not None:
                 return _direction_to_turn_intent(first_branch_dir)
             return (0.0, 1.0, 0.0)
@@ -647,6 +944,8 @@ def _dist_to_upcoming_junction(
     route_index: int,
     net: Any,
     perception_range: float,
+    *,
+    static_cache: SnapshotStaticCache | None = None,
 ) -> float:
     if road_id.startswith(":"):
         return 0.0
@@ -654,6 +953,27 @@ def _dist_to_upcoming_junction(
     remaining = max(0.0, lane_length - lane_pos)
     if net is None or not road_id:
         return min(remaining, perception_range)
+
+    if static_cache is not None and road_id in static_cache.edge_to_conflict:
+        if static_cache.edge_to_conflict[road_id]:
+            return min(remaining, perception_range)
+        dist = remaining
+        if route and 0 <= route_index < len(route):
+            elens = static_cache.edge_lengths
+            econf = static_cache.edge_to_conflict
+            for next_edge_id in route[route_index + 1 :]:
+                if dist >= perception_range:
+                    return float(perception_range)
+                elen = elens.get(next_edge_id)
+                if elen is None:
+                    try:
+                        elen = float(net.getEdge(next_edge_id).getLength())
+                    except Exception:
+                        break
+                dist += elen
+                if econf.get(next_edge_id, False):
+                    return min(dist, perception_range)
+        return min(dist, perception_range)
 
     try:
         edge = net.getEdge(road_id)
@@ -720,6 +1040,9 @@ def collect_snapshot(
     monitored_edges: Sequence[str] | None = None,
     vclass_cache: dict[str, str] | None = None,
     route_cache: dict[str, tuple[str, ...]] | None = None,
+    static_cache: SnapshotStaticCache | None = None,
+    only_av_allowed_speed: bool = False,
+    collect_tls_states: bool = True,
 ) -> SimSnapshot:
     """Collect a pure-Python ``SimSnapshot`` from an active ``traci``/``libsumo`` connection."""
     sim_time = float(conn.simulation.getTime())
@@ -730,124 +1053,197 @@ def collect_snapshot(
     av_id_tuple = tuple(str(a) for a in av_ids)
     av_id_set = set(av_id_tuple)
 
-    edge_len_cache: dict[str, float] = {}
-    route_suffix_cache: dict[tuple[str, ...], tuple[float, ...]] = {}
+    if static_cache is not None:
+        edge_len_cache = static_cache.edge_lengths
+        lane_len_cache = static_cache.lane_lengths
+        edge_num_lanes_cache = static_cache.edge_num_lanes
+        route_suffix_cache = static_cache.route_suffix
+        veh_geom_cache = static_cache.veh_geom
+    else:
+        edge_len_cache = {}
+        lane_len_cache = {}
+        edge_num_lanes_cache = {}
+        route_suffix_cache = {}
+        veh_geom_cache = None
+
+    veh_api = conn.vehicle
+    lane_api = conn.lane
+    get_pos = veh_api.getPosition
+    get_spd = veh_api.getSpeed
+    get_ang = veh_api.getAngle
+    get_acc = veh_api.getAcceleration
+    get_vclass = veh_api.getVehicleClass
+    get_road = veh_api.getRoadID
+    get_lane = veh_api.getLaneID
+    get_lidx = veh_api.getLaneIndex
+    get_lpos = veh_api.getLanePosition
+    get_dist = veh_api.getDistance
+    get_len = veh_api.getLength
+    get_wid = veh_api.getWidth
+    get_mspd = veh_api.getMaxSpeed
+    get_allowed = veh_api.getAllowedSpeed
+    get_ridx = veh_api.getRouteIndex
+    get_route = veh_api.getRoute
+    get_ldr = veh_api.getLeader
+    get_tls = veh_api.getNextTLS
+    radians = math.radians
+    sin = math.sin
+    cos = math.cos
+    hypot = math.hypot
+    isfinite = math.isfinite
+    vs_new = VehicleState.__new__
     vehicles: dict[str, VehicleState] = {}
     cyclist_ids_list: list[str] = []
     edge_counts: dict[str, int] = {str(e): 0 for e in (monitored_edges or ())}
 
     for vid in active_ids:
         is_av = vid in av_id_set
-        pos = conn.vehicle.getPosition(vid)
+        pos = get_pos(vid)
         front_x, front_y = float(pos[0]), float(pos[1])
-        speed = float(conn.vehicle.getSpeed(vid))
-        angle_deg = float(conn.vehicle.getAngle(vid))
-        rad = math.radians(angle_deg)
-        hx = math.sin(rad)
-        hy = math.cos(rad)
+        speed = float(get_spd(vid))
+        angle_deg = float(get_ang(vid))
+        rad = radians(angle_deg)
+        hx = sin(rad)
+        hy = cos(rad)
         vx = speed * hx
         vy = speed * hy
-        raw_accel = float(conn.vehicle.getAcceleration(vid))
-        if not math.isfinite(raw_accel):
+        raw_accel = float(get_acc(vid))
+        if not isfinite(raw_accel):
             accel = 0.0
         else:
             # Clamp to physical bounds to protect against Unity MoveToXY teleport spikes.
-            accel = max(-6.0, min(4.0, raw_accel))
+            accel = -6.0 if raw_accel < -6.0 else (4.0 if raw_accel > 4.0 else raw_accel)
         if vclass_cache is not None and vid in vclass_cache:
             vclass = vclass_cache[vid]
         else:
-            vclass = str(conn.vehicle.getVehicleClass(vid))
+            vclass = str(get_vclass(vid))
             if vclass_cache is not None:
                 vclass_cache[vid] = vclass
+        is_cyc = vclass == cyclist_vclass
 
-        road_id = str(conn.vehicle.getRoadID(vid))
-        lane_id = str(conn.vehicle.getLaneID(vid))
-        lane_index = int(conn.vehicle.getLaneIndex(vid))
-        lane_pos = float(conn.vehicle.getLanePosition(vid))
-        dist_traveled = max(0.0, float(conn.vehicle.getDistance(vid))) if is_av else 0.0
-        length = float(conn.vehicle.getLength(vid))
-        width = float(conn.vehicle.getWidth(vid))
-        max_speed = float(conn.vehicle.getMaxSpeed(vid))
+        road_id = str(get_road(vid))
+        lane_id = str(get_lane(vid))
+        lane_index = 0 if (only_av_allowed_speed and is_cyc) else int(get_lidx(vid))
+        lane_pos = 0.0 if (only_av_allowed_speed and is_cyc) else float(get_lpos(vid))
+        dist_traveled = max(0.0, float(get_dist(vid))) if is_av else 0.0
+        if veh_geom_cache is not None and vid in veh_geom_cache:
+            length, width, max_speed = veh_geom_cache[vid]
+        else:
+            length = float(get_len(vid))
+            width = float(get_wid(vid))
+            max_speed = float(get_mspd(vid))
+            if veh_geom_cache is not None:
+                veh_geom_cache[vid] = (length, width, max_speed)
+
         allowed_speed = max_speed
-        try:
-            raw_allowed = float(conn.vehicle.getAllowedSpeed(vid))
-            if math.isfinite(raw_allowed) and raw_allowed > 0.0:
-                allowed_speed = raw_allowed
-        except Exception:
-            allowed_speed = max_speed
+        if is_av or not only_av_allowed_speed:
+            try:
+                raw_allowed = float(get_allowed(vid))
+                if isfinite(raw_allowed) and raw_allowed > 0.0:
+                    allowed_speed = raw_allowed
+            except Exception:
+                allowed_speed = max_speed
         is_in_junction = road_id.startswith(":")
 
         # SUMO getPosition() returns the front bumper center; shift backward along the
         # unit heading (sin(rad), cos(rad)) by 0.5 * length to get the geometric center.
-        x = front_x - 0.5 * length * hx
-        y = front_y - 0.5 * length * hy
+        hl = 0.5 * length if length > 0.0 else 0.0
+        hw = 0.5 * width if width > 0.0 else 0.0
+        x = front_x - hl * hx
+        y = front_y - hl * hy
 
         num_lanes = 1
         lane_length = 1.0
-        if net is not None and road_id and not is_in_junction:
-            try:
-                edge = net.getEdge(road_id)
+        if only_av_allowed_speed and is_cyc:
+            pass
+        elif net is not None and road_id and not is_in_junction:
+            cached_len = edge_len_cache.get(road_id)
+            if cached_len is not None and cached_len > 0.0:
+                lane_length = cached_len
                 if is_av:
-                    num_lanes = int(edge.getLaneNumber())
-                lane_length = max(1e-3, float(edge.getLength()))
-                edge_len_cache[road_id] = lane_length
-            except Exception:
-                num_lanes = 1
-                lane_length = 1.0
-        else:
-            if lane_id:
+                    num_lanes = edge_num_lanes_cache.get(road_id, 1)
+            else:
                 try:
-                    lane_length = max(1e-3, float(conn.lane.getLength(lane_id)))
-                except Exception:
-                    lane_length = 1.0
-            if is_av and road_id and not is_in_junction:
-                try:
-                    num_lanes = max(1, int(conn.edge.getLaneNumber(road_id)))
+                    edge = net.getEdge(road_id)
+                    nl = max(1, int(edge.getLaneNumber()))
+                    edge_num_lanes_cache[road_id] = nl
+                    if is_av:
+                        num_lanes = nl
+                    lane_length = max(1e-3, float(edge.getLength()))
+                    edge_len_cache[road_id] = lane_length
                 except Exception:
                     num_lanes = 1
+                    lane_length = 1.0
+        else:
+            if lane_id:
+                cached_ll = lane_len_cache.get(lane_id)
+                if cached_ll is not None:
+                    lane_length = cached_ll
+                else:
+                    try:
+                        lane_length = max(1e-3, float(lane_api.getLength(lane_id)))
+                        lane_len_cache[lane_id] = lane_length
+                    except Exception:
+                        lane_length = 1.0
+            if is_av and road_id and not is_in_junction:
+                cached_nl = edge_num_lanes_cache.get(road_id)
+                if cached_nl is not None:
+                    num_lanes = cached_nl
+                else:
+                    try:
+                        num_lanes = max(1, int(conn.edge.getLaneNumber(road_id)))
+                        edge_num_lanes_cache[road_id] = num_lanes
+                    except Exception:
+                        num_lanes = 1
 
         route: tuple[str, ...] = ()
         route_idx = 0
-        if route_cache is not None and vid in route_cache:
-            route = route_cache[vid]
-            try:
-                route_idx = int(conn.vehicle.getRouteIndex(vid))
-            except Exception:
-                route_idx = 0
-        else:
-            try:
-                route = tuple(str(e) for e in conn.vehicle.getRoute(vid))
-                route_idx = int(conn.vehicle.getRouteIndex(vid))
-                if route_cache is not None and route:
-                    route_cache[vid] = route
-            except Exception:
-                route = ()
-                route_idx = 0
+        if not (only_av_allowed_speed and is_cyc):
+            if route_cache is not None and vid in route_cache:
+                route = route_cache[vid]
+                try:
+                    route_idx = int(get_ridx(vid))
+                except Exception:
+                    route_idx = 0
+            else:
+                try:
+                    route = tuple(str(e) for e in get_route(vid))
+                    route_idx = int(get_ridx(vid))
+                    if route_cache is not None and route:
+                        route_cache[vid] = route
+                except Exception:
+                    route = ()
+                    route_idx = 0
 
-        rem_on_lane = max(0.0, lane_length - lane_pos)
-        if route:
+        rem_on_lane = lane_length - lane_pos
+        if rem_on_lane < 0.0:
+            rem_on_lane = 0.0
+        if route and (is_av or not only_av_allowed_speed):
             suf = _route_suffix_lengths(conn, net, route, edge_len_cache, route_suffix_cache)
             total_route_len = suf[0]
             if is_av and total_route_len > 1e-3:
                 if dist_traveled > 0.0:
-                    route_progress = min(max(dist_traveled / total_route_len, 0.0), 1.0)
+                    rp = dist_traveled / total_route_len
                 else:
-                    clamped_idx = max(0, min(route_idx, len(route)))
+                    clamped_idx = 0 if route_idx < 0 else (len(route) if route_idx > len(route) else route_idx)
                     completed = (total_route_len - suf[clamped_idx]) + (
                         0.0 if is_in_junction else lane_pos
                     )
-                    route_progress = min(max(completed / total_route_len, 0.0), 1.0)
+                    rp = completed / total_route_len
+                route_progress = 0.0 if rp < 0.0 else (1.0 if rp > 1.0 else rp)
             else:
                 route_progress = 0.0
 
             if 0 <= route_idx < len(route):
                 remaining_distance = rem_on_lane + suf[route_idx + 1]
             else:
-                remaining_distance = max(0.0, total_route_len - dist_traveled)
+                rd = total_route_len - dist_traveled
+                remaining_distance = rd if rd > 0.0 else 0.0
         else:
             route_progress = 0.0
             remaining_distance = rem_on_lane
 
+        leader_id_cached: str | None = None
         if is_av:
             next_turn_intent = _extract_next_turn_intent(
                 conn,
@@ -860,18 +1256,24 @@ def collect_snapshot(
                 is_in_junction=is_in_junction,
                 rem_on_lane=rem_on_lane,
                 perception_range=perception_range,
+                static_cache=static_cache,
             )
 
             leader_gap = float(perception_range)
             try:
-                leader_info = conn.vehicle.getLeader(vid, float(perception_range))
+                leader_info = get_ldr(vid, float(perception_range))
             except Exception:
                 leader_info = None
             if leader_info is not None and len(leader_info) >= 2:
                 leader_id = str(leader_info[0]) if leader_info[0] is not None else ""
                 raw_gap = float(leader_info[1])
-                if leader_id and math.isfinite(raw_gap) and raw_gap >= 0.0:
+                if leader_id and isfinite(raw_gap) and raw_gap >= 0.0:
                     leader_gap = raw_gap
+                    leader_id_cached = leader_id
+                else:
+                    leader_id_cached = ""
+            else:
+                leader_id_cached = ""
 
             dist_to_junction = _dist_to_upcoming_junction(
                 road_id=road_id,
@@ -881,6 +1283,7 @@ def collect_snapshot(
                 route_index=route_idx,
                 net=net,
                 perception_range=perception_range,
+                static_cache=static_cache,
             )
         else:
             next_turn_intent = (0.0, 1.0, 0.0)
@@ -890,9 +1293,9 @@ def collect_snapshot(
         tls_dist = float(perception_range)
         tls_state = ""
         tls_is_green_or_none = True
-        if is_av or vclass == cyclist_vclass:
+        if is_av or (is_cyc and ((not only_av_allowed_speed) or accel < -1.95)):
             try:
-                next_tls = conn.vehicle.getNextTLS(vid)
+                next_tls = get_tls(vid)
             except Exception:
                 next_tls = ()
             if next_tls:
@@ -903,54 +1306,66 @@ def collect_snapshot(
                     tls_state in _GREEN_OR_OFF_TLS_STATES
                 )
 
-        if vclass == cyclist_vclass:
+        if is_cyc:
             cyclist_ids_list.append(vid)
 
         if road_id:
             edge_counts[road_id] = edge_counts.get(road_id, 0) + 1
 
-        vehicles[vid] = VehicleState(
-            veh_id=vid,
-            x=x,
-            y=y,
-            speed=speed,
-            angle_deg=angle_deg,
-            vx=vx,
-            vy=vy,
-            accel=accel,
-            vclass=vclass,
-            is_av=is_av,
-            road_id=road_id,
-            lane_id=lane_id,
-            lane_index=lane_index,
-            num_lanes=num_lanes,
-            lane_pos=lane_pos,
-            lane_length=lane_length,
-            route_progress=route_progress,
-            distance_traveled=dist_traveled,
-            dist_to_junction=dist_to_junction,
-            is_in_junction=is_in_junction,
-            tls_dist=tls_dist,
-            tls_state=tls_state,
-            tls_is_green_or_none=tls_is_green_or_none,
-            length=length,
-            width=width,
-            max_speed=max_speed,
-            remaining_distance=remaining_distance,
-            next_turn_intent=next_turn_intent,
-            leader_gap=leader_gap,
-            allowed_speed=allowed_speed,
-            route=route,
-            route_index=route_idx,
-        )
+        # Construct VehicleState directly reusing already-computed (hx, hy, hl, hw)
+        vs = vs_new(VehicleState)
+        vs.veh_id = vid
+        vs.x = x
+        vs.y = y
+        vs.speed = speed
+        vs.angle_deg = angle_deg
+        vs.vx = vx
+        vs.vy = vy
+        vs.accel = accel
+        vs.vclass = vclass
+        vs.is_av = is_av
+        vs.road_id = road_id
+        vs.lane_id = lane_id
+        vs.lane_index = lane_index
+        vs.num_lanes = num_lanes
+        vs.lane_pos = lane_pos
+        vs.lane_length = lane_length
+        vs.route_progress = route_progress
+        vs.distance_traveled = dist_traveled
+        vs.dist_to_junction = dist_to_junction
+        vs.is_in_junction = is_in_junction
+        vs.tls_dist = tls_dist
+        vs.tls_state = tls_state
+        vs.tls_is_green_or_none = tls_is_green_or_none
+        vs.length = length
+        vs.width = width
+        vs.max_speed = max_speed
+        vs.remaining_distance = remaining_distance
+        vs.next_turn_intent = next_turn_intent
+        vs.leader_gap = leader_gap
+        vs.allowed_speed = allowed_speed
+        vs.route = route
+        vs.route_index = route_idx
+        vs._ux = hx
+        vs._uy = hy
+        vs._hl = hl
+        vs._hw = hw
+        vs._radius = hypot(hl, hw)
+        vs._leader_id = leader_id_cached
+        vehicles[vid] = vs
 
     tls_states: dict[str, tuple[float, float]] = {}
-    tls_api = getattr(conn, "trafficlight", None)
+    tls_api = getattr(conn, "trafficlight", None) if collect_tls_states else None
     if tls_api is not None:
-        try:
-            tls_ids = sorted(str(tid) for tid in tls_api.getIDList())
-        except Exception:
-            tls_ids = []
+        if static_cache is not None and static_cache.tls_ids is not None:
+            tls_ids = static_cache.tls_ids
+        else:
+            try:
+                tls_ids = tuple(sorted(str(tid) for tid in tls_api.getIDList()))
+            except Exception:
+                tls_ids = ()
+            if static_cache is not None:
+                static_cache.tls_ids = tls_ids
         for tls_id in tls_ids:
             try:
                 ryg_state = str(tls_api.getRedYellowGreenState(tls_id))
@@ -1134,11 +1549,9 @@ class ObservationBuilder:
             obs[offset + 1] = 1.0 if ego.tls_is_green_or_none else 0.0
             offset += self.TLS_FEATURES
 
-        # Ego heading frame basis vectors:
-        # SUMO angle_deg: 0 = North (+y), 90 = East (+x), clockwise.
-        rad = math.radians(ego.angle_deg)
-        fx = math.sin(rad)
-        fy = math.cos(rad)
+        # Ego heading frame basis vectors (precomputed in VehicleState.__post_init__)
+        fx = ego._ux
+        fy = ego._uy
         lx = -fy
         ly = fx
 
@@ -1162,6 +1575,18 @@ class ObservationBuilder:
         ego_x = ego.x
         ego_y = ego.y
         cyc_vclass = self.config.cyclist_vclass
+        vis_map: dict[tuple[str, str], bool] | None = None
+        if self.config.cyclist_los_occlusion:
+            vis_key = (
+                r_range,
+                float(self.config.los_min_vis_ratio),
+                int(self.config.los_num_rays),
+                cyc_vclass,
+            )
+            vis_map = snapshot._cyc_vis_cache.get(vis_key)
+            if vis_map is None:
+                vis_map = {}
+                snapshot._cyc_vis_cache[vis_key] = vis_map
         for vid, other in snapshot.vehicles.items():
             if vid == agent_id:
                 continue
@@ -1181,6 +1606,8 @@ class ObservationBuilder:
                         min_vis_ratio=self.config.los_min_vis_ratio,
                         num_rays=self.config.los_num_rays,
                     )
+                    if vis_map is not None:
+                        vis_map[(agent_id, vid)] = bool(vis.visible)
                     if not vis.visible:
                         continue
                     vis_ratio_val = float(vis.vis_ratio)
@@ -1226,9 +1653,8 @@ class ObservationBuilder:
             obs[base + 4] = rel_vlat / 15.0
             obs[base + 5] = min(ttc / ttc_h, 1.0)
             if include_extra:
-                o_rad = math.radians(float(cyc.angle_deg))
-                ofx = math.sin(o_rad)
-                ofy = math.cos(o_rad)
+                ofx = cyc._ux
+                ofy = cyc._uy
                 obs[base + 6] = ofx * fx + ofy * fy
                 obs[base + 7] = ofx * lx + ofy * ly
                 obs[base + 8] = _clamp(cyc.accel / 5.0, -1.0, 1.0)
@@ -1257,9 +1683,8 @@ class ObservationBuilder:
             obs[base + 4] = rel_vlat / 15.0
             obs[base + 5] = 1.0 if veh.is_av else 0.0
             if include_extra:
-                o_rad = math.radians(float(veh.angle_deg))
-                ofx = math.sin(o_rad)
-                ofy = math.cos(o_rad)
+                ofx = veh._ux
+                ofy = veh._uy
                 obs[base + 6] = ofx * fx + ofy * fy
                 obs[base + 7] = ofx * lx + ofy * ly
                 obs[base + 8] = _clamp(veh.accel / 5.0, -1.0, 1.0)

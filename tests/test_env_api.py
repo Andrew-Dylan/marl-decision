@@ -23,6 +23,7 @@ import sumolib
 from marl_decision.baselines.idm_policy import IDMPolicy
 from marl_decision.baselines.random_policy import RandomPolicy
 from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
+from tests.test_utils import sumo_integration
 from marl_decision.envs.metrics import MetricsTracker
 from marl_decision.envs.observation import (
     CollisionRecord,
@@ -1943,9 +1944,11 @@ def test_b2_idle_reward_knobs() -> None:
 class Phase1VerificationTests(unittest.TestCase):
     """unittest wrapper so tests run cleanly with `python -m unittest` or directly."""
 
+    @sumo_integration
     def test_01_map_crop_config(self) -> None:
         test_map_crop_config()
 
+    @sumo_integration
     def test_02_env_configs_and_spaces(self) -> None:
         test_env_configs_and_spaces()
 
@@ -1967,9 +1970,11 @@ class Phase1VerificationTests(unittest.TestCase):
     def test_08_route_generator_and_backend_contract(self) -> None:
         test_route_generator_and_backend_contract()
 
+    @sumo_integration
     def test_09_p2_libsumo_singleton_slot_capacity_and_temp_rou_cleanup(self) -> None:
         test_p2_libsumo_singleton_slot_capacity_and_temp_rou_cleanup()
 
+    @sumo_integration
     def test_10_pettingzoo_parallel_api(self) -> None:
         test_pettingzoo_parallel_api()
 
@@ -1982,14 +1987,38 @@ class Phase1VerificationTests(unittest.TestCase):
     def test_13_obb_ttc_invariance_and_geometric_center(self) -> None:
         test_obb_ttc_invariance_and_geometric_center()
 
+    @sumo_integration
     def test_14_substep_refresh_and_drain_remaining_cyclists(self) -> None:
         test_substep_refresh_and_drain_remaining_cyclists()
 
+    @sumo_integration
     def test_15_sumocfg_fallback_when_net_file_none(self) -> None:
         test_sumocfg_fallback_when_net_file_none()
 
     def test_16_b2_idle_reward_knobs(self) -> None:
         test_b2_idle_reward_knobs()
+
+
+# Prevent pytest from collecting the module-level helpers a second time outside Phase1VerificationTests.
+for _fn in (
+    test_map_crop_config,
+    test_env_configs_and_spaces,
+    test_zero_global_coordinate_invariance,
+    test_action_mask_rules_and_invariants,
+    test_p1_symmetric_actions_dilemma_zone_and_turning_speed,
+    test_p1_conflict_filter_and_split_av_cyclist_metrics,
+    test_reward_and_metrics_contracts,
+    test_route_generator_and_backend_contract,
+    test_p2_libsumo_singleton_slot_capacity_and_temp_rou_cleanup,
+    test_pettingzoo_parallel_api,
+    test_obb_ttc_adjacent_parallel_lanes_zero_false_positive,
+    test_obb_ttc_true_conflicts,
+    test_obb_ttc_invariance_and_geometric_center,
+    test_substep_refresh_and_drain_remaining_cyclists,
+    test_sumocfg_fallback_when_net_file_none,
+    test_b2_idle_reward_knobs,
+):
+    setattr(_fn, "__test__", False)
 
 
 if __name__ == "__main__":

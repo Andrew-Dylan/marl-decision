@@ -10,6 +10,7 @@ import unittest
 
 import numpy as np
 import torch
+from tests.test_utils import sumo_integration
 
 from marl_decision.algos import (
     SCHEMA_VERSION,
@@ -356,6 +357,7 @@ class TestRLAlgosM1M2(unittest.TestCase):
             finally:
                 env_v1.close()
 
+    @sumo_integration
     def test_live_sumo_smoke_ippo_mlp_and_mappo_entity_gru_plus_eval(self) -> None:
         cfg_env = load_config(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml")
         cfg_ippo = AlgoConfig.from_dict(

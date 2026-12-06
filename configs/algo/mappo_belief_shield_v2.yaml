@@ -1,0 +1,21 @@
+# Proactive AV-Cyclist interaction preset (v2): golden-calibrated ante-hoc shield internalization,
+# sharper occluded-cyclist polar belief supervision, and non-saturating CMDP Lagrangian safety cost.
+inherits: mappo_belief_shield.yaml
+
+belief_loss_coef: 1.5
+belief_pos_weight: 5.0
+
+shield_imitation_coef: 0.018
+
+cost_limit: 0.14
+cost_ttc_weight: 0.10
+cost_ttc_threshold: 2.0
+lagrangian_lr: 0.4
+lambda_max: 1.5
+
+total_timesteps: 204800
+eval_interval_updates: 20
+eval_episodes: 100
+eval_seed: 1000
+eval_min_steps: 60000
+save_interval_updates: 10

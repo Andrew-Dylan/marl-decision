@@ -11,6 +11,7 @@ from marl_decision.envs.route_generator import (
     RouteGeneratorConfig,
 )
 from marl_decision.utils.config import load_config
+from tests.test_utils import sumo_integration
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ADVANCED_MIXED_TYPES = {
@@ -181,6 +182,7 @@ class TestRouteSidepathPolicy(unittest.TestCase):
         )
         self.assertGreaterEqual(len(rg.bicycle_routes), 50)
 
+    @sumo_integration
     def test_utbm_trimmed_v2_ood_config_zero_shot_shape_and_step(self) -> None:
         import numpy as np
         from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv

@@ -56,14 +56,13 @@ def cyclist_obb_sample_points(
     if num_rays != 5:
         raise ValueError(f"Unsupported num_rays={num_rays}; expected 1 or 5.")
 
-    rad = math.radians(float(cyc.angle_deg))
-    fx = math.sin(rad)
-    fy = math.cos(rad)
+    fx = cyc._ux
+    fy = cyc._uy
     lx = -fy
     ly = fx
 
-    hl = 0.5 * max(0.0, float(cyc.length))
-    hw = 0.5 * max(0.0, float(cyc.width))
+    hl = cyc._hl
+    hw = cyc._hw
 
     return (
         (cx, cy),
@@ -144,13 +143,10 @@ def prepare_occluders(
     for v in seq:
         if v.vclass == cyclist_vclass:
             continue
-        length = max(0.0, float(v.length))
-        width = max(0.0, float(v.width))
-        hl = 0.5 * length
-        hw = 0.5 * width
+        hl = v._hl
+        hw = v._hw
         if hl <= 1e-9 or hw <= 1e-9:
             continue
-        rad = math.radians(float(v.angle_deg))
         prepared.append(
             (
                 v.veh_id,
@@ -158,9 +154,9 @@ def prepare_occluders(
                 float(v.y),
                 hl,
                 hw,
-                math.sin(rad),
-                math.cos(rad),
-                0.5 * math.hypot(length, width),
+                v._ux,
+                v._uy,
+                v._radius,
             )
         )
     return tuple(prepared)
@@ -487,37 +483,56 @@ def compute_polar_hidden_belief_target(
     if ego is None:
         return target
 
-    rad = math.radians(float(ego.angle_deg))
-    fx = math.sin(rad)
-    fy = math.cos(rad)
+    fx = ego._ux
+    fy = ego._uy
     lx = -fy
     ly = fx
     r_max = float(perception_range)
     r_sq = r_max * r_max
 
-    occ_prep = (
-        prepare_occluders(snapshot.vehicles.values(), cyclist_vclass=cyclist_vclass)
-        if prepared_occluders is None
-        else prepared_occluders
+    vis_cache_all = getattr(snapshot, "_cyc_vis_cache", None)
+    vis_map = (
+        vis_cache_all.get((r_max, float(min_vis_ratio), int(num_rays), cyclist_vclass))
+        if vis_cache_all is not None
+        else None
     )
+    occ_prep: tuple[PreparedOccluder, ...] | None = prepared_occluders
 
-    for veh in snapshot.vehicles.values():
-        if veh.vclass != cyclist_vclass or veh.veh_id == agent_id:
+    cyc_ids = snapshot.cyclist_ids
+    if cyc_ids and cyclist_vclass == "bicycle":
+        veh_iter = (snapshot.vehicles[cid] for cid in cyc_ids if cid in snapshot.vehicles)
+    else:
+        veh_iter = (v for v in snapshot.vehicles.values() if v.vclass == cyclist_vclass)
+
+    ego_x = ego.x
+    ego_y = ego.y
+    for veh in veh_iter:
+        vid = veh.veh_id
+        if vid == agent_id:
             continue
-        dx = float(veh.x) - float(ego.x)
-        dy = float(veh.y) - float(ego.y)
+        dx = veh.x - ego_x
+        dy = veh.y - ego_y
         if dx * dx + dy * dy > r_sq:
             continue
-        vis = compute_cyclist_visibility_prepared(
-            ego,
-            veh,
-            occ_prep,
-            perception_range=r_max,
-            min_vis_ratio=min_vis_ratio,
-            num_rays=num_rays,
-        )
-        if vis.visible:
-            continue
+        cached_vis = vis_map.get((agent_id, vid)) if vis_map is not None else None
+        if cached_vis is not None:
+            if cached_vis:
+                continue
+        else:
+            if occ_prep is None:
+                occ_prep = prepare_occluders(
+                    snapshot.vehicles.values(), cyclist_vclass=cyclist_vclass
+                )
+            vis = compute_cyclist_visibility_prepared(
+                ego,
+                veh,
+                occ_prep,
+                perception_range=r_max,
+                min_vis_ratio=min_vis_ratio,
+                num_rays=num_rays,
+            )
+            if vis.visible:
+                continue
         rel_long = dx * fx + dy * fy
         rel_lat = dx * lx + dy * ly
         bidx = polar_bin_index(

@@ -9,6 +9,7 @@ from typing import Any
 
 from marl_decision.envs.observation import (
     SimSnapshot,
+    _obb_ttc_raw,
     compute_obb_distance,
     compute_obb_ttc,
     is_forward_or_crossing_conflict,
@@ -57,6 +58,15 @@ class EpisodeMetrics:
     av_stopline_stop_time: float = 0.0
     drain_handed_over_av_cyclist: int = 0
     drain_handed_over_av_motor: int = 0
+    # Conference-grade surrogate safety & smoothness metrics (IEEE ITSC / IV)
+    av_cyclist_min_pet: float = float("inf")
+    av_cyclist_pet_events: int = 0
+    av_cyclist_pet_below_1p5s_count: int = 0
+    av_cyclist_pet_below_1p5s_rate: float = 0.0
+    av_cyclist_pet_risk_occurred: bool = False
+    av_mean_abs_jerk: float = 0.0
+    av_p95_abs_jerk: float = 0.0
+    av_speed_std: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize metrics to a plain Python dictionary."""
@@ -146,12 +156,23 @@ class MetricsTracker:
         self._drac_risk_steps: int = 0
 
         self._av_speed_sum: float = 0.0
+        self._av_speed_sq_sum: float = 0.0
         self._av_speed_samples: int = 0
+        self._av_prev_speed: dict[str, float] = {}
+        self._av_prev_accel: dict[str, float] = {}
+        self._av_abs_jerk_samples: list[float] = []
         self._av_stop_substeps: int = 0
         self._av_in_junction_stop_substeps: int = 0
         self._av_stopline_stop_substeps: int = 0
         self._cyclist_speed_sum: float = 0.0
         self._cyclist_speed_samples: int = 0
+
+        # 2D spatial grid PET tracking (1.0m cells, 5.0s horizon, per-pair min PET)
+        self._pet_horizon_s: float = 5.0
+        self._pet_risk_threshold_s: float = 1.5
+        self._av_cell_last: dict[tuple[int, int], tuple[float, str]] = {}
+        self._cyc_cell_last: dict[tuple[int, int], tuple[float, str]] = {}
+        self._av_cyc_pair_min_pet: dict[tuple[str, str], float] = {}
 
         self._av_timeout: bool = False
         self._cyclist_drain_censored: bool = False
@@ -238,13 +259,26 @@ class MetricsTracker:
 
         # Update known identities from snapshot metadata and active vehicles
         self._known_av_ids.update(snapshot.av_ids)
+        dt_step = self.step_length if self.step_length > 1e-6 else 0.1
+        seen_av_now: set[str] = set()
         for vid, veh in snapshot.vehicles.items():
             if veh.is_av or vid in self._known_av_ids:
                 self._known_av_ids.add(vid)
                 self._spawned_av_ids.add(vid)
-                self._av_speed_sum += float(veh.speed)
+                seen_av_now.add(vid)
+                spd_f = float(veh.speed)
+                self._av_speed_sum += spd_f
+                self._av_speed_sq_sum += spd_f * spd_f
                 self._av_speed_samples += 1
-                if float(veh.speed) < self.stop_speed_threshold:
+                prev_spd = self._av_prev_speed.get(vid)
+                if prev_spd is not None:
+                    accel_now = (spd_f - prev_spd) / dt_step
+                    prev_acc = self._av_prev_accel.get(vid)
+                    if prev_acc is not None:
+                        self._av_abs_jerk_samples.append(abs(accel_now - prev_acc) / dt_step)
+                    self._av_prev_accel[vid] = accel_now
+                self._av_prev_speed[vid] = spd_f
+                if spd_f < self.stop_speed_threshold:
                     self._av_stop_substeps += 1
                     if bool(veh.is_in_junction):
                         self._av_in_junction_stop_substeps += 1
@@ -255,6 +289,49 @@ class MetricsTracker:
                 self._spawned_cyclist_ids.add(vid)
                 self._cyclist_speed_sum += float(veh.speed)
                 self._cyclist_speed_samples += 1
+
+        # Drop kinematic continuity for AVs that left the network on this substep
+        if len(self._av_prev_speed) > len(seen_av_now):
+            for gone_id in tuple(self._av_prev_speed.keys()):
+                if gone_id not in seen_av_now:
+                    self._av_prev_speed.pop(gone_id, None)
+                    self._av_prev_accel.pop(gone_id, None)
+
+        # 2D spatial Post-Encroachment Time (PET) between AVs and cyclists (1.0m cells).
+        # Samples AV centerline at (-1.4m, 0.0m, +1.4m) and cyclist center so parallel
+        # adjacent bike lanes (>=2.2m lateral separation) never generate false encroachments.
+        sim_t = float(snapshot.sim_time)
+        pet_h = self._pet_horizon_s
+        av_cell_last = self._av_cell_last
+        cyc_cell_last = self._cyc_cell_last
+        pair_min_pet = self._av_cyc_pair_min_pet
+        _floor = math.floor
+        for vid, veh in snapshot.vehicles.items():
+            if veh.is_av or vid in self._known_av_ids:
+                vx0, vy0 = float(veh.x), float(veh.y)
+                ux, uy = veh._ux, veh._uy
+                for off in (-1.4, 0.0, 1.4):
+                    cell = (_floor(vx0 + off * ux), _floor(vy0 + off * uy))
+                    prev_cyc = cyc_cell_last.get(cell)
+                    if prev_cyc is not None:
+                        dt_pet = sim_t - prev_cyc[0]
+                        if 0.0 <= dt_pet <= pet_h:
+                            pkey = (vid, prev_cyc[1])
+                            old_p = pair_min_pet.get(pkey)
+                            if old_p is None or dt_pet < old_p:
+                                pair_min_pet[pkey] = dt_pet
+                    av_cell_last[cell] = (sim_t, vid)
+            elif veh.vclass == self.cyclist_vclass or vid in self._known_cyclist_ids:
+                cell = (_floor(float(veh.x)), _floor(float(veh.y)))
+                prev_av = av_cell_last.get(cell)
+                if prev_av is not None:
+                    dt_pet = sim_t - prev_av[0]
+                    if 0.0 <= dt_pet <= pet_h:
+                        pkey = (prev_av[1], vid)
+                        old_p = pair_min_pet.get(pkey)
+                        if old_p is None or dt_pet < old_p:
+                            pair_min_pet[pkey] = dt_pet
+                cyc_cell_last[cell] = (sim_t, vid)
 
         for vid in snapshot.departed_ids:
             if vid in self._known_av_ids:
@@ -372,44 +449,77 @@ class MetricsTracker:
             step_av_cyc_min_ttc = self.ttc_horizon
             step_max_drac = 0.0
             step_av_cyc_max_drac = 0.0
+            av_min_ttc_map: dict[str, float] = {}
+            ttc_margin = self.ttc_margin
+            half_margin = 0.5 * ttc_margin
+            margin_bound = half_margin * 2.84
+            ttc_horizon = self.ttc_horizon
+            cyc_vclass = self.cyclist_vclass
+            known_cycs = self._known_cyclist_ids
+            all_vehicles = snapshot.vehicles.items()
             for av in active_avs:
-                av_speed = float(av.speed)
-                av_vx = float(av.vx) if av.vx is not None else av_speed * math.sin(math.radians(float(av.angle_deg)))
-                av_vy = float(av.vy) if av.vy is not None else av_speed * math.cos(math.radians(float(av.angle_deg)))
-                for other_id, other in snapshot.vehicles.items():
-                    if other_id == av.veh_id:
+                av_id = av.veh_id
+                av_x = av.x
+                av_y = av.y
+                av_speed = av.speed
+                av_ux = av._ux
+                av_uy = av._uy
+                av_hl = av._hl
+                av_hw = av._hw
+                av_r = av._radius
+                av_vx = av.vx if av.vx is not None else av_speed * av_ux
+                av_vy = av.vy if av.vy is not None else av_speed * av_uy
+                per_av_min = ttc_horizon
+                for other_id, other in all_vehicles:
+                    if other_id == av_id:
                         continue
-                    if not is_forward_or_crossing_conflict(av, other):
+                    o_spd = other.speed
+                    if av_speed < 0.25 and o_spd < 0.25:
                         continue
-                    ttc = compute_obb_ttc(
-                        av,
-                        other,
-                        margin=self.ttc_margin,
-                        horizon=self.ttc_horizon,
+                    rx = other.x - av_x
+                    ry = other.y - av_y
+                    if (rx * av_ux + ry * av_uy) < -av_hl and (av_ux * other._ux + av_uy * other._uy) > 0.7:
+                        continue
+                    o_vx = other.vx if other.vx is not None else o_spd * other._ux
+                    o_vy = other.vy if other.vy is not None else o_spd * other._uy
+                    # Inline circumcircle fast-reject before calling _obb_ttc_raw
+                    r_b = av_r + other._radius + margin_bound
+                    rb_sq = r_b * r_b
+                    dist_sq = rx * rx + ry * ry
+                    if dist_sq > rb_sq:
+                        wx = o_vx - av_vx
+                        wy = o_vy - av_vy
+                        r_dot_w = rx * wx + ry * wy
+                        if r_dot_w >= 0.0:
+                            continue
+                        v_rel_sq = wx * wx + wy * wy
+                        if v_rel_sq <= 1e-12:
+                            continue
+                        t_star = -r_dot_w / v_rel_sq
+                        if t_star > ttc_horizon:
+                            t_star = ttc_horizon
+                        cx = rx + wx * t_star
+                        cy = ry + wy * t_star
+                        if cx * cx + cy * cy > rb_sq:
+                            continue
+                    ttc = _obb_ttc_raw(
+                        av_x, av_y, av_vx, av_vy, av_ux, av_uy, av_hl, av_hw, av_r,
+                        other.x, other.y, o_vx, o_vy, other._ux, other._uy, other._hl, other._hw, other._radius,
+                        half_margin, ttc_horizon,
                     )
+                    if ttc < per_av_min:
+                        per_av_min = ttc
                     if ttc < step_min_ttc:
                         step_min_ttc = ttc
                     is_other_cyc = (
-                        other.vclass == self.cyclist_vclass
-                        or other_id in self._known_cyclist_ids
+                        other.vclass == cyc_vclass
+                        or other_id in known_cycs
                     )
                     if is_other_cyc and ttc < step_av_cyc_min_ttc:
                         step_av_cyc_min_ttc = ttc
 
-                    if ttc < self.ttc_horizon and av_speed > 0.1:
-                        rx = float(other.x) - float(av.x)
-                        ry = float(other.y) - float(av.y)
-                        dist_c = math.hypot(rx, ry)
-                        o_vx = (
-                            float(other.vx)
-                            if other.vx is not None
-                            else float(other.speed) * math.sin(math.radians(float(other.angle_deg)))
-                        )
-                        o_vy = (
-                            float(other.vy)
-                            if other.vy is not None
-                            else float(other.speed) * math.cos(math.radians(float(other.angle_deg)))
-                        )
+                    if ttc < ttc_horizon and av_speed > 0.1:
+                        dist_c = math.sqrt(dist_sq)
                         if dist_c > 1e-6:
                             v_close = max(0.0, -(((o_vx - av_vx) * rx + (o_vy - av_vy) * ry) / dist_c))
                         else:
@@ -421,6 +531,8 @@ class MetricsTracker:
                                 step_max_drac = drac
                             if is_other_cyc and drac > step_av_cyc_max_drac:
                                 step_av_cyc_max_drac = drac
+                av_min_ttc_map[av_id] = per_av_min
+            snapshot._av_ttc_cache[(ttc_margin, ttc_horizon)] = av_min_ttc_map
 
             if step_min_ttc < self.ttc_horizon:
                 self._min_ttc = min(self._min_ttc, step_min_ttc)
@@ -504,6 +616,35 @@ class MetricsTracker:
             if self._spawned_av_ids
             else 0.0
         )
+
+        # Surrogate safety PET & comfort Jerk / Speed Std summaries
+        pet_vals = list(self._av_cyc_pair_min_pet.values())
+        av_cyc_pet_events = len(pet_vals)
+        av_cyc_min_pet = min(pet_vals) if pet_vals else float("inf")
+        av_cyc_pet_below_cnt = sum(1 for p in pet_vals if p < self._pet_risk_threshold_s)
+        av_cyc_pet_below_rate = (
+            av_cyc_pet_below_cnt / float(av_cyc_pet_events) if av_cyc_pet_events > 0 else 0.0
+        )
+
+        if self._av_abs_jerk_samples:
+            sorted_j = sorted(self._av_abs_jerk_samples)
+            av_mean_abs_jerk = sum(sorted_j) / float(len(sorted_j))
+            p95_idx = min(len(sorted_j) - 1, int(math.floor(0.95 * (len(sorted_j) - 1))))
+            av_p95_abs_jerk = sorted_j[p95_idx]
+        else:
+            av_mean_abs_jerk = 0.0
+            av_p95_abs_jerk = 0.0
+
+        if self._av_speed_samples > 0:
+            var_v = max(
+                0.0,
+                (self._av_speed_sq_sum / float(self._av_speed_samples))
+                - (av_mean_speed * av_mean_speed),
+            )
+            av_speed_std = math.sqrt(var_v)
+        else:
+            av_speed_std = 0.0
+
         return EpisodeMetrics(
             total_collisions=self._total_collisions,
             cyclist_collisions=self._cyclist_collisions,
@@ -545,4 +686,12 @@ class MetricsTracker:
             av_stopline_stop_time=av_stopline_stop_time,
             drain_handed_over_av_cyclist=self._drain_handed_over_av_cyclist,
             drain_handed_over_av_motor=self._drain_handed_over_av_motor,
+            av_cyclist_min_pet=av_cyc_min_pet,
+            av_cyclist_pet_events=av_cyc_pet_events,
+            av_cyclist_pet_below_1p5s_count=av_cyc_pet_below_cnt,
+            av_cyclist_pet_below_1p5s_rate=av_cyc_pet_below_rate,
+            av_cyclist_pet_risk_occurred=av_cyc_pet_below_cnt > 0,
+            av_mean_abs_jerk=av_mean_abs_jerk,
+            av_p95_abs_jerk=av_p95_abs_jerk,
+            av_speed_std=av_speed_std,
         )

@@ -12,9 +12,8 @@ import torch
 
 from marl_decision.algos.config import AlgoConfig
 from marl_decision.envs.observation import (
-    VehicleState,
-    compute_obb_distance,
-    compute_obb_ttc,
+    _obb_distance_raw,
+    _obb_ttc_raw,
 )
 from marl_decision.envs.visibility import (
     POLAR_ACTIONABLE_SECTORS_18,
@@ -24,6 +23,22 @@ from marl_decision.envs.visibility import (
     POLAR_RADIAL_RINGS,
     get_polar_region_masks,
 )
+
+# Precomputed OBB half-extents, circumradii, and heading (sin, cos) constants for
+# zero-allocation pure-float safety shield queries.
+_EGO_HL: float = 2.25
+_EGO_HW: float = 0.90
+_EGO_R: float = math.hypot(_EGO_HL, _EGO_HW)
+_CYC_HL: float = 0.90
+_CYC_HW: float = 0.325
+_CYC_R: float = math.hypot(_CYC_HL, _CYC_HW)
+_VEH_HL: float = 2.35
+_VEH_HW: float = 0.95
+_VEH_R: float = math.hypot(_VEH_HL, _VEH_HW)
+_SHIELD_ANG_SC: dict[float, tuple[float, float]] = {
+    deg: (math.sin(math.radians(deg)), math.cos(math.radians(deg)))
+    for deg in (-60.0, -48.0, -28.0, -22.0, -20.0, 20.0, 22.0, 28.0, 48.0)
+}
 
 
 class LagrangianMultiplier:
@@ -161,6 +176,16 @@ class PreSamplingShield:
                     self.left_lateral_mask[cell] = True
                 elif s8 in (5, 6):
                     self.right_lateral_mask[cell] = True
+        self._region_indices: dict[str, tuple[int, ...]] = {
+            r_name: tuple(int(idx) for idx in np.flatnonzero(r_mask))
+            for r_name, r_mask in self.region_masks.items()
+        }
+        self._left_lat_indices: tuple[int, ...] = tuple(
+            int(idx) for idx in np.flatnonzero(self.left_lateral_mask)
+        )
+        self._right_lat_indices: tuple[int, ...] = tuple(
+            int(idx) for idx in np.flatnonzero(self.right_lateral_mask)
+        )
         base_t0 = float(cfg.shield_default_tau0)
         base_t1 = float(cfg.shield_default_tau1)
         scale_t0 = {
@@ -285,6 +310,7 @@ class PreSamplingShield:
         obs_arr = np.asarray(obs, dtype=np.float32)
         is_1d = obs_arr.ndim == 1
         obs_2d = obs_arr[None, :] if is_1d else obs_arr
+        env_2d = env_b[None, :] if (is_1d and env_b.ndim == 1) else env_b
         bsz = obs_2d.shape[0]
 
         bel_2d: np.ndarray | None = None
@@ -299,47 +325,59 @@ class PreSamplingShield:
 
         vis_mask = np.ones((bsz, self.num_actions), dtype=bool)
         bel_mask = np.ones((bsz, self.num_actions), dtype=bool)
+        midblock_stall_flags = [False] * bsz
 
         cyc_start = self.ego_dim
         veh_start = self.ego_dim + self.max_cyclists * self.slot_dim
 
+        obs_rows = obs_2d.tolist()
+        bel_rows = bel_2d.tolist() if bel_2d is not None else None
+        ego_dim = self.ego_dim
+        obs_dim = self.obs_dim
+        max_spd = self.max_speed
+        p_range = self.perception_range
+        ttc_h = self.ttc_horizon
+
         for i in range(bsz):
             if act_2d is not None and not bool(act_2d[i]):
                 continue
-            row = obs_2d[i]
-            if float(np.max(np.abs(row[: self.ego_dim]))) <= 1e-8:
+            row = obs_rows[i]
+            non_zero = False
+            for j_e in range(ego_dim):
+                v_e = row[j_e]
+                if v_e > 1e-8 or v_e < -1e-8:
+                    non_zero = True
+                    break
+            if not non_zero:
                 continue
 
-            ego_speed = max(0.0, float(row[0]) * self.max_speed)
-            dist_junc = float(row[4]) * self.perception_range
-            in_junc = float(row[5]) > 0.5
-            turn_l = (self.ego_dim >= 9) and (float(row[6]) > 0.5)
-            turn_r = (self.ego_dim >= 9) and (float(row[8]) > 0.5)
+            ego_speed = row[0] * max_spd
+            if ego_speed < 0.0:
+                ego_speed = 0.0
+            dist_junc = row[4] * p_range
+            in_junc = row[5] > 0.5
+            turn_l = (ego_dim >= 9) and (row[6] > 0.5)
+            turn_r = (ego_dim >= 9) and (row[8] > 0.5)
+            if ego_dim >= 11:
+                tls_dist = row[9] * p_range
+                tls_green = row[10] > 0.5
+            elif ego_dim >= 8:
+                tls_dist = row[6] * p_range
+                tls_green = row[7] > 0.5
+            else:
+                tls_dist = p_range
+                tls_green = True
             near_junc = in_junc or (dist_junc <= 22.0)
             has_junc_foe = False
             has_tight_foe = False
             has_cyc_junc_foe = False
             has_cyc_tight_foe = False
+            has_close_ahead_cyc = False
+            has_close_ahead_veh = False
 
-            def _ego_heading_state(tag: str, spd: float, ang_deg: float) -> VehicleState:
-                rad = math.radians(ang_deg)
-                return VehicleState(
-                    tag,
-                    0.0,
-                    0.0,
-                    speed=spd,
-                    angle_deg=ang_deg,
-                    vx=spd * math.sin(rad),
-                    vy=spd * math.cos(rad),
-                    length=4.5,
-                    width=1.8,
-                )
-
-            ego_cur = _ego_heading_state("ego", ego_speed, 0.0)
             v_surge = min(self.max_speed, max(ego_speed + 1.6, 1.2))
-            ego_surge = _ego_heading_state("ego_s", v_surge, 0.0)
             v_strong = min(self.max_speed, max(ego_speed + 2.6, 2.2))
-            ego_strong = _ego_heading_state("ego_sa", v_strong, 0.0)
+            ttc_h = self.ttc_horizon
 
             # Speed-aware stopping thresholds: keep moderate-speed behavior aligned with
             # (hard_ttc_threshold, +0.5s) while extending braking runway at higher speeds.
@@ -375,154 +413,363 @@ class PreSamplingShield:
                 c_lat = float(row[base + 2]) * self.perception_range
                 c_dvlong = float(row[base + 3]) * 15.0
                 c_dvlat = float(row[base + 4]) * 15.0
-                ttc_cyc = float(row[base + 5]) * self.ttc_horizon
+                ttc_cyc = float(row[base + 5]) * ttc_h
                 if self.slot_dim >= 9 and base + 8 <= self.obs_dim:
                     cos_dt = float(row[base + 6])
                     sin_dt = float(row[base + 7])
                 else:
                     cos_dt, sin_dt = 0.0, 0.0
-                c_ang = (
-                    math.degrees(math.atan2(-sin_dt, cos_dt))
-                    if (abs(cos_dt) + abs(sin_dt)) > 1e-4
-                    else 0.0
-                )
+                if (abs(cos_dt) + abs(sin_dt)) > 1e-4:
+                    norm_c = math.hypot(cos_dt, sin_dt)
+                    cu_x = -sin_dt / norm_c
+                    cu_y = cos_dt / norm_c
+                else:
+                    cu_x, cu_y = 0.0, 1.0
                 vx_c = -c_dvlat
                 vy_c = ego_speed + c_dvlong
                 c_dist = math.hypot(c_long, c_lat)
                 c_spd = math.hypot(vx_c, vy_c)
+                cx_rel = -c_lat
+                cy_rel = c_long
 
-                cyc_vs = VehicleState(
-                    "cyc",
-                    -c_lat,
-                    c_long,
-                    speed=c_spd,
-                    angle_deg=c_ang,
-                    vx=vx_c,
-                    vy=vy_c,
-                    length=1.8,
-                    width=0.65,
+                d_obb = _obb_distance_raw(
+                    0.0, 0.0, 0.0, 1.0, _EGO_HL, _EGO_HW,
+                    cx_rel, cy_rel, cu_x, cu_y, _CYC_HL, _CYC_HW,
                 )
-                d_obb = compute_obb_distance(ego_cur, cyc_vs)
-                ttc_s = compute_obb_ttc(
-                    ego_surge, cyc_vs, margin=0.45, horizon=self.ttc_horizon
+                ttc_s = _obb_ttc_raw(
+                    0.0, 0.0, 0.0, v_surge, 0.0, 1.0, _EGO_HL, _EGO_HW, _EGO_R,
+                    cx_rel, cy_rel, vx_c, vy_c, cu_x, cu_y, _CYC_HL, _CYC_HW, _CYC_R,
+                    0.225, ttc_h,
                 )
-                ttc_sa = compute_obb_ttc(
-                    ego_strong, cyc_vs, margin=0.45, horizon=self.ttc_horizon
+                ttc_sa = _obb_ttc_raw(
+                    0.0, 0.0, 0.0, v_strong, 0.0, 1.0, _EGO_HL, _EGO_HW, _EGO_R,
+                    cx_rel, cy_rel, vx_c, vy_c, cu_x, cu_y, _CYC_HL, _CYC_HW, _CYC_R,
+                    0.225, ttc_h,
                 )
-                ttc_c = compute_obb_ttc(
-                    ego_cur, cyc_vs, margin=0.45, horizon=self.ttc_horizon
+                ttc_c = _obb_ttc_raw(
+                    0.0, 0.0, 0.0, ego_speed, 0.0, 1.0, _EGO_HL, _EGO_HW, _EGO_R,
+                    cx_rel, cy_rel, vx_c, vy_c, cu_x, cu_y, _CYC_HL, _CYC_HW, _CYC_R,
+                    0.225, ttc_h,
                 )
                 if c_long > -0.8:
                     ttc_c = min(ttc_cyc, ttc_c)
                 cyc_lat_receding = (abs(c_lat) > 3.5) and ((c_lat * c_dvlat) > 0.25)
-                ego_turning_toward_cyc = (turn_r and c_lat <= 0.5) or (turn_l and c_lat >= -0.5)
+                ego_turning_toward_cyc = (in_junc or dist_junc <= 18.0) and (
+                    (turn_r and c_lat <= 0.5) or (turn_l and c_lat >= -0.5)
+                )
                 cyc_conflict_relevant = (
                     (not cyc_lat_receding)
                     or ego_turning_toward_cyc
                     or ttc_c < 4.0
                     or ttc_s < 3.5
                 )
+                if -1.0 < c_long <= 12.0 and abs(c_lat) <= 3.0:
+                    has_close_ahead_cyc = True
+                cyc_stopped_side_clear = bool(
+                    c_spd < 0.25
+                    and d_obb >= 0.85
+                    and abs(c_lat) >= 1.6
+                    and ttc_s >= 3.5
+                    and ttc_c >= 3.5
+                )
+                cyc_stopped_far_side = bool(
+                    c_spd < 0.30
+                    and d_obb >= 1.5
+                    and abs(c_lat) >= 2.2
+                    and ttc_s >= 3.5
+                    and ttc_c >= 3.5
+                )
+                cyc_stopped_side_yielding = bool(
+                    (in_junc or dist_junc <= 4.0) and ego_speed < 3.5 and cyc_stopped_side_clear
+                )
+                cyc_heading_parallel = (
+                    (abs(cos_dt) + abs(sin_dt) > 1e-4)
+                    and (abs(cos_dt) > 0.85)
+                    and (abs(sin_dt) < 0.45)
+                )
+                cyc_parallel_lane_clear = bool(
+                    cyc_heading_parallel
+                    and abs(c_lat) >= 2.35
+                    and abs(c_dvlat) <= 0.65
+                    and ttc_c >= 3.5
+                    and ttc_s >= 3.2
+                    and d_obb >= 0.90
+                )
+                cyc_parallel_adjacent = bool(
+                    cyc_parallel_lane_clear and not ego_turning_toward_cyc
+                )
+                # Zone 30 narrow one-way contraflow cyclist (Double-sens cyclable):
+                # strictly parallel oncoming cyclist in tight lateral throat
+                # (1.35 <= |c_lat| < 2.25 -> 0.125..1.025m physical lateral gap,
+                # below the 1.0m urban passing clearance without head-on overlap).
+                # Uses early smooth ACT_DECEL moderation instead of late panic slamming.
+                cyc_narrow_contraflow = bool(
+                    (abs(cos_dt) + abs(sin_dt) > 1e-4)
+                    and (cos_dt < -0.85)
+                    and (abs(sin_dt) < 0.25)
+                    and (abs(c_dvlat) <= 0.45)
+                    and (vy_c < -0.5)
+                    and (1.35 <= abs(c_lat) < 2.25)
+                    and (d_obb >= 0.20)
+                    and not ego_turning_toward_cyc
+                )
+                if cyc_narrow_contraflow and 0.0 < c_long <= 28.0:
+                    if ego_speed > 5.8 and c_long <= 15.0:
+                        self._block(vis_mask[i], act_hard)
+                    elif ego_speed > 4.0:
+                        self._block(vis_mask[i], act_mod)
+                    elif ego_speed > 3.5:
+                        self._block(vis_mask[i], act_accel)
                 if (
                     near_junc
                     and c_long > -0.8
                     and c_dist <= 24.0
                     and abs(c_lat) <= 14.0
                     and cyc_conflict_relevant
+                    and not cyc_parallel_adjacent
+                    and not (cyc_stopped_far_side and ego_speed < 5.0)
                 ):
                     has_junc_foe = True
                     has_cyc_junc_foe = True
                     if c_dist <= 14.0:
                         has_tight_foe = True
                         has_cyc_tight_foe = True
-                in_front_cone = c_long > -0.8 and abs(c_lat) < 2.4
+                cyc_lat_closing = (c_lat * c_dvlat) < (-0.45 * abs(c_lat))
+                in_front_cone = c_long > -0.8 and abs(c_lat) < (
+                    1.6 if (in_junc and c_spd < 0.25) else 2.4
+                )
                 standstill_blocked = (in_front_cone and d_obb < 2.8) or (
-                    c_long > -0.8 and d_obb < 1.4
+                    c_long > -0.8 and d_obb < 1.4 and (not cyc_stopped_side_clear) and (not cyc_parallel_adjacent)
                 )
 
                 if c_long > -0.8:
                     if (
                         standstill_blocked
                         or ttc_c < max(t_warn, 3.3)
+                        or (ego_speed > 5.0 and ttc_c < 3.85 and c_dist <= 36.0 and cyc_conflict_relevant)
                         or (c_dist < 26.0 and ttc_s < 3.0)
+                        or (
+                            0.0 < c_long <= 10.0
+                            and abs(c_lat) <= 2.4
+                            and c_spd > 1.5
+                            and (c_dvlong <= 0.8 or (c_lat * c_dvlat) < -0.5)
+                        )
                     ):
                         self._block(vis_mask[i], act_accel)
                     elif c_dist < 32.0 and ttc_sa < 3.5:
                         self._block(vis_mask[i], (self.ACT_STRONG_ACCEL,))
-                    if ego_speed > 0.02 and (standstill_blocked or ttc_c < t_mod):
+                    if ego_speed > 0.02 and (
+                        standstill_blocked
+                        or ttc_c < t_mod
+                        or (
+                            ego_speed > 2.5
+                            and ttc_c < 3.25
+                            and (in_junc or c_long <= (dist_junc + 6.0) or c_dist <= 18.0)
+                        )
+                    ):
                         self._block(vis_mask[i], act_mod)
-                    if ego_speed > 0.35 and (d_obb < 1.8 or ttc_c < t_hard):
+                    if ego_speed > 0.35 and (
+                        (
+                            d_obb < 1.8
+                            and (not cyc_stopped_side_clear)
+                            and (not cyc_parallel_adjacent)
+                            and (not (cyc_parallel_lane_clear and not in_junc and dist_junc > 3.0))
+                            and (not (cyc_narrow_contraflow and ego_speed <= 5.8))
+                        )
+                        or (ttc_c < t_hard and not (cyc_narrow_contraflow and ego_speed <= 5.8))
+                    ):
                         self._block(vis_mask[i], act_hard)
+
+                # 2D Closest-Point-of-Approach (CPA) proactive cyclist moderation (pure 92d obs):
+                # detects fast perpendicular approaching cyclists (5-8 m/s, 15-38m out) BEFORE
+                # they enter a curved crossing so high-speed AVs glide down smoothly (~-1.8 m/s^2)
+                # instead of emergency slamming (-4.5 m/s^2) with high CycDRAC / low CycTTC.
+                if (
+                    ego_speed > 5.5
+                    and c_long > 2.0
+                    and c_dist <= 38.0
+                    and 1.2 <= abs(c_lat) <= 24.0
+                    and (c_lat * c_dvlat) < -0.5
+                ):
+                    rvx = vx_c
+                    rvy = vy_c - ego_speed
+                    rv2 = rvx * rvx + rvy * rvy
+                    if rv2 > 1.0:
+                        t_cpa = -(cx_rel * rvx + cy_rel * rvy) / rv2
+                        if 0.3 <= t_cpa <= 3.8:
+                            d_cpa = math.hypot(cx_rel + rvx * t_cpa, cy_rel + rvy * t_cpa)
+                            if d_cpa <= 5.5:
+                                v_cpa = math.sqrt(5.5 * 5.5 + 2.0 * 1.8 * max(0.0, c_long - 8.0))
+                                if ego_speed > v_cpa + 2.5:
+                                    self._block(vis_mask[i], act_hard)
+                                elif ego_speed > v_cpa + 0.8:
+                                    self._block(vis_mask[i], act_mod)
+                                elif ego_speed > v_cpa - 0.2:
+                                    self._block(vis_mask[i], act_accel)
 
                 # Visible cyclist pre-stop-line yielding envelope (pure 92d obs):
                 # halt cleanly behind the stop line instead of stopping on top of the bike crossing,
-                # and start smooth deceleration early at high approach speeds so CycTTC stays >= 3s.
+                # and start smooth deceleration early at high approach speeds so CycTTC stays >= 3s
+                # without abrupt high-jerk slam braking or false stops for parallel adjacent bikes.
                 if (
                     not in_junc
-                    and 0.0 <= dist_junc <= 26.0
+                    and 0.0 <= dist_junc <= 38.0
                     and c_long > -0.8
-                    and c_dist <= 32.0
+                    and c_dist <= 40.0
                     and abs(c_lat) <= 12.0
                     and c_long <= (dist_junc + 6.0)
+                    and not (cyc_stopped_far_side and ego_speed < 5.0)
+                    and not cyc_parallel_adjacent
+                    and not cyc_narrow_contraflow
                     and (
                         ttc_c < 3.6
                         or ttc_s < 3.2
                         or (
-                            dist_junc <= 16.0
-                            and c_dist <= 22.0
+                            dist_junc <= 20.0
+                            and c_dist <= 24.0
                             and c_spd > 0.5
                             and abs(c_lat) <= 8.0
-                            and cyc_conflict_relevant
+                            and (
+                                abs(c_lat) <= 2.35
+                                or cyc_lat_closing
+                                or (not cyc_heading_parallel and not cyc_lat_receding)
+                                or (
+                                    ego_turning_toward_cyc
+                                    and abs(c_lat) <= 6.5
+                                    and not cyc_lat_receding
+                                    and (vy_c > 0.5 or c_long > 0.0)
+                                )
+                            )
                         )
                     )
                 ):
                     d_stop_cyc = max(0.0, dist_junc - 1.5)
-                    v_stop_cyc = math.sqrt(2.0 * 2.6 * d_stop_cyc)
-                    if ego_speed > v_stop_cyc + 1.2:
+                    v_hard_cyc = math.sqrt(2.0 * 2.2 * d_stop_cyc)
+                    v_gentle_cyc = math.sqrt(2.0 * 0.8 * d_stop_cyc)
+                    if ego_speed > v_hard_cyc + 1.5:
                         self._block(vis_mask[i], act_hard)
-                    elif ego_speed > v_stop_cyc + 0.2:
+                    elif ego_speed > v_gentle_cyc + 0.2:
                         self._block(vis_mask[i], act_mod)
-                    elif ego_speed > max(0.0, v_stop_cyc - 0.4):
+                    elif ego_speed >= max(0.0, v_gentle_cyc - 0.4):
                         self._block(vis_mask[i], act_accel)
 
                 # Stage 2B: Visible right-hook & turning-cyclist conflict envelope (pure 92d obs).
-                # Catches parallel sidepath cyclists slightly behind ego's bumper (e.g. c_long in
-                # [-8, 14], c_lat in [-8.5, -0.8] for right turns) before ego accelerates into the turn.
+                # Protects against genuine right-hook & bidirectional contraflow conflicts
+                # without freezing for motionless side cyclists waiting at red lights or
+                # slamming emergency brakes 10-16m before the stop line.
+                cyc_side_stationary_clear = bool(
+                    cyc_stopped_side_yielding or cyc_stopped_far_side
+                )
+                rh_rear_ok = (
+                    c_long >= -0.5
+                    or (
+                        -5.5 <= c_long < -0.5
+                        and -6.0 <= c_lat <= -0.8
+                        and vy_c > max(min(ego_speed, 4.5) - 0.5, 2.2)
+                        and (not in_junc or c_long >= -2.5)
+                    )
+                    or (
+                        not in_junc
+                        and -7.5 <= c_long < -5.5
+                        and -5.5 <= c_lat <= -0.8
+                        and vy_c >= 5.5
+                    )
+                )
+                rh_oncoming = vy_c < -1.0
+                rh_max_long = 36.0 if rh_oncoming else 14.0
+                rh_slower_trailing = (
+                    (not in_junc)
+                    and (dist_junc > 3.0)
+                    and (c_long <= 0.5)
+                    and (0.0 <= vy_c < max(ego_speed - 1.0, 2.8))
+                )
                 if (
                     turn_r
-                    and (in_junc or (0.0 <= dist_junc <= 18.0))
-                    and (-8.0 <= c_long <= 14.0)
+                    and (in_junc or (0.0 <= dist_junc <= (22.0 if rh_oncoming else 18.0)))
+                    and (-7.5 <= c_long <= rh_max_long)
                     and (-8.5 <= c_lat <= -0.8)
-                    and (c_spd > 0.5 or c_long > -2.5)
+                    and not (0.0 <= vy_c < 0.3 and c_long < 1.0)
+                    and not (c_dvlat < -0.4 and c_lat < -2.5)
+                    and not rh_slower_trailing
+                    and rh_rear_ok
+                    and (c_spd > 0.35 or c_long > -1.5)
                 ):
-                    if (not in_junc) and dist_junc <= 16.0 and (vy_c > 0.8 or c_long > -2.0):
-                        d_stop_rh = max(0.0, dist_junc - 1.5)
-                        v_stop_rh = math.sqrt(2.0 * 2.6 * d_stop_rh)
-                        if ego_speed > v_stop_rh + 1.2:
-                            self._block(vis_mask[i], act_hard)
-                        elif ego_speed > v_stop_rh + 0.2:
-                            self._block(vis_mask[i], act_mod)
-                        elif ego_speed > max(0.0, v_stop_rh - 0.4):
-                            self._block(vis_mask[i], act_accel)
+                    min_tc_rh = ttc_h
+                    min_ts_rh = ttc_h
                     for ang in (28.0, 48.0):
-                        tc_rh = compute_obb_ttc(
-                            _ego_heading_state("rh_c", ego_speed, ang),
-                            cyc_vs,
-                            margin=0.50,
-                            horizon=self.ttc_horizon,
+                        au_x, au_y = _SHIELD_ANG_SC[ang]
+                        tc_rh = _obb_ttc_raw(
+                            0.0, 0.0, ego_speed * au_x, ego_speed * au_y, au_x, au_y, _EGO_HL, _EGO_HW, _EGO_R,
+                            cx_rel, cy_rel, vx_c, vy_c, cu_x, cu_y, _CYC_HL, _CYC_HW, _CYC_R,
+                            0.25, ttc_h,
                         )
-                        ts_rh = compute_obb_ttc(
-                            _ego_heading_state("rh_s", v_surge, ang),
-                            cyc_vs,
-                            margin=0.50,
-                            horizon=self.ttc_horizon,
+                        ts_rh = _obb_ttc_raw(
+                            0.0, 0.0, v_surge * au_x, v_surge * au_y, au_x, au_y, _EGO_HL, _EGO_HW, _EGO_R,
+                            cx_rel, cy_rel, vx_c, vy_c, cu_x, cu_y, _CYC_HL, _CYC_HW, _CYC_R,
+                            0.25, ttc_h,
                         )
-                        if ts_rh < 3.0 or tc_rh < 3.2:
-                            self._block(vis_mask[i], act_accel)
-                        if ego_speed > 0.02 and tc_rh < max(t_mod, 2.5):
+                        if tc_rh < min_tc_rh:
+                            min_tc_rh = tc_rh
+                        if ts_rh < min_ts_rh:
+                            min_ts_rh = ts_rh
+                        if ts_rh < 2.8 or tc_rh < 3.0:
+                            if cyc_side_stationary_clear:
+                                self._block(vis_mask[i], (self.ACT_STRONG_ACCEL,))
+                            elif in_junc or dist_junc <= 3.0:
+                                self._block(vis_mask[i], act_accel)
+                        if (
+                            (in_junc or dist_junc <= 3.0)
+                            and (not cyc_side_stationary_clear)
+                            and ego_speed > 0.02
+                            and tc_rh < max(t_mod, 2.4)
+                        ):
                             self._block(vis_mask[i], act_mod)
-                        if ego_speed > 0.35 and tc_rh < max(t_hard, 1.8):
+                        if (
+                            (in_junc or dist_junc <= 3.0)
+                            and (not cyc_side_stationary_clear)
+                            and ego_speed > 0.35
+                            and tc_rh < max(t_hard, 1.8)
+                        ):
                             self._block(vis_mask[i], act_hard)
-                    if in_junc and (-5.0 <= c_long <= 8.0) and (-7.0 <= c_lat <= -0.8) and (vy_c > 0.8 or c_long > -1.5):
+                    rh_rear_catchup = bool(
+                        (not in_junc)
+                        and (-7.5 <= c_long < -0.5)
+                        and (-5.5 <= c_lat <= -0.8)
+                        and (vy_c > ego_speed + 0.8)
+                        and ((-c_long) / max(vy_c - ego_speed, 0.5)) <= (dist_junc / max(ego_speed, 1.0) + 1.2)
+                    )
+                    if (
+                        (not in_junc)
+                        and (not cyc_side_stationary_clear)
+                        and dist_junc <= (20.0 if rh_oncoming else 16.0)
+                        and (
+                            min_ts_rh < 2.8
+                            or min_tc_rh < 3.0
+                            or rh_rear_catchup
+                            or (
+                                rh_oncoming
+                                and c_long > dist_junc
+                                and abs(c_lat) <= 5.5
+                                and ((c_long - dist_junc) / max(-vy_c, 1.0)) <= 4.2
+                            )
+                        )
+                    ):
+                        d_stop_rh = max(0.0, dist_junc - 1.5)
+                        v_hard_rh = math.sqrt(2.0 * 2.2 * d_stop_rh)
+                        v_gentle_rh = math.sqrt(2.0 * 0.8 * d_stop_rh)
+                        if ego_speed > v_hard_rh + 1.5:
+                            self._block(vis_mask[i], act_hard)
+                        elif ego_speed > v_gentle_rh + 0.2:
+                            self._block(vis_mask[i], act_mod)
+                        elif ego_speed >= max(0.0, v_gentle_rh - 0.4):
+                            self._block(vis_mask[i], act_accel)
+                    if (
+                        in_junc
+                        and (not cyc_side_stationary_clear)
+                        and (-2.5 <= c_long <= 8.0)
+                        and (-6.0 <= c_lat <= -0.8)
+                        and (min_tc_rh < 3.0 or min_ts_rh < 2.8 or (c_long > -0.5 and abs(c_lat) < 3.6 and vy_c > 0.8))
+                    ):
                         if ego_speed > 2.2:
                             self._block(vis_mask[i], act_accel)
                         if ego_speed > 3.2:
@@ -530,32 +777,80 @@ class PreSamplingShield:
                         if ego_speed > 4.6:
                             self._block(vis_mask[i], act_hard)
 
+                lh_oncoming = vy_c < -1.0
+                lh_max_long = 46.0 if lh_oncoming else 16.0
+                lh_max_dist_j = 22.0 if lh_oncoming else 18.0
                 if (
                     turn_l
-                    and (in_junc or (0.0 <= dist_junc <= 18.0))
-                    and (-3.0 <= c_long <= 16.0)
-                    and (0.8 <= c_lat <= 9.0)
+                    and (in_junc or (0.0 <= dist_junc <= lh_max_dist_j))
+                    and (-3.0 <= c_long <= lh_max_long)
+                    and (0.5 <= c_lat <= 9.0)
                     and (c_spd > 0.5 or c_long > -1.0)
                 ):
-                    for ang in (-28.0, -48.0):
-                        tc_lh = compute_obb_ttc(
-                            _ego_heading_state("lh_c", ego_speed, ang),
-                            cyc_vs,
-                            margin=0.50,
-                            horizon=self.ttc_horizon,
+                    min_tc_lh = ttc_h
+                    min_ts_lh = ttc_h
+                    lh_angles = (-28.0, -48.0, -60.0) if lh_oncoming else (-28.0, -48.0)
+                    for ang in lh_angles:
+                        au_x, au_y = _SHIELD_ANG_SC[ang]
+                        tc_lh = _obb_ttc_raw(
+                            0.0, 0.0, ego_speed * au_x, ego_speed * au_y, au_x, au_y, _EGO_HL, _EGO_HW, _EGO_R,
+                            cx_rel, cy_rel, vx_c, vy_c, cu_x, cu_y, _CYC_HL, _CYC_HW, _CYC_R,
+                            0.25, ttc_h,
                         )
-                        ts_lh = compute_obb_ttc(
-                            _ego_heading_state("lh_s", v_surge, ang),
-                            cyc_vs,
-                            margin=0.50,
-                            horizon=self.ttc_horizon,
+                        ts_lh = _obb_ttc_raw(
+                            0.0, 0.0, v_surge * au_x, v_surge * au_y, au_x, au_y, _EGO_HL, _EGO_HW, _EGO_R,
+                            cx_rel, cy_rel, vx_c, vy_c, cu_x, cu_y, _CYC_HL, _CYC_HW, _CYC_R,
+                            0.25, ttc_h,
                         )
+                        if tc_lh < min_tc_lh:
+                            min_tc_lh = tc_lh
+                        if ts_lh < min_ts_lh:
+                            min_ts_lh = ts_lh
                         if ts_lh < 2.8 or tc_lh < 3.0:
-                            self._block(vis_mask[i], act_accel)
-                        if ego_speed > 0.02 and tc_lh < t_mod:
+                            if cyc_side_stationary_clear:
+                                self._block(vis_mask[i], (self.ACT_STRONG_ACCEL,))
+                            elif in_junc or dist_junc <= 3.0:
+                                self._block(vis_mask[i], act_accel)
+                        if (
+                            (in_junc or dist_junc <= 3.0)
+                            and (not cyc_side_stationary_clear)
+                            and ego_speed > 0.02
+                            and tc_lh < t_mod
+                        ):
                             self._block(vis_mask[i], act_mod)
-                        if ego_speed > 0.35 and tc_lh < t_hard:
+                        if (
+                            (in_junc or dist_junc <= 3.0)
+                            and (not cyc_side_stationary_clear)
+                            and ego_speed > 0.35
+                            and tc_lh < t_hard
+                        ):
                             self._block(vis_mask[i], act_hard)
+                    lh_tc_thresh = 3.6 if lh_oncoming else 3.0
+                    lh_ts_thresh = 3.4 if lh_oncoming else 2.8
+                    if (
+                        (not in_junc)
+                        and (not cyc_side_stationary_clear)
+                        and dist_junc <= lh_max_dist_j
+                        and (
+                            min_ts_lh < lh_ts_thresh
+                            or min_tc_lh < lh_tc_thresh
+                            or (
+                                lh_oncoming
+                                and c_long > dist_junc
+                                and c_lat <= 5.0
+                                and ((c_long - dist_junc) / max(-vy_c, 1.0)) <= 4.0
+                            )
+                        )
+                    ):
+                        d_stop_lh = max(0.0, dist_junc - 1.5)
+                        v_hard_lh = math.sqrt(2.0 * 2.2 * d_stop_lh)
+                        v_gentle_lh = math.sqrt(2.0 * 0.8 * d_stop_lh)
+                        if ego_speed > v_hard_lh + 1.5:
+                            self._block(vis_mask[i], act_hard)
+                        elif ego_speed > v_gentle_lh + 0.2:
+                            self._block(vis_mask[i], act_mod)
+                        elif ego_speed >= max(0.0, v_gentle_lh - 0.4):
+                            self._block(vis_mask[i], act_accel)
                 if -6.0 <= c_long <= 10.0:
                     if 1.0 <= c_lat <= 4.5:
                         self._block(vis_mask[i], (self.ACT_LANE_LEFT,))
@@ -567,13 +862,14 @@ class PreSamplingShield:
                     and c_dist <= 15.0
                     and (ego_speed > 2.5 or c_spd > 0.8)
                     and ego_speed > 1.5
+                    and not (c_spd < 0.25 and (not turn_l) and (not turn_r) and ttc_c >= 3.5 and d_obb >= 0.85)
                 ):
                     for ang in (-22.0, 22.0):
-                        tc = compute_obb_ttc(
-                            _ego_heading_state("ec", ego_speed, ang),
-                            cyc_vs,
-                            margin=0.45,
-                            horizon=self.ttc_horizon,
+                        au_x, au_y = _SHIELD_ANG_SC[ang]
+                        tc = _obb_ttc_raw(
+                            0.0, 0.0, ego_speed * au_x, ego_speed * au_y, au_x, au_y, _EGO_HL, _EGO_HW, _EGO_R,
+                            cx_rel, cy_rel, vx_c, vy_c, cu_x, cu_y, _CYC_HL, _CYC_HW, _CYC_R,
+                            0.225, ttc_h,
                         )
                         if tc < t_hard:
                             self._block(vis_mask[i], act_hard)
@@ -595,6 +891,26 @@ class PreSamplingShield:
                 v_dist = math.hypot(v_long, v_lat)
                 if v_dist <= 35.0 and v_long > -5.0:
                     has_occluder_35m = True
+                if 0.0 < v_long <= 14.0 and abs(v_lat) <= 2.3:
+                    has_close_ahead_veh = True
+
+                # Adjacent-lane side-swipe & junction stop-line lane-change guards
+                if 1.2 <= v_lat <= 5.2 and (
+                    -9.0 <= v_long <= 12.0 or (-18.0 <= v_long < -9.0 and v_dvlong > 2.0)
+                ):
+                    self._block(vis_mask[i], (self.ACT_LANE_LEFT,))
+                if -5.2 <= v_lat <= -1.2 and (
+                    -9.0 <= v_long <= 12.0 or (-18.0 <= v_long < -9.0 and v_dvlong > 2.0)
+                ):
+                    self._block(vis_mask[i], (self.ACT_LANE_RIGHT,))
+                if (in_junc or dist_junc < 12.0) and v_dist < 20.0:
+                    self._block(vis_mask[i], (self.ACT_LANE_LEFT, self.ACT_LANE_RIGHT))
+
+                # When Stage 2A motorized low-level controller handles motor-vehicle
+                # following and priority RoW, skip all motor OBB/TTC checks (keep only
+                # occluder proxy & lane-change guards above).
+                if not self.motor_vehicle_gating:
+                    continue
 
                 if self.slot_dim >= 9 and base + 9 <= self.obs_dim:
                     cos_dt = float(row[base + 6])
@@ -604,15 +920,19 @@ class PreSamplingShield:
                     cos_dt, sin_dt, v_acc = 1.0, 0.0, 0.0
 
                 if abs(cos_dt) + abs(sin_dt) <= 1e-4:
-                    v_ang = 0.0
+                    vu_x, vu_y = 0.0, 1.0
                     same_dir_ok = abs(v_lat) < 2.1
                 else:
-                    v_ang = math.degrees(math.atan2(-sin_dt, cos_dt))
+                    norm_v = math.hypot(cos_dt, sin_dt)
+                    vu_x = -sin_dt / norm_v
+                    vu_y = cos_dt / norm_v
                     same_dir_ok = cos_dt > 0.2
 
                 vx_o = -v_dvlat
                 vy_o = ego_speed + v_dvlong
                 v_spd = math.hypot(vx_o, vy_o)
+                vx_rel = -v_lat
+                vy_rel = v_long
                 is_pure_opp = (cos_dt < -0.94) and (abs(sin_dt) < 0.12) and (abs(v_lat) > 2.5)
                 if (
                     near_junc
@@ -628,36 +948,10 @@ class PreSamplingShield:
                         if v_dist <= 16.0:
                             has_tight_foe = True
 
-                veh_vs = VehicleState(
-                    "veh",
-                    -v_lat,
-                    v_long,
-                    speed=v_spd,
-                    angle_deg=v_ang,
-                    vx=vx_o,
-                    vy=vy_o,
-                    length=4.7,
-                    width=1.9,
+                d_obb = _obb_distance_raw(
+                    0.0, 0.0, 0.0, 1.0, _EGO_HL, _EGO_HW,
+                    vx_rel, vy_rel, vu_x, vu_y, _VEH_HL, _VEH_HW,
                 )
-                d_obb = compute_obb_distance(ego_cur, veh_vs)
-
-                # Adjacent-lane side-swipe & junction stop-line lane-change guards
-                if 1.2 <= v_lat <= 5.2 and (
-                    -9.0 <= v_long <= 12.0 or (-18.0 <= v_long < -9.0 and v_dvlong > 2.0)
-                ):
-                    self._block(vis_mask[i], (self.ACT_LANE_LEFT,))
-                if -5.2 <= v_lat <= -1.2 and (
-                    -9.0 <= v_long <= 12.0 or (-18.0 <= v_long < -9.0 and v_dvlong > 2.0)
-                ):
-                    self._block(vis_mask[i], (self.ACT_LANE_RIGHT,))
-                if (in_junc or dist_junc < 12.0) and v_dist < 20.0:
-                    self._block(vis_mask[i], (self.ACT_LANE_LEFT, self.ACT_LANE_RIGHT))
-
-                # When Stage 2A motorized low-level controller handles motor-vehicle
-                # following and priority RoW, disable shield longitudinal motor-vehicle
-                # gating to avoid double-braking while keeping occluder & lane-change guards.
-                if not self.motor_vehicle_gating:
-                    continue
 
                 # Same-corridor forward leader kinematics
                 if v_long > 0.5 and abs(v_lat) < 2.1 and same_dir_ok:
@@ -689,43 +983,47 @@ class PreSamplingShield:
                         self._block(vis_mask[i], act_hard)
                 elif v_long > -1.5:
                     # Crossing / merging / opposite / angled vehicles via exact OBB TTC
-                    ttc_cur = compute_obb_ttc(
-                        ego_cur, veh_vs, margin=0.35, horizon=self.ttc_horizon
+                    ttc_cur = _obb_ttc_raw(
+                        0.0, 0.0, 0.0, ego_speed, 0.0, 1.0, _EGO_HL, _EGO_HW, _EGO_R,
+                        vx_rel, vy_rel, vx_o, vy_o, vu_x, vu_y, _VEH_HL, _VEH_HW, _VEH_R,
+                        0.175, ttc_h,
                     )
-                    ttc_srg = compute_obb_ttc(
-                        ego_surge, veh_vs, margin=0.35, horizon=self.ttc_horizon
+                    ttc_srg = _obb_ttc_raw(
+                        0.0, 0.0, 0.0, v_surge, 0.0, 1.0, _EGO_HL, _EGO_HW, _EGO_R,
+                        vx_rel, vy_rel, vx_o, vy_o, vu_x, vu_y, _VEH_HL, _VEH_HW, _VEH_R,
+                        0.175, ttc_h,
                     )
-                    ttc_sa_v = compute_obb_ttc(
-                        ego_strong, veh_vs, margin=0.35, horizon=self.ttc_horizon
+                    ttc_sa_v = _obb_ttc_raw(
+                        0.0, 0.0, 0.0, v_strong, 0.0, 1.0, _EGO_HL, _EGO_HW, _EGO_R,
+                        vx_rel, vy_rel, vx_o, vy_o, vu_x, vu_y, _VEH_HL, _VEH_HW, _VEH_R,
+                        0.175, ttc_h,
                     )
                     if (in_junc or dist_junc <= 10.0) and (turn_l or turn_r):
                         ang_turn = -22.0 if turn_l else 22.0
+                        au_x, au_y = _SHIELD_ANG_SC[ang_turn]
                         ttc_srg = min(
                             ttc_srg,
-                            compute_obb_ttc(
-                                _ego_heading_state("ego_t", v_surge, ang_turn),
-                                veh_vs,
-                                margin=0.35,
-                                horizon=self.ttc_horizon,
+                            _obb_ttc_raw(
+                                0.0, 0.0, v_surge * au_x, v_surge * au_y, au_x, au_y, _EGO_HL, _EGO_HW, _EGO_R,
+                                vx_rel, vy_rel, vx_o, vy_o, vu_x, vu_y, _VEH_HL, _VEH_HW, _VEH_R,
+                                0.175, ttc_h,
                             ),
                         )
                         ttc_sa_v = min(
                             ttc_sa_v,
-                            compute_obb_ttc(
-                                _ego_heading_state("ego_tsa", v_strong, ang_turn),
-                                veh_vs,
-                                margin=0.35,
-                                horizon=self.ttc_horizon,
+                            _obb_ttc_raw(
+                                0.0, 0.0, v_strong * au_x, v_strong * au_y, au_x, au_y, _EGO_HL, _EGO_HW, _EGO_R,
+                                vx_rel, vy_rel, vx_o, vy_o, vu_x, vu_y, _VEH_HL, _VEH_HW, _VEH_R,
+                                0.175, ttc_h,
                             ),
                         )
                         if ego_speed > 0.2:
                             ttc_cur = min(
                                 ttc_cur,
-                                compute_obb_ttc(
-                                    _ego_heading_state("ego_tc", ego_speed, ang_turn),
-                                    veh_vs,
-                                    margin=0.35,
-                                    horizon=self.ttc_horizon,
+                                _obb_ttc_raw(
+                                    0.0, 0.0, ego_speed * au_x, ego_speed * au_y, au_x, au_y, _EGO_HL, _EGO_HW, _EGO_R,
+                                    vx_rel, vy_rel, vx_o, vy_o, vu_x, vu_y, _VEH_HL, _VEH_HW, _VEH_R,
+                                    0.175, ttc_h,
                                 ),
                             )
 
@@ -764,32 +1062,30 @@ class PreSamplingShield:
                         ego_speed > 2.5 or v_spd > 1.0
                     ):
                         for ang in (-20.0, 20.0):
+                            au_x, au_y = _SHIELD_ANG_SC[ang]
                             if ego_speed > 2.5:
-                                t_es = compute_obb_ttc(
-                                    _ego_heading_state("es", v_surge, ang),
-                                    veh_vs,
-                                    margin=0.35,
-                                    horizon=self.ttc_horizon,
+                                t_es = _obb_ttc_raw(
+                                    0.0, 0.0, v_surge * au_x, v_surge * au_y, au_x, au_y, _EGO_HL, _EGO_HW, _EGO_R,
+                                    vx_rel, vy_rel, vx_o, vy_o, vu_x, vu_y, _VEH_HL, _VEH_HW, _VEH_R,
+                                    0.175, ttc_h,
                                 )
                                 if t_es < 2.2:
                                     self._block(vis_mask[i], act_accel)
                             if ego_speed > 2.0:
-                                tc = compute_obb_ttc(
-                                    _ego_heading_state("ec", ego_speed, ang),
-                                    veh_vs,
-                                    margin=0.35,
-                                    horizon=self.ttc_horizon,
+                                tc = _obb_ttc_raw(
+                                    0.0, 0.0, ego_speed * au_x, ego_speed * au_y, au_x, au_y, _EGO_HL, _EGO_HW, _EGO_R,
+                                    vx_rel, vy_rel, vx_o, vy_o, vu_x, vu_y, _VEH_HL, _VEH_HW, _VEH_R,
+                                    0.175, ttc_h,
                                 )
                                 if tc < t_hard and ego_speed > 2.8:
                                     self._block(vis_mask[i], act_hard)
                                 elif tc < t_mod and ego_speed > 2.2:
                                     self._block(vis_mask[i], act_mod)
                             elif v_spd > 1.5 and v_long > 1.0:
-                                t_es = compute_obb_ttc(
-                                    _ego_heading_state("es", v_surge, ang),
-                                    veh_vs,
-                                    margin=0.35,
-                                    horizon=self.ttc_horizon,
+                                t_es = _obb_ttc_raw(
+                                    0.0, 0.0, v_surge * au_x, v_surge * au_y, au_x, au_y, _EGO_HL, _EGO_HW, _EGO_R,
+                                    vx_rel, vy_rel, vx_o, vy_o, vu_x, vu_y, _VEH_HL, _VEH_HW, _VEH_R,
+                                    0.175, ttc_h,
                                 )
                                 if t_es < 1.8:
                                     self._block(vis_mask[i], act_accel)
@@ -797,7 +1093,12 @@ class PreSamplingShield:
             # Smooth junction-entry speed cap when turning or actively contested
             if self.motor_vehicle_gating:
                 if near_junc and (turn_l or turn_r or has_junc_foe):
-                    v_cap = 5.5 if (turn_l or turn_r or has_tight_foe) else 7.0
+                    v_base = 5.5 if (turn_l or turn_r or has_tight_foe) else 7.0
+                    v_cap = (
+                        v_base
+                        if in_junc
+                        else math.sqrt(v_base * v_base + 2.0 * 1.8 * max(0.0, dist_junc - 2.0))
+                    )
                     if ego_speed > v_cap - 0.3:
                         self._block(vis_mask[i], act_accel)
                     if ego_speed > v_cap + 1.2:
@@ -805,7 +1106,12 @@ class PreSamplingShield:
                     if ego_speed > v_cap + 2.6:
                         self._block(vis_mask[i], act_hard)
             elif near_junc and has_cyc_junc_foe:
-                v_cap = 5.5 if (turn_l or turn_r or has_cyc_tight_foe) else 7.0
+                v_base = 5.5 if (turn_l or turn_r or has_cyc_tight_foe) else 7.0
+                v_cap = (
+                    v_base
+                    if in_junc
+                    else math.sqrt(v_base * v_base + 2.0 * 1.8 * max(0.0, dist_junc - 2.0))
+                )
                 if ego_speed > v_cap - 0.3:
                     self._block(vis_mask[i], act_accel)
                 if ego_speed > v_cap + 1.2:
@@ -814,8 +1120,8 @@ class PreSamplingShield:
                     self._block(vis_mask[i], act_hard)
 
             # Layer 2: Occlusion conformal belief gate (turn-aware for lateral blind spots, graded creep by zone)
-            if bel_2d is not None and (in_junc or dist_junc <= 22.0) and has_occluder_35m:
-                b_row = bel_2d[i]
+            if bel_rows is not None and (in_junc or dist_junc <= 22.0) and has_occluder_35m:
+                b_row = bel_rows[i]
                 # Stage 2B safe clear-box pulse: if ego is already inside the junction box at
                 # low speed AND Layer 1a sees zero visible cyclist threat, allow slightly higher
                 # clearing creep (still strictly preserving ACT_YIELD_STOP=True and immediate
@@ -827,9 +1133,10 @@ class PreSamplingShield:
                     and bool(vis_mask[i, self.ACT_ACCEL])
                 )
                 for r_name in ("front_near", "front_mid"):
-                    r_mask = self.region_masks.get(r_name)
-                    if r_mask is None or not np.any(r_mask):
+                    r_idxs = self._region_indices.get(r_name)
+                    if not r_idxs:
                         continue
+                    p_reg = max(b_row[idx] for idx in r_idxs)
                     r_creep = (
                         self.creep_speed_mps
                         if r_name == "front_near"
@@ -837,26 +1144,43 @@ class PreSamplingShield:
                     )
                     if vis_clear_in_box:
                         r_creep = max(r_creep, 2.6 if r_name == "front_near" else 3.5)
+                    tau0_r = self.tau0_by_region.get(r_name, 0.25)
+                    tau1_r = self.tau1_by_region.get(r_name, 0.14)
                     self._apply_belief_speed_gate(
                         bel_mask[i],
-                        float(np.max(b_row[r_mask])),
-                        float(self.tau0_by_region.get(r_name, 0.25)),
-                        float(self.tau1_by_region.get(r_name, 0.14)),
+                        p_reg,
+                        tau0_r,
+                        tau1_r,
                         ego_speed,
                         creep_speed=r_creep,
                     )
+                    # High-speed occluded-junction moderation: when approaching an occluded
+                    # junction at >7.5 m/s and front belief is elevated (>= min(tau1, 0.18)),
+                    # smoothly glide down before an occluded cyclist emerges (e.g. seed=2046).
+                    if (
+                        not in_junc
+                        and dist_junc <= 22.0
+                        and ego_speed > 7.5
+                        and p_reg >= min(tau1_r, 0.18)
+                    ):
+                        if ego_speed > 10.0 and dist_junc <= 15.0:
+                            self._block(bel_mask[i], act_hard)
+                        elif ego_speed > 8.5:
+                            self._block(bel_mask[i], act_mod)
+                        else:
+                            self._block(bel_mask[i], act_accel)
 
-                if "right_hook_lateral" in self.region_masks:
-                    tau0_lat = float(self.tau0_by_region.get("right_hook_lateral", 0.25))
-                    tau1_lat = float(self.tau1_by_region.get("right_hook_lateral", 0.14))
+                if "right_hook_lateral" in self._region_indices:
+                    tau0_lat = self.tau0_by_region.get("right_hook_lateral", 0.25)
+                    tau1_lat = self.tau1_by_region.get("right_hook_lateral", 0.14)
                     p_left = (
-                        float(np.max(b_row[self.left_lateral_mask]))
-                        if np.any(self.left_lateral_mask)
+                        max(b_row[idx] for idx in self._left_lat_indices)
+                        if self._left_lat_indices
                         else 0.0
                     )
                     p_right = (
-                        float(np.max(b_row[self.right_lateral_mask]))
-                        if np.any(self.right_lateral_mask)
+                        max(b_row[idx] for idx in self._right_lat_indices)
+                        if self._right_lat_indices
                         else 0.0
                     )
                     if p_left >= tau1_lat:
@@ -873,10 +1197,22 @@ class PreSamplingShield:
                             ego_speed,
                         )
 
-            # Invariant: emergency yield_stop (-3.5 m/s^2) always permitted in shield_mask
+            # Invariant: emergency yield_stop (-3.5 m/s^2) always permitted in vis_mask / bel_mask
             if 0 <= self.ACT_YIELD_STOP < self.num_actions:
                 vis_mask[i, self.ACT_YIELD_STOP] = True
                 bel_mask[i, self.ACT_YIELD_STOP] = True
+
+            # Record wide-open mid-block stall candidate (pure 92d obs): stopped/creeping on
+            # clear exit/mid-block road far from junction & red stop line with zero nearby foes.
+            if (
+                ego_speed < 1.2
+                and not in_junc
+                and dist_junc > 15.0
+                and (tls_green or tls_dist > 22.0)
+                and not has_close_ahead_veh
+                and not has_close_ahead_cyc
+            ):
+                midblock_stall_flags[i] = True
 
         comb_mask = vis_mask & bel_mask
 
@@ -899,8 +1235,32 @@ class PreSamplingShield:
                         self._hyst_state[aid] = (new_tier, self.hysteresis_steps)
                     else:
                         self._hyst_state[aid] = (0, 0)
-                elif ego_spd < 0.25 or (ego_in_junc and ego_spd < 1.5 and new_tier == 0) or hold_rem <= 0:
-                    self._hyst_state[aid] = (new_tier, self.hysteresis_steps if new_tier > 0 else 0)
+                elif ego_spd < 0.25 or (ego_in_junc and ego_spd < 1.5 and new_tier == 0):
+                    # Avoid 1-step whiplash directly from emergency YIELD_STOP (tier 4) to
+                    # STRONG_ACCEL (tier 0) while still rolling; step through KEEP (tier 2)
+                    # for one decision tick when transitioning out of an active slam.
+                    if prev_tier >= 4 and new_tier == 0 and ego_spd > 0.05:
+                        self._enforce_tier(comb_mask[i], 2)
+                        self._hyst_state[aid] = (2, 0)
+                    else:
+                        self._hyst_state[aid] = (new_tier, self.hysteresis_steps if new_tier > 0 else 0)
+                elif hold_rem <= 0:
+                    # Belief-assisted occlusion continuity: if a visible cyclist threat
+                    # just vanished behind an occluder while Layer 2 front belief stays
+                    # >= tau1, avoid an immediate blind STRONG_ACCEL burst.
+                    front_bel_alert = False
+                    if bel_rows is not None and prev_tier >= 2 and new_tier == 0 and ego_spd >= 2.5:
+                        b_row_h = bel_rows[i]
+                        for r_h in ("front_near", "front_mid"):
+                            r_idxs_h = self._region_indices.get(r_h)
+                            if r_idxs_h and max(b_row_h[idx] for idx in r_idxs_h) >= self.tau1_by_region.get(r_h, 0.14):
+                                front_bel_alert = True
+                                break
+                    if front_bel_alert:
+                        self._enforce_tier(comb_mask[i], 2)
+                        self._hyst_state[aid] = (2, 0)
+                    else:
+                        self._hyst_state[aid] = (new_tier, self.hysteresis_steps if new_tier > 0 else 0)
                 else:
                     held_tier = min(prev_tier, 2) if new_tier == 0 else min(prev_tier, max(new_tier, 2))
                     if held_tier > new_tier:
@@ -908,6 +1268,20 @@ class PreSamplingShield:
                     self._hyst_state[aid] = (held_tier, hold_rem - 1)
                 if 0 <= self.ACT_YIELD_STOP < self.num_actions:
                     comb_mask[i, self.ACT_YIELD_STOP] = True
+
+        # Layer 3 (Anti-mid-block-parking guard): if ALL visible + belief + env safety checks
+        # allow acceleration on a wide-open mid-block road far from junctions and red stop lines,
+        # disallow braking/parking at <1.2 m/s so AVs never stall motionless after clearing a junction.
+        for i in range(bsz):
+            if (
+                midblock_stall_flags[i]
+                and 0 <= self.ACT_ACCEL < self.num_actions
+                and bool(comb_mask[i, self.ACT_ACCEL])
+                and bool(env_2d[i, self.ACT_ACCEL])
+            ):
+                for a_blk in (self.ACT_KEEP, self.ACT_DECEL, self.ACT_YIELD_STOP):
+                    if 0 <= a_blk < self.num_actions:
+                        comb_mask[i, a_blk] = False
 
         if is_1d:
             return comb_mask[0], vis_mask[0], bel_mask[0]

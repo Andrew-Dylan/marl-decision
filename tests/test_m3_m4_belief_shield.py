@@ -12,6 +12,7 @@ import unittest
 
 import numpy as np
 import torch
+from tests.test_utils import sumo_integration
 
 from marl_decision.algos import (
     ActorCriticPolicy,
@@ -564,6 +565,7 @@ class TestM3M4BeliefShield(unittest.TestCase):
         self.assertEqual(m_div.av_cyclist_max_drac, 0.0)
         self.assertEqual(m_div.drac_risk_rate, 0.0)
 
+    @sumo_integration
     def test_live_sumo_end_to_end_m3_m4_resume_init_weights_and_xai_export(self) -> None:
         cfg_env = load_config(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml")
         with tempfile.TemporaryDirectory() as tmp:

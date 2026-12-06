@@ -288,6 +288,29 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
     av_stopline_stop_time = [
         float(r.get("av_stopline_stop_time", 0.0)) for r in episode_records
     ]
+    finite_cyc_pets = [
+        float(r["av_cyclist_min_pet"])
+        for r in episode_records
+        if "av_cyclist_min_pet" in r and math.isfinite(float(r["av_cyclist_min_pet"]))
+    ]
+    av_cyc_pet_ep_risk = [
+        100.0 if r.get("av_cyclist_pet_risk_occurred", False) else 0.0
+        for r in episode_records
+    ]
+    av_cyc_pet_ev_rate = [
+        100.0 * float(r.get("av_cyclist_pet_below_1p5s_rate", 0.0))
+        for r in episode_records
+        if int(r.get("av_cyclist_pet_events", 0)) > 0
+    ]
+    av_cyc_pet_below_total = int(
+        sum(int(r.get("av_cyclist_pet_below_1p5s_count", 0)) for r in episode_records)
+    )
+    av_cyc_pet_events_total = int(
+        sum(int(r.get("av_cyclist_pet_events", 0)) for r in episode_records)
+    )
+    av_mean_abs_jerk = [float(r.get("av_mean_abs_jerk", 0.0)) for r in episode_records]
+    av_p95_abs_jerk = [float(r.get("av_p95_abs_jerk", 0.0)) for r in episode_records]
+    av_speed_std = [float(r.get("av_speed_std", 0.0)) for r in episode_records]
     pair_keys = (
         "av_av",
         "av_hdv",
@@ -334,9 +357,17 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
         "ttc_risk_rate_pct": _stats(ttc_risk_rate),
         "av_cyclist_min_ttc_s": _stats(finite_cyc_ttcs),
         "av_cyclist_ttc_risk_rate_pct": _stats(av_cyclist_ttc_risk_rate),
+        "av_cyclist_min_pet_s": _stats(finite_cyc_pets),
+        "av_cyclist_pet_below_1p5s_ep_pct": _stats(av_cyc_pet_ep_risk),
+        "av_cyclist_pet_below_1p5s_event_rate_pct": _stats(av_cyc_pet_ev_rate),
+        "av_cyclist_pet_below_1p5s_total": av_cyc_pet_below_total,
+        "av_cyclist_pet_events_total": av_cyc_pet_events_total,
         "max_drac_mps2": max_drac_stats,
         "av_cyclist_max_drac_mps2": _stats(av_cyc_max_drac),
         "drac_risk_rate_pct": _stats(drac_risk_rate),
+        "av_mean_abs_jerk_mps3": _stats(av_mean_abs_jerk),
+        "av_p95_abs_jerk_mps3": _stats(av_p95_abs_jerk),
+        "av_speed_std_mps": _stats(av_speed_std),
         "shield_intervention_rate_pct": _stats(shield_interv_rate),
         "av_passing_rate_pct": _stats(av_passing_rate),
         "av_passing_rate_non_timeout_pct": _stats(non_timeout_av_pass),
@@ -1203,6 +1234,24 @@ def _print_aggregated_summary(
                 [float(r.get("av_cyclist_max_drac", 0.0)) for r in episode_records],
                 precision=2,
                 suffix=" m/s^2",
+            ),
+        ),
+        (
+            "Cyc PET<1.5s Ep / MinPET",
+            f"{_format_mean_std([100.0 if r.get('av_cyclist_pet_risk_occurred', False) else 0.0 for r in episode_records], precision=2, suffix='%')} / "
+            f"{_format_mean_std([float(r['av_cyclist_min_pet']) for r in episode_records if 'av_cyclist_min_pet' in r and math.isfinite(float(r['av_cyclist_min_pet']))], precision=2, suffix=' s')}",
+        ),
+        (
+            "AV Mean / p95 |Jerk| (m/s^3)",
+            f"{_format_mean_std([float(r.get('av_mean_abs_jerk', 0.0)) for r in episode_records], precision=2)} / "
+            f"{_format_mean_std([float(r.get('av_p95_abs_jerk', 0.0)) for r in episode_records], precision=2, suffix=' m/s^3')}",
+        ),
+        (
+            "AV Speed Std (m/s)",
+            _format_mean_std(
+                [float(r.get("av_speed_std", 0.0)) for r in episode_records],
+                precision=2,
+                suffix=" m/s",
             ),
         ),
         (

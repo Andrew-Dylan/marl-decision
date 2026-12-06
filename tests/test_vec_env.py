@@ -14,6 +14,7 @@ from marl_decision.envs.vec_env import SubprocAVCyclistVecEnv
 from marl_decision.utils.config import load_config
 from scripts.run_baseline import evaluate_baseline
 from scripts.train import train
+from tests.test_utils import sumo_integration
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -98,6 +99,7 @@ class TestVecEnvAndParallelEval(unittest.TestCase):
         shield.reset_hysteresis()
         self.assertEqual(shield._hyst_state, {})
 
+    @sumo_integration
     def test_subproc_vec_env_rollout_and_train_cli_smoke(self) -> None:
         """End-to-end live SUMO smoke test for SubprocAVCyclistVecEnv + train.py --num-envs 2 --eval-workers 2."""
         env_cfg = load_config(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml")

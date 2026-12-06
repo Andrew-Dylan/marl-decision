@@ -23,6 +23,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from marl_decision.algos.config import AlgoConfig
 from marl_decision.algos.ppo import CheckpointPolicy, MAPPOTrainer
+from tests.test_utils import sumo_integration
 from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
 from marl_decision.envs.observation import CollisionRecord, SimSnapshot, collect_snapshot
 from marl_decision.utils.config import load_config
@@ -165,6 +166,7 @@ class _MultiAgentEpisodeMockEnv:
 
 
 class TestCommit1ReviewFixes(unittest.TestCase):
+    @sumo_integration
     def test_blocker2_delayed_spawn_excludes_dummy_step_and_zeroes_initial_rnn(self) -> None:
         cfg = AlgoConfig(
             algo="mappo",
@@ -524,6 +526,7 @@ class TestCommit1ReviewFixes(unittest.TestCase):
         for vid in vclasses:
             self.assertAlmostEqual(snap.vehicles[vid].remaining_distance, 190.0, places=6)
 
+    @sumo_integration
     def test_major9_checkpoint_policy_batched_vs_single_agent_under_1e5(self) -> None:
         cfg = AlgoConfig(
             algo="mappo",
@@ -635,6 +638,7 @@ class TestCommit1ReviewFixes(unittest.TestCase):
 
         self.assertEqual(pol_batch.get_episode_shield_stats(), pol_serial.get_episode_shield_stats())
 
+    @sumo_integration
     def test_major6_major7_minor12_curriculum_and_logging_contracts(self) -> None:
         # Major #6: load_weights_only restores lagrangian_state value while resetting counters to 0
         cfg = AlgoConfig(use_belief=True, use_shield=True, use_lagrangian=True, lambda_max=3.0)

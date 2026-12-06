@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.distributions import Categorical
 
 from marl_decision.algos.belief import BeliefModule
@@ -38,29 +39,31 @@ def ordered_shield_project_logits(
         return env_masked_logits.masked_fill(~safe, -1e9)
 
     probs = torch.softmax(env_masked_logits, dim=-1)
+    safe_f = safe.to(probs.dtype)
+    not_safe_f = 1.0 - safe_f
     cols = [probs[..., idx] for idx in range(n_act)]
-    s = [safe[..., idx] for idx in range(n_act)]
+    sf = [safe_f[..., idx] for idx in range(n_act)]
+    nf = [not_safe_f[..., idx] for idx in range(n_act)]
 
     for lc in range(5, n_act):
-        blk_lc = cols[lc] * (~s[lc]).float()
-        cols[lc] = cols[lc] * s[lc].float()
-        to_0 = torch.where(s[0], blk_lc, torch.zeros_like(blk_lc))
+        blk_lc = cols[lc] * nf[lc]
+        cols[lc] = cols[lc] * sf[lc]
+        to_0 = blk_lc * sf[0]
         rem_0 = blk_lc - to_0
-        to_3 = torch.where(s[3], rem_0, torch.zeros_like(rem_0))
+        to_3 = rem_0 * sf[3]
         rem_3 = rem_0 - to_3
         cols[0] = cols[0] + to_0
         cols[3] = cols[3] + to_3
         cols[4] = cols[4] + rem_3
 
     for src, dst in ((2, 1), (1, 0), (0, 3), (3, 4)):
-        moved = cols[src] * (~s[src]).float()
-        cols[src] = cols[src] * s[src].float()
+        moved = cols[src] * nf[src]
+        cols[src] = cols[src] * sf[src]
         cols[dst] = cols[dst] + moved
 
     p_stack = torch.stack(cols, dim=-1)
-    p_safe = torch.where(safe, p_stack, torch.zeros_like(p_stack))
+    p_safe = p_stack * safe_f
     row_sum = p_safe.sum(dim=-1, keepdim=True)
-    safe_f = safe.float()
     uniform_fallback = safe_f / safe_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
     p_norm = torch.where(row_sum > 1e-8, p_safe / row_sum.clamp_min(1e-8), uniform_fallback)
     return torch.log(p_norm.clamp_min(1e-12)).masked_fill(~safe, -1e9)
@@ -124,9 +127,12 @@ class EntityAttnEncoder(nn.Module):
         self.cyc_proj = nn.Sequential(nn.Linear(self.slot_dim, self.embed_dim), nn.GELU())
         self.veh_proj = nn.Sequential(nn.Linear(self.slot_dim, self.embed_dim), nn.GELU())
         self.type_emb = nn.Parameter(torch.zeros(2, self.embed_dim))
+        self.num_heads = int(num_heads)
+        self.head_dim = self.embed_dim // self.num_heads
+        self._attn_scale = float(self.head_dim) ** -0.5
         self.attn = nn.MultiheadAttention(
             embed_dim=self.embed_dim,
-            num_heads=int(num_heads),
+            num_heads=self.num_heads,
             batch_first=True,
         )
         self.out_norm = nn.LayerNorm(self.embed_dim * 2)
@@ -160,28 +166,38 @@ class EntityAttnEncoder(nn.Module):
         cyc_tok = self.cyc_proj(cyc) + self.type_emb[0].view(1, 1, -1)
         veh_tok = self.veh_proj(veh) + self.type_emb[1].view(1, 1, -1)
         kv = torch.cat([cyc_tok, veh_tok], dim=1)
-        q = self.ego_proj(ego).unsqueeze(1)
+        q_2d = self.ego_proj(ego)
 
+        # Exact direct multi-head cross-attention using self.attn's exact parameters
+        # (100% state_dict compatible and numerically equivalent to nn.MultiheadAttention,
+        # without PyTorch's heavy _check_key_padding_mask / multi_head_attention_forward overhead).
+        e_dim = self.embed_dim
+        n_heads = self.num_heads
+        h_dim = self.head_dim
+        s_len = kv.shape[1]
+        in_w = self.attn.in_proj_weight
+        in_b = self.attn.in_proj_bias
+        q_proj = F.linear(q_2d, in_w[:e_dim], in_b[:e_dim] if in_b is not None else None)
+        q_h = q_proj.view(b_size, n_heads, 1, h_dim)
+        kv_proj = F.linear(kv, in_w[e_dim:], in_b[e_dim:] if in_b is not None else None)
+        kv_proj = kv_proj.view(b_size, s_len, 2, n_heads, h_dim)
+        k_h = kv_proj[:, :, 0].permute(0, 2, 1, 3)  # (B, H, S, D)
+        v_h = kv_proj[:, :, 1].permute(0, 2, 1, 3)  # (B, H, S, D)
+
+        scores = torch.matmul(q_h, k_h.transpose(-2, -1)) * self._attn_scale  # (B, H, 1, S)
+        scores = scores.masked_fill(key_padding_mask.view(b_size, 1, 1, s_len), float("-inf"))
+        attn_w_h = torch.softmax(scores, dim=-1)  # (B, H, 1, S)
+        ctx_h = torch.matmul(attn_w_h, v_h).reshape(b_size, e_dim)
+        ctx = F.linear(ctx_h, self.attn.out_proj.weight, self.attn.out_proj.bias)
+
+        empty_col = all_empty.unsqueeze(1)
+        ctx = torch.where(empty_col, torch.zeros_like(ctx), ctx)
+        out = self.out_norm(torch.cat([q_2d, ctx], dim=-1))
         if return_attn:
-            ctx, attn_weights = self.attn(
-                q,
-                kv,
-                kv,
-                key_padding_mask=key_padding_mask,
-                need_weights=True,
-                average_attn_weights=True,
-            )
-            ctx = ctx.squeeze(1)
-            ctx = torch.where(all_empty.unsqueeze(1), torch.zeros_like(ctx), ctx)
-            attn_w = attn_weights.squeeze(1)
-            attn_w = torch.where(all_empty.unsqueeze(1), torch.zeros_like(attn_w), attn_w)
-            out = self.out_norm(torch.cat([q.squeeze(1), ctx], dim=-1))
+            attn_w = attn_w_h.mean(dim=1).squeeze(1)
+            attn_w = torch.where(empty_col, torch.zeros_like(attn_w), attn_w)
             return out, attn_w
-
-        ctx, _ = self.attn(q, kv, kv, key_padding_mask=key_padding_mask, need_weights=False)
-        ctx = ctx.squeeze(1)
-        ctx = torch.where(all_empty.unsqueeze(1), torch.zeros_like(ctx), ctx)
-        return self.out_norm(torch.cat([q.squeeze(1), ctx], dim=-1))
+        return out
 
 
 class ActorCriticPolicy(nn.Module):
@@ -347,7 +363,12 @@ class ActorCriticPolicy(nn.Module):
             combined = env_feasible if shield_mask is None else (env_feasible & shield_mask.bool())
             eff_mask = ensure_feasible_mask_torch(combined)
             if shield_mask is not None and use_ord_proj:
-                masked_logits = ordered_shield_project_logits(env_masked_logits, eff_mask)
+                if torch.equal(eff_mask, env_feasible):
+                    masked_logits = torch.log_softmax(env_masked_logits, dim=-1).masked_fill(
+                        ~eff_mask, -1e9
+                    )
+                else:
+                    masked_logits = ordered_shield_project_logits(env_masked_logits, eff_mask)
             else:
                 masked_logits = raw_logits.masked_fill(~eff_mask, -1e9)
         else:

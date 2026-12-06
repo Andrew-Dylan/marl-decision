@@ -254,6 +254,74 @@ class TestStage1BenchmarkAndMetrics(unittest.TestCase):
         # Values 20..100 (81/100) are >= 19.99 -> cap_share_pct = 81.0%
         self.assertAlmostEqual(summary["max_drac_mps2"]["cap_share_pct"], 81.0, places=6)
 
+    def test_conference_pet_jerk_and_speed_std_metrics(self) -> None:
+        """Verify AV-cyclist PET (exact crossing + zero parallel false positive), Mean/p95 |Jerk|, Speed Std, and aggregation."""
+        tracker = MetricsTracker(step_length=0.1)
+        tracker.reset(expected_av_ids=["av_0"], expected_cyclist_ids=["bike_cross", "bike_par"])
+
+        # Simulate 3.0s @ 10Hz:
+        # - bike_cross crosses (0.5, 0.5) at t = 1.0s heading +x (5 m/s)
+        # - bike_par rides parallel in adjacent bike lane at x = 3.2m (must NOT trigger PET!)
+        # - av_0 travels along x = 0.5m heading +y, entering (0.5, 0.5) at t = 2.2s (exact PET = 1.2s < 1.5s)
+        #   with constant accel +2.0 m/s^2 for t <= 1.0s then constant decel -1.0 m/s^2 -> known jerk impulse!
+        v_av = 2.0
+        y_av = -8.0
+        for step in range(30):
+            t = round(step * 0.1, 2)
+            # AV speed profile: accelerate +2.0 m/s^2 until t=1.0, then coast (0.0 m/s^2)
+            if step == 0:
+                v_av = 2.0
+            elif step <= 10:
+                v_av = 2.0 + 0.2 * step  # a = +2.0 m/s^2
+            else:
+                v_av = 4.0  # a = 0.0 m/s^2 -> single jerk jump |0 - 2| / 0.1 = 20 m/s^3 at step=11
+            y_av = -7.7 + 0.35 * step  # front bumper (y + 1.4) reaches y=0.5 around step 19..20 (t~2.0s)
+            # Place bike_cross at (0.5, 0.5) specifically at t = 1.0s (step=10)
+            bx = 0.5 + (step - 10) * 0.6
+            snap = SimSnapshot(
+                sim_time=t,
+                av_ids=("av_0",),
+                vehicles={
+                    "av_0": VehicleState(
+                        veh_id="av_0", x=0.5, y=y_av, speed=v_av, angle_deg=0.0, is_av=True
+                    ),
+                    "bike_cross": VehicleState(
+                        veh_id="bike_cross", x=bx, y=0.5, speed=6.0, angle_deg=90.0, vclass="bicycle"
+                    ),
+                    "bike_par": VehicleState(
+                        veh_id="bike_par", x=3.5, y=y_av, speed=4.0, angle_deg=0.0, vclass="bicycle"
+                    ),
+                },
+            )
+            tracker.update(snap)
+
+        ep = tracker.compute()
+        # Only bike_cross encroached (bike_par at x=3.5m produced ZERO false PET!)
+        self.assertEqual(ep.av_cyclist_pet_events, 1)
+        self.assertTrue(ep.av_cyclist_pet_risk_occurred)
+        self.assertEqual(ep.av_cyclist_pet_below_1p5s_count, 1)
+        self.assertAlmostEqual(ep.av_cyclist_pet_below_1p5s_rate, 1.0, places=6)
+        self.assertGreater(ep.av_cyclist_min_pet, 0.5)
+        self.assertLess(ep.av_cyclist_min_pet, 1.5)
+        # Jerk: 28 jerk samples, 27 are 0.0, 1 is 20.0 m/s^3 -> mean = 20/28 = 0.7143
+        self.assertAlmostEqual(ep.av_mean_abs_jerk, 20.0 / 28.0, places=4)
+        self.assertGreater(ep.av_speed_std, 0.3)
+
+        # Verify aggregate_metrics exposes all new conference keys
+        from scripts.run_baseline import aggregate_metrics
+        rec = ep.to_dict()
+        rec.update({"episode": 1, "seed": 0, "rl_steps": 15, "num_avs": 1, "mean_av_return": 10.0, "mean_inference_ms": 2.0})
+        agg = aggregate_metrics([rec])
+        for key in (
+            "av_cyclist_min_pet_s",
+            "av_cyclist_pet_below_1p5s_ep_pct",
+            "av_cyclist_pet_below_1p5s_event_rate_pct",
+            "av_mean_abs_jerk_mps3",
+            "av_p95_abs_jerk_mps3",
+            "av_speed_std_mps",
+        ):
+            self.assertIn(key, agg)
+
 
 if __name__ == "__main__":
     unittest.main()

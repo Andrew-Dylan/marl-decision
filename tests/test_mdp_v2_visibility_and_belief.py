@@ -10,6 +10,7 @@ import time
 import unittest
 
 import numpy as np
+from tests.test_utils import sumo_integration
 
 from marl_decision.baselines.idm_policy import IDMPolicy
 from marl_decision.baselines.occluded_idm_policy import OccludedIDMPolicy
@@ -493,6 +494,7 @@ class TestMDPV2Spec(unittest.TestCase):
                 else:
                     self.assertEqual(actual, expected)
 
+    @sumo_integration
     def test_hard_density_visibility_and_obs_latency(self) -> None:
         cfg_v2 = load_config(REPO_ROOT / "configs" / "env" / "utbm_hard_v2.yaml")
         builder = ObservationBuilder(
@@ -552,6 +554,7 @@ class TestMDPV2Spec(unittest.TestCase):
             both_ms, both_limit, f"Per-step v2 obs+belief took {both_ms:.3f} ms (>= {both_limit:.1f} ms)"
         )
 
+    @sumo_integration
     def test_live_sumo_v1_vs_v2_idm_exact_parity_and_occluded_idm(self) -> None:
         cfg_v1 = load_config(REPO_ROOT / "configs" / "env" / "utbm_hard.yaml")
         cfg_v2 = load_config(REPO_ROOT / "configs" / "env" / "utbm_hard_v2.yaml")

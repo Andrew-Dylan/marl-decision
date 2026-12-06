@@ -21,7 +21,9 @@ from marl_decision.envs.observation import (
     ObservationBuilder,
     ObservationConfig,
     SimSnapshot,
+    SnapshotStaticCache,
     VehicleState,
+    _obb_ttc_raw,
     collect_snapshot,
     compute_obb_distance,
     compute_obb_ttc,
@@ -118,6 +120,13 @@ class AVCyclistParallelEnv(ParallelEnv):
         self._action_to_idx: dict[str, int] = {
             name: idx for idx, name in enumerate(self.action_names)
         }
+        self._keep_idx: int | None = self._action_to_idx.get("keep")
+        self._accel_idx: int | None = self._action_to_idx.get("accel")
+        self._strong_accel_idx: int | None = self._action_to_idx.get("strong_accel")
+        self._decel_idx: int | None = self._action_to_idx.get("decel")
+        self._yield_idx: int | None = self._action_to_idx.get("yield_stop")
+        self._left_idx: int | None = self._action_to_idx.get("lane_left")
+        self._right_idx: int | None = self._action_to_idx.get("lane_right")
         self.use_action_mask: bool = bool(act_cfg.get("use_action_mask", True))
         self.enforce_red_light_stop: bool = bool(act_cfg.get("enforce_red_light_stop", True))
         self.av_speed_mode: int = int(act_cfg.get("av_speed_mode", 6))
@@ -224,6 +233,7 @@ class AVCyclistParallelEnv(ParallelEnv):
         # Lazily initialized network & route generator (fast __init__ for unit tests)
         self._net: sumolib.net.Net | None = None
         self._static_row: StaticJunctionRowTable | None = None
+        self._snapshot_static_cache: SnapshotStaticCache | None = None
         self._route_generator: RouteGenerator | None = None
         self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._last_tmp_rou_path: Path | None = None
@@ -238,6 +248,7 @@ class AVCyclistParallelEnv(ParallelEnv):
         self._connector_edge_ids: list[str] = []
         self._vclass_cache: dict[str, str] = {}
         self._route_cache: dict[str, tuple[str, ...]] = {}
+        self._last_action_masks: dict[str, np.ndarray] = {}
         self._configured_avs: set[str] = set()
         self._spawned_avs: set[str] = set()
         self._expected_cyclists: set[str] = set()
@@ -304,10 +315,13 @@ class AVCyclistParallelEnv(ParallelEnv):
                 )
             self._net = sumolib.net.readNet(str(sumolib_net_path))
             self._static_row = build_static_junction_row_table(sumolib_net_path)
+            self._snapshot_static_cache = SnapshotStaticCache(self._net)
         elif self._static_row is None:
             sumolib_net_path = self._resolve_sumolib_net_path()
             if sumolib_net_path is not None and sumolib_net_path.exists():
                 self._static_row = build_static_junction_row_table(sumolib_net_path)
+        if self._snapshot_static_cache is None and self._net is not None:
+            self._snapshot_static_cache = SnapshotStaticCache(self._net)
 
         if self._route_generator is None and self.mode == "offline":
             self._route_generator = RouteGenerator.from_env_config(
@@ -518,13 +532,13 @@ class AVCyclistParallelEnv(ParallelEnv):
           required, ``keep`` (0), ``accel`` (1), and ``strong_accel`` (2) are masked out.
         """
         mask = np.zeros(self.num_actions, dtype=bool)
-        keep_idx = self._opt_idx("keep")
-        accel_idx = self._opt_idx("accel")
-        strong_accel_idx = self._opt_idx("strong_accel")
-        decel_idx = self._opt_idx("decel")
-        yield_idx = self._opt_idx("yield_stop")
-        left_idx = self._opt_idx("lane_left")
-        right_idx = self._opt_idx("lane_right")
+        keep_idx = self._keep_idx
+        accel_idx = self._accel_idx
+        strong_accel_idx = self._strong_accel_idx
+        decel_idx = self._decel_idx
+        yield_idx = self._yield_idx
+        left_idx = self._left_idx
+        right_idx = self._right_idx
 
         snap = snapshot if snapshot is not None else self._last_snapshot
         veh = snap.vehicles.get(agent) if snap is not None else None
@@ -541,36 +555,49 @@ class AVCyclistParallelEnv(ParallelEnv):
             return mask
 
         # Base longitudinal actions
-        for idx in (keep_idx, accel_idx, strong_accel_idx, decel_idx, yield_idx):
-            if idx is not None:
-                mask[idx] = True
+        if keep_idx is not None:
+            mask[keep_idx] = True
+        if accel_idx is not None:
+            mask[accel_idx] = True
+        if strong_accel_idx is not None:
+            mask[strong_accel_idx] = True
+        if decel_idx is not None:
+            mask[decel_idx] = True
+        if yield_idx is not None:
+            mask[yield_idx] = True
 
-        # Lane-change permissions via sumolib + live SUMO getBestLanes continuation check
-        best_lane_cont = self._get_best_lane_continuation_map(agent, veh, snapshot)
-
-        def _can_change_lane(delta: int) -> bool:
-            if not self._adjacent_lane_allows_passenger(veh, delta):
-                return False
+        # Fast-reject lane-change checks BEFORE querying SUMO getBestLanes:
+        # inside junctions or on single-lane edges no adjacent passenger lane exists.
+        left_ok = (left_idx is not None) and self._adjacent_lane_allows_passenger(veh, +1)
+        right_ok = (right_idx is not None) and self._adjacent_lane_allows_passenger(veh, -1)
+        if left_ok or right_ok:
+            best_lane_cont = self._get_best_lane_continuation_map(agent, veh, snapshot)
             if best_lane_cont is not None:
-                target_lane_id = self._adjacent_lane_id(veh, delta)
-                if target_lane_id is not None and target_lane_id in best_lane_cont:
-                    if not best_lane_cont[target_lane_id]:
-                        return False
-            return True
-
+                if left_ok:
+                    target_l = self._adjacent_lane_id(veh, +1)
+                    if target_l is not None and target_l in best_lane_cont and not best_lane_cont[target_l]:
+                        left_ok = False
+                if right_ok:
+                    target_r = self._adjacent_lane_id(veh, -1)
+                    if target_r is not None and target_r in best_lane_cont and not best_lane_cont[target_r]:
+                        right_ok = False
         if left_idx is not None:
-            mask[left_idx] = _can_change_lane(+1)
+            mask[left_idx] = left_ok
         if right_idx is not None:
-            mask[right_idx] = _can_change_lane(-1)
+            mask[right_idx] = right_ok
 
         # Red/yellow-light guard: forbid keep/accel/strong_accel when stop is required
         if self._needs_red_light_stop(veh):
-            for idx in (keep_idx, accel_idx, strong_accel_idx):
-                if idx is not None:
-                    mask[idx] = False
-            for idx in (decel_idx, yield_idx):
-                if idx is not None:
-                    mask[idx] = True
+            if keep_idx is not None:
+                mask[keep_idx] = False
+            if accel_idx is not None:
+                mask[accel_idx] = False
+            if strong_accel_idx is not None:
+                mask[strong_accel_idx] = False
+            if decel_idx is not None:
+                mask[decel_idx] = True
+            if yield_idx is not None:
+                mask[yield_idx] = True
 
         # Defensive invariant: mask must never be all-False
         if not bool(mask.any()) and self.num_actions > 0:
@@ -644,6 +671,8 @@ class AVCyclistParallelEnv(ParallelEnv):
         current_vehicles: dict[str, VehicleState],
         *,
         upcoming_links_cache: dict[str, list[tuple[str, int, float, bool]]] | None = None,
+        motorized_vehicles: Sequence[tuple[str, VehicleState]] | None = None,
+        occupied_motor_vehicles: Sequence[tuple[str, VehicleState, str | None, str | None]] | None = None,
     ) -> float:
         """Compute non-privileged motorized-only speed cap (leader follow + junction RoW + turn ramp).
 
@@ -656,28 +685,62 @@ class AVCyclistParallelEnv(ParallelEnv):
         r_range = float(self.obs_config.perception_range)
         cyc_vclass = self.obs_config.cyclist_vclass
 
-        # 1. Smooth turn-entry lookahead ramp so approaching turns do not slam abrupt
-        #    junction allowed_speed drops on the first internal substep.
-        if (
-            not veh.is_in_junction
-            and 0.0 <= float(veh.dist_to_junction) <= 16.0
-            and (veh.next_turn_intent[0] > 0.5 or veh.next_turn_intent[2] > 0.5)
-        ):
-            v_turn = 5.5
-            d_rem = max(0.0, float(veh.dist_to_junction) - 1.0)
-            v_cap = min(v_cap, math.sqrt(v_turn * v_turn + 2.0 * 1.8 * d_rem))
+        # 1. Smooth turn-entry lookahead ramp so approaching turns glide smoothly down
+        #    at -1.8 m/s^2 from cruise speed (~46m out) without a step-braking spike,
+        #    including across short OSM turn-pocket split edges (<46m ahead on ego route).
+        if not veh.is_in_junction:
+            dist_to_turn: float | None = None
+            if (
+                0.0 <= float(veh.dist_to_junction) <= 46.0
+                and (veh.next_turn_intent[0] > 0.5 or veh.next_turn_intent[2] > 0.5)
+            ):
+                dist_to_turn = float(veh.dist_to_junction)
+            elif (
+                self._net is not None
+                and veh.route
+                and 0 <= int(veh.route_index) < len(veh.route) - 1
+            ):
+                sc = self._snapshot_static_cache
+                d_scan = max(0.0, float(veh.lane_length) - float(veh.lane_pos))
+                n_r = len(veh.route)
+                for r_i in range(int(veh.route_index), n_r - 1):
+                    if d_scan > 46.0:
+                        break
+                    fe_id = veh.route[r_i]
+                    te_id = veh.route[r_i + 1]
+                    c_dir = sc.get_conn_dir(fe_id, te_id) if sc is not None else None
+                    if c_dir in ("l", "L", "r", "R", "t"):
+                        dist_to_turn = d_scan
+                        break
+                    e_len = sc.edge_lengths.get(te_id) if sc is not None else None
+                    if e_len is None:
+                        break
+                    d_scan += float(e_len)
+            if dist_to_turn is not None and 0.0 <= dist_to_turn <= 46.0:
+                v_turn = 5.5
+                d_rem = max(0.0, dist_to_turn - 1.0)
+                v_cap = min(v_cap, math.sqrt(v_turn * v_turn + 2.0 * 1.8 * d_rem))
 
         # 2. Motorized-only car-following via SUMO getLeader + getFollowSpeed
-        get_leader = getattr(conn.vehicle, "getLeader", None)
+        leader_id: str | None = None
         get_follow = getattr(conn.vehicle, "getFollowSpeed", None)
-        if callable(get_leader) and callable(get_follow):
-            try:
-                ldr = get_leader(agent, r_range)
-            except Exception:
-                ldr = None
+        if callable(get_follow):
+            cached_ldr_id = getattr(veh, "_leader_id", None)
+            if cached_ldr_id is not None:
+                ldr = (cached_ldr_id, veh.leader_gap) if cached_ldr_id else None
+            else:
+                get_leader = getattr(conn.vehicle, "getLeader", None)
+                if callable(get_leader):
+                    try:
+                        ldr = get_leader(agent, r_range)
+                    except Exception:
+                        ldr = None
+                else:
+                    ldr = None
             if ldr is not None and len(ldr) >= 2 and ldr[0] in current_vehicles:
                 lv = current_vehicles[ldr[0]]
                 if lv.vclass != cyc_vclass:
+                    leader_id = str(ldr[0])
                     try:
                         v_follow = get_follow(
                             agent,
@@ -691,18 +754,51 @@ class AVCyclistParallelEnv(ParallelEnv):
                             v_cap = min(v_cap, max(0.0, float(v_follow)))
                     except Exception:
                         pass
+                    # 2b. Motorized-only "Don't Block the Box" guard: if ego is approaching
+                    #     a junction outside the box while its exit signal is RED and a
+                    #     motorized leader is already stopped/slow inside the box ahead,
+                    #     hold cleanly behind the entry stop line instead of trapping ego
+                    #     in the middle of the intersection / median crossing.
+                    if (
+                        not veh.is_in_junction
+                        and not veh.tls_is_green_or_none
+                        and float(veh.tls_dist) <= 32.0
+                        and 0.0 <= float(veh.dist_to_junction) <= 22.0
+                        and lv.is_in_junction
+                        and float(lv.speed) < 1.5
+                        and float(ldr[1]) <= 20.0
+                    ):
+                        d_stop_box = max(0.0, float(veh.dist_to_junction) - 1.5)
+                        v_cap = min(v_cap, math.sqrt(2.0 * 2.4 * d_stop_box))
 
         static_row = self._static_row
+        ego_links: list[tuple[str, int, float, bool]] | None = None
+        ego_link_dist_by_jid: dict[str, float] = {}
+        if static_row is not None and len(current_vehicles) > 1:
+            if upcoming_links_cache is not None and agent in upcoming_links_cache:
+                ego_links = [item for item in upcoming_links_cache[agent] if item[2] <= 35.0]
+            else:
+                ego_links = static_row.upcoming_links(veh, max_dist=35.0)
+            for jid_l, _lidx_l, dist_l, _in_box_l in ego_links:
+                prev_d = ego_link_dist_by_jid.get(jid_l)
+                if prev_d is None or dist_l < prev_d:
+                    ego_link_dist_by_jid[jid_l] = float(dist_l)
 
         # 3. Motorized-only junction priority / stop-line right-of-way via SUMO
         #    getJunctionFoes (egoResponse=True -> minor yields to major; major never
         #    falsely stops for waiting minor vehicles) + getNextLinks state.
+        s3_covered_jids: set[str] = set()
+        s3_active_conflict_dist: dict[tuple[str, str], float] = {}
         get_foes = getattr(conn.vehicle, "getJunctionFoes", None)
         if callable(get_foes):
             try:
                 foes = get_foes(agent, r_range)
             except Exception:
                 foes = ()
+            # Keep only the nearest active motorized foe per conflict via-lane (`f[6]`):
+            # trailing vehicles queued 15-50m behind a stopped front car on the same lane
+            # cannot teleport through it and must not lock an in-box ego vehicle at 0 m/s.
+            nearest_foe_by_lane: dict[str, tuple[Any, VehicleState]] = {}
             for f in foes:
                 if len(f) < 8 or f[0] not in current_vehicles:
                     continue
@@ -710,45 +806,150 @@ class AVCyclistParallelEnv(ParallelEnv):
                 # Zero cyclist privilege: ignore every bicycle foe (visible or occluded)
                 if fv.vclass == cyc_vclass:
                     continue
+                ego_dist_f = float(f[1])
+                foe_dist_f = float(f[2])
+                foe_exit_f = float(f[4])
+                if static_row is not None and f[5]:
+                    f_jid = static_row.junction_id_for_internal(str(f[5]))
+                    if f_jid is not None:
+                        s3_covered_jids.add(f_jid)
+                        if ego_dist_f >= -0.5 and foe_exit_f > 0.0:
+                            prev_cd = s3_active_conflict_dist.get((f_jid, str(f[0])))
+                            if prev_cd is None or foe_dist_f < prev_cd:
+                                s3_active_conflict_dist[(f_jid, str(f[0]))] = foe_dist_f
+                if ego_dist_f < -0.5 or foe_exit_f <= 0.0:
+                    continue
+                # If this vehicle is already our direct same-corridor leader past the
+                # conflict point (foe_dist < -1.0), Section 2 getFollowSpeed already
+                # maintains safe car-following; do not falsely freeze ego inside a
+                # preceding carriageway box.
+                if leader_id is not None and str(f[0]) == leader_id and foe_dist_f < -1.0:
+                    continue
+                foe_lane_key = str(f[6]) if f[6] else str(f[0])
+                prev = nearest_foe_by_lane.get(foe_lane_key)
+                if prev is None or foe_dist_f < float(prev[0][2]):
+                    nearest_foe_by_lane[foe_lane_key] = (f, fv)
+
+            for f, fv in nearest_foe_by_lane.values():
                 ego_dist = float(f[1])
                 foe_dist = float(f[2])
                 foe_exit = float(f[4])
                 ego_must_yield = bool(f[7])
                 foe_speed = max(0.0, float(fv.speed))
 
-                if ego_dist < -0.5 or foe_exit <= 0.0:
-                    continue
-
                 if ego_must_yield:
-                    # Minor / permissive arm: yield cleanly behind stop line while a
-                    # higher-priority motorized foe is approaching or occupying the conflict.
-                    foe_window = max(18.0, foe_speed * 3.8 + 5.0)
+                    foe_ego_jid = (
+                        static_row.junction_id_for_internal(str(f[5]))
+                        if (static_row is not None and len(f) > 5 and f[5])
+                        else None
+                    )
+                    ego_box_jid_s3 = (
+                        static_row.is_in_motorized_junction_box(veh)
+                        if (static_row is not None and veh.is_in_junction)
+                        else None
+                    )
+                    ego_in_this_box = bool(
+                        veh.is_in_junction
+                        and (
+                            foe_ego_jid is None
+                            or ego_box_jid_s3 is None
+                            or ego_box_jid_s3 == foe_ego_jid
+                        )
+                    )
+                    # Minor / permissive arm: realistic gap acceptance (2.3s + 3m),
+                    # with slight launch hysteresis when stopped outside this conflict
+                    # box to avoid 0.1s creep-and-slam twitches.
+                    if (not ego_in_this_box) and v0 < 0.35:
+                        foe_window = max(13.0, foe_speed * 2.5 + 3.5)
+                    else:
+                        foe_window = max(12.0, foe_speed * 2.3 + 3.0)
                     foe_active = (foe_dist <= 3.0) or (
                         foe_dist <= foe_window and (foe_speed > 0.35 or foe_dist <= 6.0)
                     )
                     if foe_active:
-                        # Mutual stalemate break: if ego is already inside the junction
-                        # box and the motorized foe has yielded to a full stop (either
-                        # inside the box or waiting outside the stop line) with clear
-                        # physical separation, allow ego to clear the box smoothly
-                        # instead of locking both vehicles at 0 m/s until timeout.
+                        d_obb_f = compute_obb_distance(veh, fv)
+                        ego_exit = max(0.0, float(f[3]))
+                        t_foe = foe_dist / max(foe_speed, 0.5)
+                        t_ego_clear = (ego_exit + 2.0) / max(v0, 4.5)
+                        in_box_clear_first = (
+                            ego_in_this_box
+                            and (not fv.is_in_junction)
+                            and foe_dist > 8.0
+                            and d_obb_f > 6.0
+                            and t_foe > (t_ego_clear + 1.1)
+                        )
                         in_box_foe_yielded = (
-                            veh.is_in_junction
+                            ego_in_this_box
                             and foe_speed < 0.20
-                            and compute_obb_distance(veh, fv) > 3.5
+                            and d_obb_f > 3.5
                             and (
                                 (fv.is_in_junction and foe_dist > 0.5)
                                 or ((not fv.is_in_junction) and foe_dist > 1.2)
+                                or (
+                                    fv.is_in_junction
+                                    and foe_dist > -0.2
+                                    and _obb_ttc_raw(
+                                        veh.x,
+                                        veh.y,
+                                        3.0 * veh._ux,
+                                        3.0 * veh._uy,
+                                        veh._ux,
+                                        veh._uy,
+                                        veh._hl,
+                                        veh._hw,
+                                        veh._radius,
+                                        fv.x,
+                                        fv.y,
+                                        fv.vx if fv.vx is not None else fv.speed * fv._ux,
+                                        fv.vy if fv.vy is not None else fv.speed * fv._uy,
+                                        fv._ux,
+                                        fv._uy,
+                                        fv._hl,
+                                        fv._hw,
+                                        fv._radius,
+                                        0.225,
+                                        2.5,
+                                    )
+                                    >= 2.5
+                                )
                             )
                         )
-                        if in_box_foe_yielded:
+                        in_box_foe_braking_yield = (
+                            ego_in_this_box
+                            and (not fv.is_in_junction)
+                            and foe_dist > 4.5
+                            and d_obb_f > 5.0
+                            and float(fv.accel) < -0.8
+                            and ((foe_speed * foe_speed) / (2.0 * abs(float(fv.accel))))
+                            < (foe_dist - 1.5)
+                        )
+                        if in_box_clear_first or in_box_foe_braking_yield:
+                            pass
+                        elif in_box_foe_yielded:
                             v_cap = min(v_cap, 3.0)
                         else:
-                            stop_ref = (
-                                min(ego_dist, float(veh.dist_to_junction))
-                                if not veh.is_in_junction
-                                else ego_dist
-                            )
+                            if not veh.is_in_junction:
+                                # Divided-boulevard two-stage staging: when the conflicting
+                                # junction's entry stop bar is >= 7.0m past the immediate
+                                # junction (a genuine median storage bay, never a 2m bike
+                                # crossing) and the downstream exit signal is green/none,
+                                # advance smoothly to the median yield bar instead of
+                                # stalling outside the first non-conflicting carriageway.
+                                foe_entry_dist = (
+                                    ego_link_dist_by_jid.get(foe_ego_jid)
+                                    if foe_ego_jid is not None
+                                    else None
+                                )
+                                if (
+                                    foe_entry_dist is not None
+                                    and veh.tls_is_green_or_none
+                                    and foe_entry_dist >= float(veh.dist_to_junction) + 7.0
+                                ):
+                                    stop_ref = min(ego_dist, foe_entry_dist)
+                                else:
+                                    stop_ref = min(ego_dist, float(veh.dist_to_junction))
+                            else:
+                                stop_ref = ego_dist
                             d_stop = max(0.0, stop_ref - 1.5)
                             v_cap = min(v_cap, math.sqrt(2.0 * 2.6 * d_stop))
                 else:
@@ -778,14 +979,22 @@ class AVCyclistParallelEnv(ParallelEnv):
         #    static <request response/foes> bitmasks indexed by intLanes.index(via_lane).
         #    Strictly ignores vclass == cyclist_vclass BEFORE link lookup (zero cyclist
         #    privilege; empty or bicycle-only foe links are never treated as conflicts).
-        ego_links: list[tuple[str, int, float, bool]] | None = None
-        if static_row is not None and len(current_vehicles) > 1:
-            if upcoming_links_cache is not None and agent in upcoming_links_cache:
-                ego_links = [item for item in upcoming_links_cache[agent] if item[2] <= 35.0]
-            else:
-                ego_links = static_row.upcoming_links(veh, max_dist=35.0)
-            rad_e = math.radians(float(veh.angle_deg))
-            fx_e, fy_e = math.sin(rad_e), math.cos(rad_e)
+        if static_row is not None and ego_links is not None and len(current_vehicles) > 1:
+            fx_e, fy_e = veh._ux, veh._uy
+            ego_curr_motor_jid = (
+                static_row.is_in_motorized_junction_box(veh)
+                if veh.is_in_junction
+                else None
+            )
+            mot_items = (
+                motorized_vehicles
+                if motorized_vehicles is not None
+                else tuple(
+                    (oid, ov)
+                    for oid, ov in current_vehicles.items()
+                    if ov.vclass != cyc_vclass
+                )
+            )
 
             for jid, ego_lidx, ego_dist, ego_in_box in ego_links:
                 if ego_in_box or jid not in static_row.motorized_conflict_junctions:
@@ -795,13 +1004,16 @@ class AVCyclistParallelEnv(ParallelEnv):
                 if not ego_link.resp_indices and not ego_link.foe_indices:
                     continue
 
-                for other_id, other in current_vehicles.items():
+                # Keep only the nearest motorized foe per conflicting link index on `jid`
+                # so cars queued far behind a stopped front car do not cause phantom locks.
+                nearest_by_lidx: dict[int, tuple[str, VehicleState, float, bool, float, float]] = {}
+                for other_id, other in mot_items:
                     # Zero cyclist privilege: skip every bicycle before inspecting any link
                     if other_id == agent or other.vclass == cyc_vclass:
                         continue
-                    dx_s = float(other.x) - float(veh.x)
-                    dy_s = float(other.y) - float(veh.y)
-                    if dx_s * dx_s + dy_s * dy_s > 65.0 * 65.0:
+                    dx_s = other.x - veh.x
+                    dy_s = other.y - veh.y
+                    if dx_s * dx_s + dy_s * dy_s > 4225.0:
                         continue
 
                     if upcoming_links_cache is not None and other_id in upcoming_links_cache:
@@ -814,27 +1026,93 @@ class AVCyclistParallelEnv(ParallelEnv):
                     for foe_jid, foe_lidx, foe_dist, foe_in_box in other_links:
                         if foe_jid != jid:
                             continue
-                        foe_speed = max(0.0, float(other.speed))
-                        if foe_lidx in ego_link.resp_indices and jtype != "traffic_light":
-                            # Minor / permissive arm on unsignalized priority junction:
-                            # yield cleanly behind stop line before entering the junction.
-                            foe_window = max(18.0, foe_speed * 3.8 + 5.0)
-                            foe_active = (
+                        if (
+                            foe_lidx in ego_link.resp_indices
+                            and jtype != "traffic_light"
+                            and leader_id is not None
+                            and other_id == leader_id
+                            and foe_in_box
+                        ):
+                            continue
+                        eff_foe_dist = float(foe_dist)
+                        if (
+                            ego_curr_motor_jid is not None
+                            and ego_curr_motor_jid != jid
+                            and jid in s3_covered_jids
+                        ):
+                            s3_cd = s3_active_conflict_dist.get((jid, other_id))
+                            if s3_cd is not None:
+                                # When ego is already inside a DIFFERENT upstream motorized
+                                # carriageway box (e.g. divided-boulevard turn from 321625750
+                                # into the green median before 321625749 — NEVER a pure bike
+                                # crossing like :9873830132 or :401529236!) and Section 3
+                                # already tracks this exact (jid, other_id) foe, defer to
+                                # Section 3's exact conflict-point stop bar so ego clears
+                                # the upstream carriageway cleanly into the median.
+                                if ego_dist <= 3.0 and ((not foe_in_box) or float(other.speed) > 1.5):
+                                    continue
+                                eff_foe_dist = max(eff_foe_dist, s3_cd)
+                            elif (
                                 foe_in_box
-                                or (foe_dist <= 3.0)
-                                or (foe_dist <= foe_window and (foe_speed > 0.35 or foe_dist <= 6.0))
+                                and float(other.speed) > 2.5
+                                and compute_obb_distance(veh, other) > 2.5
+                            ):
+                                # SUMO's exact conflict geometry already confirmed this moving
+                                # in-box foe has cleared our conflict zone (foe_exit <= 0).
+                                continue
+                        prev_entry = nearest_by_lidx.get(foe_lidx)
+                        if prev_entry is None or eff_foe_dist < prev_entry[2]:
+                            nearest_by_lidx[foe_lidx] = (
+                                other_id,
+                                other,
+                                eff_foe_dist,
+                                bool(foe_in_box),
+                                dx_s,
+                                dy_s,
                             )
-                            if foe_active:
+
+                for foe_lidx, (other_id, other, foe_dist, foe_in_box, dx_s, dy_s) in nearest_by_lidx.items():
+                    foe_speed = max(0.0, float(other.speed))
+                    if foe_lidx in ego_link.resp_indices and jtype != "traffic_light":
+                        # Minor / permissive arm on unsignalized priority junction:
+                        # realistic gap acceptance (2.3s + 3m) matching Section 3.
+                        foe_window = max(12.0, foe_speed * 2.3 + 3.0)
+                        foe_active = (
+                            foe_in_box
+                            or (foe_dist <= 3.0)
+                            or (foe_dist <= foe_window and (foe_speed > 0.35 or foe_dist <= 6.0))
+                        )
+                        if foe_active:
+                            d_obb_s = compute_obb_distance(veh, other) if veh.is_in_junction else 0.0
+                            if (
+                                veh.is_in_junction
+                                and (not foe_in_box)
+                                and foe_dist > 4.5
+                                and d_obb_s > 5.0
+                                and float(other.accel) < -0.8
+                                and ((foe_speed * foe_speed) / (2.0 * abs(float(other.accel))))
+                                < (foe_dist - 1.5)
+                            ):
+                                pass
+                            elif (
+                                veh.is_in_junction
+                                and (not foe_in_box)
+                                and foe_speed < 0.20
+                                and foe_dist > 1.2
+                                and d_obb_s > 3.5
+                            ):
+                                v_cap = min(v_cap, 3.0)
+                            else:
                                 d_stop = max(0.0, ego_dist - 1.5)
                                 v_cap = min(v_cap, math.sqrt(2.0 * 2.6 * d_stop))
-                        elif foe_lidx in ego_link.foe_indices:
-                            # Major priority arm (or TLS junction): NEVER yield to waiting
-                            # minor traffic outside the box; only cap for a motorized foe
-                            # already physically inside this junction box and ahead of ego.
-                            rel_long_s = dx_s * fx_e + dy_s * fy_e
-                            if foe_in_box and rel_long_s > -1.0:
-                                d_stop = max(0.0, ego_dist - 1.5)
-                                v_cap = min(v_cap, math.sqrt(2.0 * 3.0 * d_stop))
+                    elif foe_lidx in ego_link.foe_indices:
+                        # Major priority arm (or TLS junction): NEVER yield to waiting
+                        # minor traffic outside the box; only cap for a motorized foe
+                        # already physically inside this junction box and ahead of ego.
+                        rel_long_s = dx_s * fx_e + dy_s * fy_e
+                        if foe_in_box and rel_long_s > -1.0:
+                            d_stop = max(0.0, ego_dist - 1.5)
+                            v_cap = min(v_cap, math.sqrt(2.0 * 3.0 * d_stop))
 
         # 5. Stage 2A.2 narrow 4a ONLY — motorized junction-box + short-edge overhanging-tail
         #    occupancy fallback (broad 4b deleted to prevent false stop-line braking).
@@ -856,8 +1134,7 @@ class AVCyclistParallelEnv(ParallelEnv):
                 ego_box_jid = "" if veh.is_in_junction else None
 
             if ego_motor_jids is None or ego_motor_jids:
-                rad = math.radians(float(veh.angle_deg))
-                fx, fy = math.sin(rad), math.cos(rad)
+                fx, fy = veh._ux, veh._uy
                 lx, ly = -fy, fx
                 ego_via_link: StaticJunctionLink | None = (
                     static_row.get_link_by_via(veh.lane_id)
@@ -865,33 +1142,58 @@ class AVCyclistParallelEnv(ParallelEnv):
                     else None
                 )
 
-                for other_id, other in current_vehicles.items():
+                if occupied_motor_vehicles is not None:
+                    sec5_iter = occupied_motor_vehicles
+                else:
+                    sec5_list: list[tuple[str, VehicleState, str | None, str | None]] = []
+                    for oid, ov in current_vehicles.items():
+                        if ov.vclass == cyc_vclass:
+                            continue
+                        if static_row is not None and (ov.road_id or ov.lane_id):
+                            o_occ = static_row.occupied_motorized_junction(ov)
+                            if o_occ is None and not ov.is_in_junction:
+                                continue
+                            o_box = static_row.is_in_motorized_junction_box(ov) if o_occ is not None else None
+                            sec5_list.append((oid, ov, o_occ, o_box))
+                        elif ov.is_in_junction:
+                            sec5_list.append((oid, ov, "", ""))
+                    sec5_iter = sec5_list
+
+                for other_id, other, other_occ_jid, other_box_jid in sec5_iter:
                     if other_id == agent or other.vclass == cyc_vclass:
                         continue
-                    other_has_topo = bool(other.road_id or other.lane_id)
-                    if static_row is not None and other_has_topo:
-                        other_occ_jid = static_row.occupied_motorized_junction(other)
+                    other_micro_overhang = False
+                    if static_row is not None and (other.road_id or other.lane_id):
                         if other_occ_jid is None:
+                            if ego_box_jid is not None and other.is_in_junction:
+                                other_micro_overhang = True
+                            else:
+                                continue
+                        elif ego_motor_jids is not None and other_occ_jid not in ego_motor_jids:
                             continue
-                        if ego_motor_jids is not None and other_occ_jid not in ego_motor_jids:
-                            continue
-                        other_box_jid: str | None = static_row.is_in_motorized_junction_box(other)
-                    else:
-                        if not other.is_in_junction:
-                            continue
-                        other_box_jid = ""
 
-                    dx = float(other.x) - float(veh.x)
-                    dy = float(other.y) - float(veh.y)
-                    if dx * dx + dy * dy > 42.0 * 42.0:
+                    dx = other.x - veh.x
+                    dy = other.y - veh.y
+                    if dx * dx + dy * dy > 1764.0:
                         continue
                     rel_long = dx * fx + dy * fy
                     if rel_long <= 0.0:
                         continue
                     rel_lat = dx * lx + dy * ly
 
-                    o_rad = math.radians(float(other.angle_deg))
-                    ofx, ofy = math.sin(o_rad), math.cos(o_rad)
+                    if other_micro_overhang:
+                        if abs(rel_lat) <= 3.2 and (
+                            abs(rel_lat) < 2.2
+                            or veh.next_turn_intent[0] > 0.5
+                            or veh.next_turn_intent[2] > 0.5
+                        ):
+                            d_obb = compute_obb_distance(veh, other)
+                            if d_obb < 1.5:
+                                d_clear = max(0.0, d_obb - 1.2)
+                                v_cap = min(v_cap, math.sqrt(2.0 * 2.4 * d_clear))
+                        continue
+
+                    ofx, ofy = other._ux, other._uy
                     cos_dt = ofx * fx + ofy * fy
                     sin_dt = ofx * lx + ofy * ly
 
@@ -925,7 +1227,7 @@ class AVCyclistParallelEnv(ParallelEnv):
                                 v_cap = min(v_cap, 3.0)
                             elif (
                                 same_box_foe_yielded
-                                and d_obb > 1.2
+                                and d_obb > 0.50
                                 and abs(rel_lat) > 2.2
                                 and static_row is not None
                                 and ego_via_link is not None
@@ -946,11 +1248,27 @@ class AVCyclistParallelEnv(ParallelEnv):
                                 )
                                 if (
                                     non_conflicting
-                                    and compute_obb_ttc(
-                                        replace(veh, speed=2.5),
-                                        other,
-                                        margin=0.30,
-                                        horizon=2.5,
+                                    and _obb_ttc_raw(
+                                        veh.x,
+                                        veh.y,
+                                        2.5 * veh._ux,
+                                        2.5 * veh._uy,
+                                        veh._ux,
+                                        veh._uy,
+                                        veh._hl,
+                                        veh._hw,
+                                        veh._radius,
+                                        other.x,
+                                        other.y,
+                                        other.vx if other.vx is not None else other.speed * other._ux,
+                                        other.vy if other.vy is not None else other.speed * other._uy,
+                                        other._ux,
+                                        other._uy,
+                                        other._hl,
+                                        other._hw,
+                                        other._radius,
+                                        0.15,
+                                        2.5,
                                     )
                                     >= 2.5
                                 ):
@@ -983,14 +1301,14 @@ class AVCyclistParallelEnv(ParallelEnv):
         substep_idx: int,
     ) -> None:
         """Apply discrete RL speed/lane commands for one 0.1s physics sub-step."""
-        keep_idx = self._opt_idx("keep")
+        keep_idx = self._keep_idx
         default_keep = keep_idx if keep_idx is not None else 0
-        accel_idx = self._opt_idx("accel")
-        strong_accel_idx = self._opt_idx("strong_accel")
-        decel_idx = self._opt_idx("decel")
-        yield_idx = self._opt_idx("yield_stop")
-        left_idx = self._opt_idx("lane_left")
-        right_idx = self._opt_idx("lane_right")
+        accel_idx = self._accel_idx
+        strong_accel_idx = self._strong_accel_idx
+        decel_idx = self._decel_idx
+        yield_idx = self._yield_idx
+        left_idx = self._left_idx
+        right_idx = self._right_idx
         braking_actions = {i for i in (decel_idx, yield_idx) if i is not None}
 
         active_ids = set(conn.vehicle.getIDList())
@@ -998,6 +1316,27 @@ class AVCyclistParallelEnv(ParallelEnv):
         upcoming_links_cache: dict[str, list[tuple[str, int, float, bool]]] | None = (
             {} if (self.motorized_row_guard and self._static_row is not None) else None
         )
+        motorized_vehicles: list[tuple[str, VehicleState]] | None = None
+        occupied_motor_vehicles: list[tuple[str, VehicleState, str | None, str | None]] | None = None
+        if self.motorized_row_guard and len(current_vehicles) > 1:
+            cyc_vclass = self.obs_config.cyclist_vclass
+            sr = self._static_row
+            motorized_vehicles = []
+            occupied_motor_vehicles = []
+            for oid, ov in current_vehicles.items():
+                if ov.vclass == cyc_vclass:
+                    continue
+                motorized_vehicles.append((oid, ov))
+                if sr is not None and (ov.road_id or ov.lane_id):
+                    o_occ = sr.occupied_motorized_junction(ov)
+                    if o_occ is not None:
+                        occupied_motor_vehicles.append(
+                            (oid, ov, o_occ, sr.is_in_motorized_junction_box(ov))
+                        )
+                    elif ov.is_in_junction:
+                        occupied_motor_vehicles.append((oid, ov, None, None))
+                elif ov.is_in_junction:
+                    occupied_motor_vehicles.append((oid, ov, "", ""))
 
         for agent in step_agents:
             if agent not in active_ids:
@@ -1017,9 +1356,15 @@ class AVCyclistParallelEnv(ParallelEnv):
 
             # Determine target speed for this 0.1s substep incrementally from current state
             if strong_accel_idx is not None and raw_act == strong_accel_idx:
-                target_speed = min(max_v, v0 + self.strong_accel_delta * dt)
+                a_cmd = self.strong_accel_delta
+                if self.smooth_accel_alpha < 1.0 - 1e-9 and 0.0 < (max_v - v0) < 1.5:
+                    a_cmd *= max(0.25, (max_v - v0) / 1.5)
+                target_speed = min(max_v, v0 + a_cmd * dt)
             elif accel_idx is not None and raw_act == accel_idx:
-                target_speed = min(max_v, v0 + self.accel_delta * dt)
+                a_cmd = self.accel_delta
+                if self.smooth_accel_alpha < 1.0 - 1e-9 and 0.0 < (max_v - v0) < 1.5:
+                    a_cmd *= max(0.25, (max_v - v0) / 1.5)
+                target_speed = min(max_v, v0 + a_cmd * dt)
             elif decel_idx is not None and raw_act == decel_idx:
                 target_speed = max(0.0, v0 + self.decel_delta * dt)
             elif yield_idx is not None and raw_act == yield_idx:
@@ -1055,6 +1400,9 @@ class AVCyclistParallelEnv(ParallelEnv):
             ):
                 a_raw = (raw_target_speed - v0) / dt
                 prev_a = float(self._prev_cmd_accel.get(agent, a_raw))
+                # Eliminate dead-time launch lag when transitioning from braking/stop to accel
+                if a_raw > 0.0 and prev_a < 0.0:
+                    prev_a = 0.0
                 a_smooth = self.smooth_accel_alpha * a_raw + (1.0 - self.smooth_accel_alpha) * prev_a
                 if raw_act in braking_actions:
                     a_eff = min(a_raw, a_smooth)
@@ -1073,6 +1421,8 @@ class AVCyclistParallelEnv(ParallelEnv):
                     veh,
                     current_vehicles,
                     upcoming_links_cache=upcoming_links_cache,
+                    motorized_vehicles=motorized_vehicles,
+                    occupied_motor_vehicles=occupied_motor_vehicles,
                 )
                 target_speed = min(target_speed, motor_cap)
 
@@ -1360,6 +1710,8 @@ class AVCyclistParallelEnv(ParallelEnv):
                 monitored_edges=self._connector_edge_ids,
                 vclass_cache=self._vclass_cache,
                 route_cache=self._route_cache,
+                static_cache=self._snapshot_static_cache,
+                only_av_allowed_speed=True,
             )
             self._last_snapshot = snap
             self._record_cyclist_lifecycle(snap)
@@ -1466,6 +1818,8 @@ class AVCyclistParallelEnv(ParallelEnv):
         self._drained_substeps = 0
         self._vclass_cache = {}
         self._route_cache = {}
+        if self._snapshot_static_cache is not None:
+            self._snapshot_static_cache.reset_episode()
         self._configured_avs = set()
         self._spawned_avs = set()
         self._expected_cyclists = set()
@@ -1529,6 +1883,8 @@ class AVCyclistParallelEnv(ParallelEnv):
             monitored_edges=self._connector_edge_ids,
             vclass_cache=self._vclass_cache,
             route_cache=self._route_cache,
+            static_cache=self._snapshot_static_cache,
+            only_av_allowed_speed=True,
         )
         self._metrics_tracker.update(initial_snap)
         self._record_cyclist_lifecycle(initial_snap)
@@ -1551,9 +1907,14 @@ class AVCyclistParallelEnv(ParallelEnv):
         self.agents = list(self.possible_agents)
 
         observations = self.obs_builder.build_all_obs(initial_snap, self.agents)
+        init_masks: dict[str, np.ndarray] = {
+            agent: self.get_action_mask(agent, snapshot=initial_snap)
+            for agent in self.agents
+        }
+        self._last_action_masks = init_masks
         infos: dict[str, dict[str, Any]] = {
             agent: {
-                "action_mask": self.get_action_mask(agent, snapshot=initial_snap),
+                "action_mask": init_masks[agent],
                 "spawned": agent in self._spawned_avs,
                 "active": agent in initial_snap.vehicles,
             }
@@ -1583,8 +1944,13 @@ class AVCyclistParallelEnv(ParallelEnv):
 
         pre_snap = self._last_snapshot
         pre_vehicles = dict(pre_snap.vehicles) if pre_snap is not None else {}
+        cached_masks = self._last_action_masks
         pre_masks = {
-            agent: self.get_action_mask(agent, snapshot=pre_snap)
+            agent: (
+                cached_masks[agent]
+                if agent in cached_masks
+                else self.get_action_mask(agent, snapshot=pre_snap)
+            )
             for agent in step_agents
         }
 
@@ -1625,6 +1991,9 @@ class AVCyclistParallelEnv(ParallelEnv):
                 monitored_edges=self._connector_edge_ids,
                 vclass_cache=self._vclass_cache,
                 route_cache=self._route_cache,
+                static_cache=self._snapshot_static_cache,
+                only_av_allowed_speed=True,
+                collect_tls_states=(substep_idx == self.action_repeat - 1),
             )
             self._metrics_tracker.update(snap)
             self._record_cyclist_lifecycle(snap)
@@ -1678,6 +2047,7 @@ class AVCyclistParallelEnv(ParallelEnv):
         observations = self.obs_builder.build_all_obs(final_snap, step_agents)
         infos: dict[str, dict[str, Any]] = {}
 
+        next_action_masks: dict[str, np.ndarray] = {}
         for aid in step_agents:
             is_collided = aid in collided_this_step
             is_arrived = aid in arrived_this_step
@@ -1687,14 +2057,18 @@ class AVCyclistParallelEnv(ParallelEnv):
 
             terminations[aid] = terminated
             truncations[aid] = truncated
+            amask = self.get_action_mask(aid, snapshot=final_snap)
+            if not (terminated or truncated):
+                next_action_masks[aid] = amask
             infos[aid] = {
-                "action_mask": self.get_action_mask(aid, snapshot=final_snap),
+                "action_mask": amask,
                 "spawned": aid in self._spawned_avs,
                 "active": (aid in final_snap.vehicles) and not is_collided,
                 "collided": is_collided,
                 "arrived": is_arrived,
                 "reward_breakdown": breakdowns[aid].to_dict(),
             }
+        self._last_action_masks = next_action_masks
 
         self.agents = [
             aid
