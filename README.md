@@ -1,13 +1,16 @@
 # marl-decision
 
-Ante-hoc explainable Multi-Agent Reinforcement Learning (MARL) for occluded AV–cyclist urban intersections on the UTBM Belfort SUMO digital twin (PettingZoo `ParallelEnv` + CTDE Entity-Attention GRU MAPPO + 18-sector Polar Occlusion Belief + Closed-Loop Region-Mondrian Conformal Pre-Sampling Shield).
+## Demo
 
-## Active Documentation
+![AV–Cyclist Urban Intersection Demo (2x speed)](docs/assets/demo.gif)
+
+
+<!-- ## Active Documentation
 - **[CLAUDE.md](CLAUDE.md)** — Agent contract, protocol guardrails, and CALM-27 writing red lines.
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Map-split contracts, SUMO control bitmasks, OBB/LOS physics, and evaluation hygiene.
 - **[docs/CALM27_PAPER_SKELETON.md](docs/CALM27_PAPER_SKELETON.md)** — 6-page CALM-27 paper outline, equations, and verified tables.
 - **[docs/CALM27_TODOLIST.md](docs/CALM27_TODOLIST.md)** — Sprint checklist (12-23 finish line), ADRs, and stop-loss rules.
-- *(Historical reports and thesis notes live in `docs/archive/`, excluded from agent context via `.claudeignore`.)*
+- *(Historical reports and thesis notes live in `docs/archive/`, excluded from agent context via `.claudeignore`.)* -->
 
 ## Setup
 ```bash
@@ -41,10 +44,10 @@ Each worker process runs an isolated `spawn` `libsumo` instance (`--num-envs 1` 
 **One-command runner (`scripts/run_vec_train_eval.sh`)**:
 ```bash
 conda activate sumo
-bash scripts/run_vec_train_eval.sh test      # 全量单测（97 tests）
-bash scripts/run_vec_train_eval.sh baseline  # 8 进程跑 Occluded-IDM 基线（Hard + OOD 各 100 局）
+bash scripts/run_vec_train_eval.sh test      # 全量单测
+bash scripts/run_vec_train_eval.sh baseline  # 8 进程跑 Occluded-IDM 基线
 bash scripts/run_vec_train_eval.sh train     # 8 进程训练（支持 latest.pt 自动断点续训）
-bash scripts/run_vec_train_eval.sh eval      # 8 进程评估 best_model.pt（Hard + OOD 各 100 局）
+bash scripts/run_vec_train_eval.sh eval      # 8 进程评估 best_model.pt
 bash scripts/run_vec_train_eval.sh all       # 一键串联：test -> train -> eval
 # 纯 CPU 多核机示例：DEVICE=cpu THREADS=4 NUM_ENVS=12 EVAL_WORKERS=12 bash scripts/run_vec_train_eval.sh all
 ```
@@ -75,9 +78,9 @@ python scripts/run_baseline.py \
   --num-workers 8
 ```
 
-## Key Layout
+<!-- ## Key Layout
 - `src/marl_decision/envs/` — `AVCyclistParallelEnv`, `vec_env.py` (`SubprocAVCyclistVecEnv`), `observation.py` (92d/228d, 2D OBB-TTC), `visibility.py` (5-ray LOS, 18d polar grid), `reward.py`, `route_generator.py` (`sidepath_aware`), `static_row.py`, `metrics.py`.
 - `src/marl_decision/algos/` — `mappo.py`, `ppo.py`, `belief.py` (M3), `shield.py` (M4 closed-loop Region-Mondrian conformal shield).
 - `src/marl_decision/protocol.py` — Typed `--split {screening,confirm}` guards & `check_stage3_gates()`.
 - `configs/env/` & `configs/algo/` — Frozen YAML presets (all routine tuning goes through YAML only).
-- `maps/utbm/` — `utbm_2int.net.xml` (2-intersection training corridor) and `utbm_trimmed.net.xml` (4-intersection zero-shot OOD loop).
+- `maps/utbm/` — `utbm_2int.net.xml` (2-intersection training corridor) and `utbm_trimmed.net.xml` (4-intersection zero-shot OOD loop). -->
