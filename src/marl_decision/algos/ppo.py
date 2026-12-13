@@ -1561,6 +1561,52 @@ class MAPPOTrainer:
         the multiplier is left unchanged and ``lagrangian_updated == 0.0``.
         """
         buf = self.buffer if buffer is None else buffer
+
+        # Fail-closed atomic pre-validation of episode/step costs BEFORE touching lr,
+        # policy parameters, optimizer state, update_count, or lagrangian multiplier.
+        ep_costs = (
+            [float(c) for c in completed_episode_costs]
+            if completed_episode_costs is not None
+            else list(self._rollout_ep_costs)
+        )
+        ep_coll_costs = (
+            [float(c) for c in completed_episode_coll_costs]
+            if completed_episode_coll_costs is not None
+            else list(self._rollout_ep_coll_costs)
+        )
+        if any(not math.isfinite(c) for c in ep_costs):
+            raise FloatingPointError(
+                f"Non-finite completed_episode_costs passed to PPO update: {ep_costs!r}"
+            )
+        if any(not math.isfinite(c) for c in ep_coll_costs):
+            raise FloatingPointError(
+                f"Non-finite completed_episode_coll_costs passed to PPO update: {ep_coll_costs!r}"
+            )
+        if ep_costs:
+            pre_mean_episode_cost: float | None = float(np.mean(ep_costs))
+            pre_mean_episode_coll_cost: float | None = (
+                float(np.mean(ep_coll_costs)) if ep_coll_costs else 0.0
+            )
+            if not math.isfinite(pre_mean_episode_cost) or not math.isfinite(pre_mean_episode_coll_cost):
+                raise FloatingPointError(
+                    f"Non-finite episode cost aggregate: mean={pre_mean_episode_cost!r}, "
+                    f"coll={pre_mean_episode_coll_cost!r}"
+                )
+        else:
+            pre_mean_episode_cost = None
+            pre_mean_episode_coll_cost = None
+
+        t_len = buf.ptr
+        active_mask = buf.pre_step_active[:t_len]
+        active_count = int(np.sum(active_mask))
+        pre_mean_step_cost = (
+            float(np.mean(buf.costs[:t_len][active_mask])) if active_count > 0 else 0.0
+        )
+        if not math.isfinite(pre_mean_step_cost):
+            raise FloatingPointError(
+                f"Non-finite mean_step_cost={pre_mean_step_cost!r} during PPO update."
+            )
+
         self.policy.train()
 
         frac = 1.0
@@ -1574,9 +1620,6 @@ class MAPPOTrainer:
             pg["lr"] = base_lr * frac
         cur_lr = float(self.config.lr) * frac
 
-        t_len = buf.ptr
-        active_mask = buf.pre_step_active[:t_len]
-        active_count = int(np.sum(active_mask))
         if active_count == 0:
             return {
                 "policy_loss": 0.0,
@@ -2003,22 +2046,10 @@ class MAPPOTrainer:
                 break
 
         self.update_count += 1
-        mean_step_cost = float(np.mean(buf.costs[:t_len][active_mask]))
-        ep_costs = (
-            [float(c) for c in completed_episode_costs]
-            if completed_episode_costs is not None
-            else list(self._rollout_ep_costs)
-        )
-        ep_coll_costs = (
-            [float(c) for c in completed_episode_coll_costs]
-            if completed_episode_coll_costs is not None
-            else list(self._rollout_ep_coll_costs)
-        )
-        if ep_costs:
-            mean_episode_cost: float | None = float(np.mean(ep_costs))
-            mean_episode_coll_cost: float | None = (
-                float(np.mean(ep_coll_costs)) if ep_coll_costs else 0.0
-            )
+        mean_step_cost = pre_mean_step_cost
+        if pre_mean_episode_cost is not None:
+            mean_episode_cost: float | None = pre_mean_episode_cost
+            mean_episode_coll_cost: float | None = pre_mean_episode_coll_cost
             self.lagrangian.update(mean_episode_cost)
             lagrangian_updated = 1.0
         else:

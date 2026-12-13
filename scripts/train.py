@@ -39,9 +39,13 @@ from marl_decision.protocol import (
 from marl_decision.provenance import (
     MANIFEST_FILENAME,
     build_experiment_manifest,
+    compute_config_hash,
     compute_file_sha256,
+    compute_resume_config_hash,
+    extract_algo_signature,
     get_git_provenance,
     resolve_train_experiment_configs,
+    validate_run_dir_reuse,
 )
 from marl_decision.utils.progress import ProgressBar
 from scripts.run_baseline import evaluate_baseline
@@ -149,6 +153,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--run-dir", type=str, default=None)
     parser.add_argument(
+        "--overwrite-run-dir",
+        action="store_true",
+        help="Allow starting a fresh run in an existing non-empty --run-dir by removing stale weights/logs/evals first.",
+    )
+    parser.add_argument(
+        "--allow-stale-reuse",
+        action="store_true",
+        help="Override run_manifest provenance check when resuming from a legacy or mismatched directory.",
+    )
+    parser.add_argument(
         "--resume",
         type=str,
         default=None,
@@ -226,9 +240,116 @@ def train(argv: Sequence[str] | None = None) -> Path:
     scenario_name = str(env_cfg.get("scenario", {}).get("name", "utbm"))
     default_run_dir = Path("outputs/runs") / f"{algo_cfg.algo}_{scenario_name}_s{args.seed}"
     run_dir = Path(args.run_dir) if args.run_dir is not None else default_run_dir
+    git_prov = get_git_provenance(REPO_ROOT)
+    resume_config_hash = compute_resume_config_hash(env_cfg, algo_cfg)
+    algo_signature = extract_algo_signature(algo_cfg)
+    env_config_hash = compute_config_hash(env_cfg)
+
+    prior_output_markers = (
+        [
+            run_dir / "best_model.pt",
+            run_dir / "latest.pt",
+            run_dir / "metrics.jsonl",
+            run_dir / "resolved_config.json",
+            *sorted(run_dir.glob("eval_*.json")),
+        ]
+        if run_dir.exists()
+        else []
+    )
+    existing_outputs = [p for p in prior_output_markers if p.exists()]
+    manifest_path = run_dir / MANIFEST_FILENAME
+
+    if args.resume:
+        resume_path = Path(args.resume)
+        if not resume_path.is_file():
+            raise FileNotFoundError(f"Resume checkpoint not found: '{resume_path}'")
+        source_dir = resume_path.resolve().parent
+        target_dir = run_dir.resolve()
+        if not args.allow_stale_reuse and source_dir != target_dir:
+            raise RuntimeError(
+                f"Refusing cross-directory --resume from '{resume_path}' into different "
+                f"run_dir '{run_dir}'. Use --resume strictly to continue the same experiment "
+                "directory, or use --init-weights to initialize a new experiment from existing weights."
+            )
+        ok_src, src_reason = validate_run_dir_reuse(
+            source_dir,
+            expected_git_commit=git_prov["git_commit"],
+            expected_config_hash=config_hash,
+            expected_training_seed=int(args.seed),
+            expected_resume_config_hash=resume_config_hash,
+            allow_horizon_extension=True,
+            allow_stale_reuse=bool(args.allow_stale_reuse),
+        )
+        if not ok_src:
+            raise RuntimeError(
+                f"Refusing to resume in incompatible run_dir '{source_dir}': {src_reason}"
+            )
+        if not args.allow_stale_reuse:
+            try:
+                resume_ckpt_raw = torch.load(str(resume_path), map_location="cpu", weights_only=False)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Failed to read resume checkpoint '{resume_path}' before starting: {exc}"
+                ) from exc
+            if not isinstance(resume_ckpt_raw, Mapping):
+                raise RuntimeError(f"Invalid resume checkpoint format in '{resume_path}'.")
+            if isinstance(resume_ckpt_raw.get("algo_config"), Mapping):
+                ckpt_sig = extract_algo_signature(resume_ckpt_raw["algo_config"])
+                if ckpt_sig != algo_signature:
+                    raise RuntimeError(
+                        f"Refusing to resume '{resume_path}': checkpoint algo_signature {ckpt_sig} "
+                        f"!= current algo_signature {algo_signature}. Use --init-weights for cross-config transfer."
+                    )
+            ckpt_extra = resume_ckpt_raw.get("extra")
+            if isinstance(ckpt_extra, Mapping):
+                ckpt_git = ckpt_extra.get("git_commit")
+                if ckpt_git and str(ckpt_git) != str(git_prov["git_commit"]):
+                    raise RuntimeError(
+                        f"Refusing to resume '{resume_path}': checkpoint git_commit '{ckpt_git}' "
+                        f"!= current '{git_prov['git_commit']}'."
+                    )
+        if source_dir != target_dir:
+            ok_reuse, reuse_reason = validate_run_dir_reuse(
+                run_dir,
+                expected_git_commit=git_prov["git_commit"],
+                expected_config_hash=config_hash,
+                expected_training_seed=int(args.seed),
+                expected_resume_config_hash=resume_config_hash,
+                allow_horizon_extension=True,
+                allow_stale_reuse=bool(args.allow_stale_reuse),
+            )
+            if not ok_reuse:
+                raise RuntimeError(
+                    f"Refusing to resume in incompatible run_dir '{run_dir}': {reuse_reason}"
+                )
+    else:
+        if args.overwrite_run_dir:
+            for stale_p in [*existing_outputs, manifest_path]:
+                if stale_p.exists():
+                    stale_p.unlink()
+        elif existing_outputs:
+            found_names = ", ".join(p.name for p in existing_outputs)
+            raise RuntimeError(
+                f"Refusing to start a fresh training run in existing run_dir '{run_dir}' "
+                f"containing prior artifacts ({found_names}). Use a new --run-dir, pass "
+                "--resume <ckpt> to continue, or pass --overwrite-run-dir to clear prior artifacts."
+            )
+        elif manifest_path.exists():
+            ok_man, man_reason = validate_run_dir_reuse(
+                run_dir,
+                expected_git_commit=git_prov["git_commit"],
+                expected_config_hash=config_hash,
+                expected_training_seed=int(args.seed),
+                allow_stale_reuse=bool(args.allow_stale_reuse),
+            )
+            if not ok_man:
+                raise RuntimeError(
+                    f"Refusing to start in run_dir '{run_dir}' with incompatible '{MANIFEST_FILENAME}': "
+                    f"{man_reason}"
+                )
+
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    git_prov = get_git_provenance(REPO_ROOT)
     resolved_cfg = {
         "env_config_path": str(args.env_config),
         "algo_config_path": str(args.algo_config),
@@ -249,6 +370,9 @@ def train(argv: Sequence[str] | None = None) -> Path:
         "git_branch": git_prov["git_branch"],
         "git_dirty": git_prov["git_dirty"],
         "config_hash": config_hash,
+        "resume_config_hash": resume_config_hash,
+        "env_config_hash": env_config_hash,
+        "algo_signature": algo_signature,
         "env": env_cfg,
         "algo": algo_cfg.to_dict(),
     }
@@ -264,10 +388,15 @@ def train(argv: Sequence[str] | None = None) -> Path:
         training_seed=int(args.seed),
         evaluation_seed=eval_seed_default,
         num_episodes=int(algo_cfg.eval_episodes),
+        checkpoint_path=(run_dir / "best_model.pt") if (args.resume and (run_dir / "best_model.pt").is_file()) else None,
         repo_root=REPO_ROOT,
         extra={
+            "scenario": scenario_name,
             "env_config_path": str(args.env_config),
             "algo_config_path": str(args.algo_config),
+            "env_config_hash": env_config_hash,
+            "resume_config_hash": resume_config_hash,
+            "algo_signature": algo_signature,
             "resumed_from": args.resume,
         },
     )
@@ -573,6 +702,11 @@ def train(argv: Sequence[str] | None = None) -> Path:
                             "config_hash": config_hash,
                             "git_commit": git_prov["git_commit"],
                         },
+                    )
+                    run_manifest["checkpoint_sha256"] = compute_file_sha256(best_ckpt)
+                    (run_dir / MANIFEST_FILENAME).write_text(
+                        json.dumps(run_manifest, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
                     )
                 if writer is not None:
                     tb_pairs = [

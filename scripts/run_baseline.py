@@ -35,7 +35,12 @@ from marl_decision.envs.visibility import (
     compute_polar_hidden_belief_target,
     prepare_occluders,
 )
-from marl_decision.provenance import build_experiment_manifest
+from marl_decision.provenance import (
+    build_eval_config_obj,
+    build_experiment_manifest,
+    compute_config_hash,
+    extract_algo_signature,
+)
 from marl_decision.utils.config import load_config
 from marl_decision.utils.progress import ProgressBar
 
@@ -1524,35 +1529,77 @@ def main(argv: Sequence[str] | None = None) -> None:
         out_path = Path(args.output_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         inferred_train_seed = args.training_seed
-        if inferred_train_seed is None and args.checkpoint:
-            ckpt_dir = Path(args.checkpoint).parent
-            for meta_fn, meta_key in (
-                ("run_manifest.json", "training_seed"),
-                ("resolved_config.json", "seed"),
-            ):
-                meta_p = ckpt_dir / meta_fn
-                if meta_p.is_file():
+        algo_signature: dict[str, Any] | None = None
+        train_config_hash: str | None = None
+        if args.checkpoint:
+            ckpt_p = Path(args.checkpoint)
+            if ckpt_p.is_file():
+                try:
+                    import torch
+
+                    ckpt_obj = torch.load(str(ckpt_p), map_location="cpu", weights_only=False)
+                    if isinstance(ckpt_obj, dict):
+                        if isinstance(ckpt_obj.get("algo_config"), dict):
+                            algo_signature = extract_algo_signature(ckpt_obj["algo_config"])
+                        ckpt_extra = ckpt_obj.get("extra")
+                        if isinstance(ckpt_extra, dict) and ckpt_extra.get("config_hash"):
+                            train_config_hash = str(ckpt_extra["config_hash"])
+                except Exception:
+                    pass
+            ckpt_dir = ckpt_p.parent
+            if inferred_train_seed is None:
+                for meta_fn, meta_key in (
+                    ("run_manifest.json", "training_seed"),
+                    ("resolved_config.json", "seed"),
+                ):
+                    meta_p = ckpt_dir / meta_fn
+                    if meta_p.is_file():
+                        try:
+                            meta_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+                            if meta_obj.get(meta_key) is not None:
+                                inferred_train_seed = int(meta_obj[meta_key])
+                                break
+                        except Exception:
+                            pass
+            if algo_signature is None:
+                rcfg_p = ckpt_dir / "resolved_config.json"
+                if rcfg_p.is_file():
                     try:
-                        meta_obj = json.loads(meta_p.read_text(encoding="utf-8"))
-                        if meta_obj.get(meta_key) is not None:
-                            inferred_train_seed = int(meta_obj[meta_key])
-                            break
+                        rcfg_obj = json.loads(rcfg_p.read_text(encoding="utf-8"))
+                        if isinstance(rcfg_obj.get("algo"), dict):
+                            algo_signature = extract_algo_signature(rcfg_obj["algo"])
+                        if train_config_hash is None and rcfg_obj.get("config_hash"):
+                            train_config_hash = str(rcfg_obj["config_hash"])
                     except Exception:
                         pass
+        scenario_name = str(env_cfg.get("scenario", {}).get("name", ""))
+        eval_cfg_obj = build_eval_config_obj(
+            env_cfg,
+            policy=args.policy,
+            drain_cyclists=bool(args.drain_cyclists),
+            stochastic=bool(args.stochastic),
+            shield_motor_vehicle_gating=sh_motor_override,
+            use_shield_override=args.use_shield_override,
+        )
         manifest = build_experiment_manifest(
-            config_obj={
-                "env": env_cfg,
-                "policy": args.policy,
-                "drain_cyclists": bool(args.drain_cyclists),
-                "stochastic": bool(args.stochastic),
-                "shield_motor_vehicle_gating": sh_motor_override,
-                "use_shield_override": args.use_shield_override,
-            },
+            config_obj=eval_cfg_obj,
             training_seed=inferred_train_seed,
             evaluation_seed=args.seed,
             num_episodes=args.episodes,
             checkpoint_path=args.checkpoint,
             repo_root=REPO_ROOT,
+            extra={
+                "scenario": scenario_name,
+                "env_config_path": str(cfg_path),
+                "env_config_hash": compute_config_hash(env_cfg),
+                "policy": str(args.policy),
+                "drain_cyclists": bool(args.drain_cyclists),
+                "stochastic": bool(args.stochastic),
+                "shield_motor_vehicle_gating": sh_motor_override,
+                "use_shield_override": args.use_shield_override,
+                "algo_signature": algo_signature,
+                "train_config_hash": train_config_hash,
+            },
         )
         payload = {
             "env_config": str(cfg_path),

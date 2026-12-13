@@ -61,10 +61,19 @@ class LagrangianMultiplier:
 
     def update(self, mean_episode_cost: float) -> float:
         """Projected dual gradient ascent: ``lambda <- clip(lambda + lr * (J_c - d_c), 0, lambda_max)``."""
+        cost_f = float(mean_episode_cost)
+        if not math.isfinite(cost_f):
+            raise FloatingPointError(
+                f"Non-finite mean_episode_cost={mean_episode_cost!r} passed to LagrangianMultiplier.update()."
+            )
         if not self.enabled:
             self.value = 0.0
             return 0.0
-        new_val = self.value + self.lr * (float(mean_episode_cost) - self.cost_limit)
+        new_val = self.value + self.lr * (cost_f - self.cost_limit)
+        if not math.isfinite(new_val):
+            raise FloatingPointError(
+                f"Non-finite Lagrangian update result={new_val!r} from value={self.value!r}, cost={cost_f!r}."
+            )
         self.value = float(np.clip(new_val, 0.0, self.lambda_max))
         return self.value
 

@@ -10,6 +10,8 @@ from pathlib import Path
 import subprocess
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
+
 from marl_decision.protocol import GateStatus, check_stage3_gates
 from marl_decision.utils.config import load_config
 
@@ -78,6 +80,73 @@ def compute_config_hash(config_obj: Any) -> str:
         default=str,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def extract_algo_signature(algo_cfg: Mapping[str, Any] | Any) -> dict[str, Any]:
+    """Extract canonical method-identity flags used to guard against cross-arm contamination."""
+    d = algo_cfg.to_dict() if hasattr(algo_cfg, "to_dict") else dict(algo_cfg)
+    return {
+        "algo": str(d.get("algo", "")),
+        "centralized_critic": bool(d.get("centralized_critic", True)),
+        "use_recurrent": bool(d.get("use_recurrent", False)),
+        "use_entity_attn": bool(d.get("use_entity_attn", False)),
+        "use_belief": bool(d.get("use_belief", False)),
+        "use_shield": bool(d.get("use_shield", False)),
+        "shield_static_calib": bool(d.get("shield_static_calib", False)),
+    }
+
+
+def compute_resume_config_hash(env_cfg: Mapping[str, Any], algo_cfg: Mapping[str, Any] | Any) -> str:
+    """Config hash excluding ``total_timesteps`` so ``--resume`` may safely extend training horizon."""
+    d = algo_cfg.to_dict() if hasattr(algo_cfg, "to_dict") else dict(algo_cfg)
+    d_no_horizon = {k: v for k, v in d.items() if k != "total_timesteps"}
+    return compute_config_hash({"env": env_cfg, "algo": d_no_horizon})
+
+
+def build_eval_config_obj(
+    env_cfg: Mapping[str, Any],
+    *,
+    policy: str,
+    drain_cyclists: bool = True,
+    stochastic: bool = False,
+    shield_motor_vehicle_gating: bool | None = None,
+    use_shield_override: bool | None = None,
+) -> dict[str, Any]:
+    """Single source of truth for the canonical evaluation protocol config object."""
+    return {
+        "env": dict(env_cfg),
+        "policy": str(policy),
+        "drain_cyclists": bool(drain_cyclists),
+        "stochastic": bool(stochastic),
+        "shield_motor_vehicle_gating": (
+            None if shield_motor_vehicle_gating is None else bool(shield_motor_vehicle_gating)
+        ),
+        "use_shield_override": (
+            None if use_shield_override is None else bool(use_shield_override)
+        ),
+    }
+
+
+def compute_eval_config_hash(
+    env_cfg: Mapping[str, Any],
+    *,
+    policy: str,
+    drain_cyclists: bool = True,
+    stochastic: bool = False,
+    shield_motor_vehicle_gating: bool | None = None,
+    use_shield_override: bool | None = None,
+) -> str:
+    """Compute canonical SHA-256 digest of the evaluation environment + protocol flags."""
+    return compute_config_hash(
+        build_eval_config_obj(
+            env_cfg,
+            policy=policy,
+            drain_cyclists=drain_cyclists,
+            stochastic=stochastic,
+            shield_motor_vehicle_gating=shield_motor_vehicle_gating,
+            use_shield_override=use_shield_override,
+        )
+    )
 
 
 def compute_file_sha256(path: str | Path | None) -> str | None:
@@ -277,25 +346,35 @@ def validate_eval_payload_integrity(
     summed_pairs: dict[str, int] = {k: 0 for k in pair_keys}
     ep_seeds: set[int] = set()
     ep_indices: list[int] = []
+    ep_index_seed_pairs: list[tuple[int, int]] = []
     pass_rates: list[float] = []
     cyc_coll_flags: list[float] = []
     has_all_cyc_flags = True
+    av_cyc_dracs: list[float] = []
+    returns_ep: list[float] = []
 
     for idx, rec in enumerate(eps):
         if not isinstance(rec, Mapping):
             errors.append(f"episode_records[{idx}] is not a mapping")
             continue
         ep_no = rec.get("episode")
+        ep_no_int: int | None = None
         if _is_nonneg_int(ep_no) and int(ep_no) > 0:
-            ep_indices.append(int(ep_no))
+            ep_no_int = int(ep_no)
+            ep_indices.append(ep_no_int)
         else:
             errors.append(f"episode_records[{idx}] invalid 'episode'={ep_no!r}")
 
         ep_seed = rec.get("seed")
+        ep_seed_int: int | None = None
         if isinstance(ep_seed, int) and not isinstance(ep_seed, bool):
-            ep_seeds.add(int(ep_seed))
+            ep_seed_int = int(ep_seed)
+            ep_seeds.add(ep_seed_int)
         else:
             errors.append(f"episode_records[{idx}] invalid 'seed'={ep_seed!r}")
+
+        if ep_no_int is not None and ep_seed_int is not None:
+            ep_index_seed_pairs.append((ep_no_int, ep_seed_int))
 
         cpc = rec.get("collision_pair_counts")
         if not isinstance(cpc, Mapping) or any(k not in cpc for k in required_ep_pair_keys):
@@ -322,6 +401,10 @@ def validate_eval_payload_integrity(
                         errors.append(f"episode_records[{idx}] non-finite '{req_f}'={fv!r}")
                     elif req_f == "av_passing_rate":
                         pass_rates.append(fv)
+                    elif req_f == "av_cyclist_max_drac":
+                        av_cyc_dracs.append(fv)
+                    elif req_f == "mean_av_return":
+                        returns_ep.append(fv)
                 except (TypeError, ValueError):
                     errors.append(f"episode_records[{idx}] non-numeric '{req_f}'={rv!r}")
 
@@ -334,8 +417,64 @@ def validate_eval_payload_integrity(
         errors.append(
             f"duplicate episode seeds inside episode_records: {len(ep_seeds)} unique out of {len(eps)}"
         )
+    eff_eval_seed = (
+        int(expected_eval_seed)
+        if expected_eval_seed is not None
+        else (
+            int(payload["seed"])
+            if isinstance(payload.get("seed"), int) and not isinstance(payload.get("seed"), bool)
+            else None
+        )
+    )
+    if eff_eval_seed is not None and len(ep_seeds) == len(eps) and len(eps) > 0:
+        expected_seed_set = set(range(eff_eval_seed, eff_eval_seed + len(eps)))
+        if ep_seeds != expected_seed_set:
+            errors.append(
+                f"evaluation seed range mismatch: expected {eff_eval_seed}..{eff_eval_seed + len(eps) - 1}, "
+                f"got {min(ep_seeds)}..{max(ep_seeds)}"
+            )
     if len(ep_indices) == len(eps) and sorted(ep_indices) != list(range(1, len(eps) + 1)):
         errors.append("episode_records 'episode' indices do not form 1..N")
+    if eff_eval_seed is not None and len(ep_index_seed_pairs) == len(eps):
+        for ep_no_int, ep_seed_int in ep_index_seed_pairs:
+            expected_ep_seed = eff_eval_seed + ep_no_int - 1
+            if ep_seed_int != expected_ep_seed:
+                errors.append(
+                    f"episode seed order mismatch at episode={ep_no_int}: "
+                    f"expected seed={expected_ep_seed}, got {ep_seed_int}"
+                )
+                break
+
+    def _summary_scalar(s_key: str, field: str = "mean") -> float | None:
+        sub = summary.get(s_key)
+        raw = sub.get(field) if isinstance(sub, Mapping) else (sub if field == "mean" else None)
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            fv = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return fv if math.isfinite(fv) else None
+
+    def _check_mean_match(
+        s_key: str,
+        vals: list[float],
+        *,
+        field: str = "mean",
+        tol: float = 1e-2,
+        percentile: float | None = None,
+    ) -> None:
+        if not vals:
+            return
+        sum_val = _summary_scalar(s_key, field)
+        if sum_val is None:
+            return
+        arr = np.asarray(vals, dtype=np.float64)
+        recomp = float(np.percentile(arr, percentile)) if percentile is not None else float(np.mean(arr))
+        if abs(recomp - sum_val) > tol:
+            errors.append(
+                f"{s_key}.{field} mismatch: summary={sum_val:.4f} vs episodes={recomp:.4f}"
+            )
 
     if not errors:
         cpt = summary["collision_pair_totals"]
@@ -346,19 +485,51 @@ def validate_eval_payload_integrity(
                     f"sum(episode_records)={summed_pairs[pk]}"
                 )
         if pass_rates:
-            mean_pass_ep = 100.0 * float(sum(pass_rates)) / float(len(pass_rates))
-            sum_pass = float(summary["av_passing_rate_pct"]["mean"])
-            if abs(mean_pass_ep - sum_pass) > 1e-2:
-                errors.append(
-                    f"av_passing_rate_pct mismatch: summary={sum_pass:.4f} vs episodes={mean_pass_ep:.4f}"
-                )
+            _check_mean_match("av_passing_rate_pct", [100.0 * x for x in pass_rates])
         if has_all_cyc_flags and cyc_coll_flags:
-            mean_cyc_ep = float(sum(cyc_coll_flags)) / float(len(cyc_coll_flags))
-            sum_cyc = float(summary["cyclist_collision_rate_pct"]["mean"])
-            if abs(mean_cyc_ep - sum_cyc) > 1e-2:
-                errors.append(
-                    f"cyclist_collision_rate_pct mismatch: summary={sum_cyc:.4f} vs episodes={mean_cyc_ep:.4f}"
-                )
+            _check_mean_match("cyclist_collision_rate_pct", cyc_coll_flags)
+        if av_cyc_dracs:
+            _check_mean_match("av_cyclist_max_drac_mps2", av_cyc_dracs, field="mean")
+            _check_mean_match("av_cyclist_max_drac_mps2", av_cyc_dracs, field="p95", percentile=95.0)
+        if returns_ep:
+            _check_mean_match("mean_av_return", returns_ep)
+
+        # Recompute and verify additional paper metrics whenever records carry those fields
+        numeric_record_checks: tuple[tuple[str, str, float], ...] = (
+            ("av_cyclist_ttc_risk_rate_pct", "av_cyclist_ttc_risk_rate", 100.0),
+            ("cyclist_passing_rate_pct", "cyclist_passing_rate", 100.0),
+            ("av_in_junction_stop_time_s", "av_in_junction_stop_time", 1.0),
+            ("av_mean_abs_jerk_mps3", "av_mean_abs_jerk", 1.0),
+            ("shield_intervention_rate_pct", "shield_intervention_rate", 100.0),
+            ("nominal_action_blocked_rate_pct", "nominal_action_blocked_rate", 100.0),
+            ("deterministic_action_changed_rate_pct", "deterministic_action_changed_rate", 100.0),
+            ("admissible_action_changed_rate_pct", "admissible_action_changed_rate", 100.0),
+        )
+        for sum_key, rec_key, scale in numeric_record_checks:
+            if all(rec_key in rec and rec[rec_key] is not None and not isinstance(rec[rec_key], bool) for rec in eps):
+                vals_f: list[float] = []
+                valid_vals = True
+                for rec in eps:
+                    try:
+                        fv = float(rec[rec_key]) * scale
+                        if not math.isfinite(fv):
+                            valid_vals = False
+                            break
+                        vals_f.append(fv)
+                    except (TypeError, ValueError):
+                        valid_vals = False
+                        break
+                if valid_vals:
+                    _check_mean_match(sum_key, vals_f)
+
+        bool_record_checks: tuple[tuple[str, str], ...] = (
+            ("av_timeout_rate_pct", "av_timeout"),
+            ("gridlock_rate_pct", "gridlock"),
+            ("av_cyclist_pet_below_1p5s_ep_pct", "av_cyclist_pet_risk_occurred"),
+        )
+        for sum_key, rec_key in bool_record_checks:
+            if all(rec_key in rec and isinstance(rec[rec_key], bool) for rec in eps):
+                _check_mean_match(sum_key, [100.0 if rec[rec_key] else 0.0 for rec in eps])
 
     return (len(errors) == 0), errors
 
@@ -371,6 +542,11 @@ def validate_eval_json_artifact(
     expected_eval_seed: int | None = None,
     expected_episodes: int | None = None,
     expected_training_seed: int | None = None,
+    expected_scenario: str | None = None,
+    expected_env_config_hash: str | None = None,
+    expected_config_hash: str | None = None,
+    expected_policy: str | None = None,
+    expected_metrics_version: int = METRICS_VERSION,
     allow_stale_reuse: bool = False,
 ) -> tuple[bool, str]:
     """Validate an on-disk evaluation JSON artifact before skipping re-evaluation."""
@@ -398,6 +574,13 @@ def validate_eval_json_artifact(
     if not isinstance(prov, Mapping):
         return False, f"missing 'provenance' block in '{p}'"
 
+    got_mver = prov.get("metrics_version")
+    if got_mver != expected_metrics_version:
+        return (
+            False,
+            f"eval metrics_version mismatch in '{p}': {got_mver!r} != {expected_metrics_version}",
+        )
+
     if expected_git_commit is not None:
         got_git = str(prov.get("git_commit") or "")
         if got_git != str(expected_git_commit):
@@ -406,11 +589,49 @@ def validate_eval_json_artifact(
                 f"eval git_commit mismatch in '{p}': '{got_git}' != '{expected_git_commit}'",
             )
 
-    if expected_training_seed is not None and prov.get("training_seed") is not None:
-        if int(prov["training_seed"]) != int(expected_training_seed):
+    if expected_training_seed is not None:
+        got_train_seed = prov.get("training_seed")
+        if got_train_seed is None or isinstance(got_train_seed, bool):
             return (
                 False,
-                f"eval training_seed mismatch in '{p}': {prov['training_seed']} != {int(expected_training_seed)}",
+                f"missing provenance.training_seed in '{p}' (expected {int(expected_training_seed)})",
+            )
+        if int(got_train_seed) != int(expected_training_seed):
+            return (
+                False,
+                f"eval training_seed mismatch in '{p}': {got_train_seed} != {int(expected_training_seed)}",
+            )
+
+    if expected_scenario is not None:
+        got_scenario = prov.get("scenario")
+        if not got_scenario or str(got_scenario) != str(expected_scenario):
+            return (
+                False,
+                f"eval scenario mismatch in '{p}': {got_scenario!r} != {expected_scenario!r}",
+            )
+
+    if expected_env_config_hash is not None:
+        got_env_hash = str(prov.get("env_config_hash") or "")
+        if not got_env_hash or got_env_hash != str(expected_env_config_hash):
+            return (
+                False,
+                f"eval env_config_hash mismatch in '{p}': '{got_env_hash[:12] or 'missing'}' != '{str(expected_env_config_hash)[:12]}'",
+            )
+
+    if expected_config_hash is not None:
+        got_cfg_hash = str(prov.get("config_hash") or "")
+        if not got_cfg_hash or got_cfg_hash != str(expected_config_hash):
+            return (
+                False,
+                f"eval config_hash mismatch in '{p}': '{got_cfg_hash[:12] or 'missing'}' != '{str(expected_config_hash)[:12]}'",
+            )
+
+    if expected_policy is not None:
+        got_policy = payload.get("policy") or prov.get("policy")
+        if str(got_policy or "") != str(expected_policy):
+            return (
+                False,
+                f"eval policy mismatch in '{p}': {got_policy!r} != {expected_policy!r}",
             )
 
     if expected_checkpoint_path is not None:
@@ -433,6 +654,8 @@ def validate_run_dir_reuse(
     expected_git_commit: str,
     expected_config_hash: str,
     expected_training_seed: int | None = None,
+    expected_resume_config_hash: str | None = None,
+    allow_horizon_extension: bool = False,
     allow_stale_reuse: bool = False,
 ) -> tuple[bool, str]:
     """Validate whether artifacts already in ``run_dir`` may be reused or resumed safely.
@@ -473,9 +696,31 @@ def validate_run_dir_reuse(
     except Exception as exc:
         return False, f"Failed to parse '{manifest_path}': {exc}"
 
-    return check_manifest_compatibility(
+    ok, reason = check_manifest_compatibility(
         existing,
         expected_git_commit=expected_git_commit,
         expected_config_hash=expected_config_hash,
         expected_training_seed=expected_training_seed,
     )
+    if ok:
+        return True, reason
+
+    if (
+        allow_horizon_extension
+        and expected_resume_config_hash is not None
+        and reason.startswith("config_hash mismatch")
+    ):
+        old_resume_hash = str(existing.get("resume_config_hash") or "")
+        if old_resume_hash and old_resume_hash == str(expected_resume_config_hash):
+            # Re-check non-horizon fields (git_commit, metrics_version, training_seed)
+            ok_non_horizon, reason_nh = check_manifest_compatibility(
+                existing,
+                expected_git_commit=expected_git_commit,
+                expected_config_hash=str(existing.get("config_hash") or ""),
+                expected_training_seed=expected_training_seed,
+            )
+            if ok_non_horizon:
+                return True, "ok_horizon_extension"
+            return False, reason_nh
+
+    return False, reason

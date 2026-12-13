@@ -36,7 +36,8 @@ fi
 
 EXP_TAG="${EXP_TAG:-exp1213_full_fix}"
 OUT_ROOT="${OUT_ROOT:-outputs/runs/${EXP_TAG}}"
-BASELINES_DIR="${BASELINES_DIR:-outputs/runs/baselines_1206}"
+BASELINES_DIR="${BASELINES_DIR:-${OUT_ROOT}/baselines}"
+SKIP_BASELINES="${SKIP_BASELINES:-0}"
 REUSE_LOCAL_1206="${REUSE_LOCAL_1206:-0}"
 ALLOW_STALE_REUSE="${ALLOW_STALE_REUSE:-0}"
 LOCAL_1206_S1000="${LOCAL_1206_S1000:-outputs/runs/local_1206_v2_s1000}"
@@ -142,19 +143,42 @@ verify_eval_file() {
   local best_ckpt="$2"
   local eval_seed="$3"
   local train_seed="$4"
-  "${PYTHON_BIN}" - "${eval_json}" "${best_ckpt}" "${eval_seed}" "${EVAL_EPISODES}" "${train_seed}" "${ALLOW_STALE_REUSE}" <<'PY'
+  local env_cfg_path="$5"
+  local policy_name="${6:-checkpoint}"
+  "${PYTHON_BIN}" - "${eval_json}" "${best_ckpt}" "${eval_seed}" "${EVAL_EPISODES}" "${train_seed}" "${env_cfg_path}" "${policy_name}" "${ALLOW_STALE_REUSE}" <<'PY'
 import sys
-from marl_decision.provenance import get_git_provenance, validate_eval_json_artifact
+from marl_decision.provenance import (
+    compute_config_hash,
+    compute_eval_config_hash,
+    get_git_provenance,
+    validate_eval_json_artifact,
+)
+from marl_decision.utils.config import load_config
 
-eval_json, best_ckpt, eval_seed_s, eval_ep_s, train_seed_s, allow_s = sys.argv[1:7]
+eval_json, best_ckpt, eval_seed_s, eval_ep_s, train_seed_s, env_cfg_path, policy_name, allow_s = sys.argv[1:9]
+env_cfg = load_config(env_cfg_path)
+scenario_name = str(env_cfg.get("scenario", {}).get("name", ""))
+env_hash = compute_config_hash(env_cfg)
+eval_cfg_hash = compute_eval_config_hash(
+    env_cfg,
+    policy=policy_name,
+    drain_cyclists=True,
+    stochastic=False,
+    shield_motor_vehicle_gating=None,
+    use_shield_override=None,
+)
 git_info = get_git_provenance()
 ok, reason = validate_eval_json_artifact(
     eval_json,
-    expected_checkpoint_path=best_ckpt,
+    expected_checkpoint_path=(best_ckpt if best_ckpt else None),
     expected_git_commit=git_info["git_commit"],
     expected_eval_seed=int(eval_seed_s),
     expected_episodes=int(eval_ep_s),
-    expected_training_seed=int(train_seed_s),
+    expected_training_seed=(int(train_seed_s) if train_seed_s else None),
+    expected_scenario=scenario_name or None,
+    expected_env_config_hash=env_hash,
+    expected_config_hash=eval_cfg_hash,
+    expected_policy=policy_name,
     allow_stale_reuse=(allow_s == "1"),
 )
 if not ok:
@@ -163,42 +187,75 @@ if not ok:
 PY
 }
 
-write_run_manifest() {
-  local run_dir="$1"
-  local algo_cfg="$2"
-  local seed="$3"
-  local ckpt_path="$4"
-  "${PYTHON_BIN}" - "${run_dir}" "${ENV_HARD}" "${algo_cfg}" "${seed}" "${TOTAL_TIMESTEPS}" "${ROLLOUT_STEPS}" "${EVAL_EPISODES}" "${DEVICE}" "${ckpt_path}" <<'PY'
-import json
-import sys
-from pathlib import Path
-from marl_decision.provenance import (
-    MANIFEST_FILENAME,
-    build_experiment_manifest,
-    resolve_train_experiment_configs,
-)
+preflight_check_existing_runs() {
+  local arm_spec prefix algo_cfg s run_dir best_ckpt hard_json ood_json
+  local arm_specs=(
+    "ours:configs/algo/mappo_belief_shield_v2.yaml"
+    "wo_shield:configs/algo/exp1208_wo_shield.yaml"
+    "wo_belief:configs/algo/exp1208_wo_belief.yaml"
+    "static_calib:configs/algo/exp1208_static_calib.yaml"
+    "mappo_entity_gru:configs/algo/mappo_entity_gru.yaml"
+    "ippo:configs/algo/ippo.yaml"
+  )
+  for arm_spec in "${arm_specs[@]}"; do
+    prefix="${arm_spec%%:*}"
+    algo_cfg="${arm_spec#*:}"
+    for s in ${SEEDS}; do
+      run_dir="${OUT_ROOT}/${prefix}_s${s}"
+      if [[ -d "${run_dir}" ]]; then
+        check_run_dir_version "${run_dir}" "${algo_cfg}" "${s}"
+        best_ckpt="${run_dir}/best_model.pt"
+        hard_json="${run_dir}/eval_hard_s2000_${EVAL_EPISODES}ep.json"
+        ood_json="${run_dir}/eval_trimmed_s0_${EVAL_EPISODES}ep.json"
+        [[ -f "${hard_json}" ]] && verify_eval_file "${hard_json}" "${best_ckpt}" 2000 "${s}" "${ENV_HARD}" "checkpoint"
+        [[ -f "${ood_json}" ]] && verify_eval_file "${ood_json}" "${best_ckpt}" 0 "${s}" "${ENV_OOD}" "checkpoint"
+      fi
+    done
+  done
+}
 
-run_dir, env_path, algo_path, seed_s, total_s, rollout_s, eval_ep_s, device_s, ckpt_path = sys.argv[1:10]
-env_cfg, algo_cfg, _ = resolve_train_experiment_configs(
-    env_path,
-    algo_path,
-    total_timesteps=int(total_s),
-    rollout_steps=int(rollout_s),
-    eval_episodes=int(eval_ep_s),
-    device=device_s,
-)
-manifest = build_experiment_manifest(
-    config_obj={"env": env_cfg, "algo": algo_cfg.to_dict()},
-    training_seed=int(seed_s),
-    evaluation_seed=2000,
-    num_episodes=int(eval_ep_s),
-    checkpoint_path=ckpt_path if ckpt_path and Path(ckpt_path).is_file() else None,
-    extra={"env_config_path": env_path, "algo_config_path": algo_path},
-)
-out = Path(run_dir) / MANIFEST_FILENAME
-out.parent.mkdir(parents=True, exist_ok=True)
-out.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-PY
+ensure_idm_baselines() {
+  if [[ "${SKIP_BASELINES}" == "1" ]]; then
+    return 0
+  fi
+  if [[ "${DRY_RUN}" != "1" ]]; then
+    mkdir -p "${BASELINES_DIR}"
+  fi
+  local spec out_fn pol env_cfg_p eseed out_json
+  local specs=(
+    "oracle_idm_hard_s2000_${EVAL_EPISODES}ep.json:idm:${ENV_HARD}:2000"
+    "occluded_idm_hard_s2000_${EVAL_EPISODES}ep.json:occluded_idm:${ENV_HARD}:2000"
+    "oracle_idm_trimmed_s0_${EVAL_EPISODES}ep.json:idm:${ENV_OOD}:0"
+    "occluded_idm_trimmed_s0_${EVAL_EPISODES}ep.json:occluded_idm:${ENV_OOD}:0"
+  )
+  echo ""
+  echo "----------------------------------------------------------------------"
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] Checking / Generating IDM Baselines -> ${BASELINES_DIR}"
+  echo "----------------------------------------------------------------------"
+  for spec in "${specs[@]}"; do
+    IFS=':' read -r out_fn pol env_cfg_p eseed <<< "${spec}"
+    out_json="${BASELINES_DIR}/${out_fn}"
+    if [[ -f "${out_json}" ]]; then
+      if [[ "${DRY_RUN}" != "1" ]]; then
+        verify_eval_file "${out_json}" "" "${eseed}" "" "${env_cfg_p}" "${pol}"
+      fi
+      echo "[SKIP BASELINE] Verified ${out_json}."
+    else
+      run_cmd "${PYTHON_BIN}" -u scripts/run_baseline.py \
+        --env-config "${env_cfg_p}" \
+        --policy "${pol}" \
+        --episodes "${EVAL_EPISODES}" \
+        --seed "${eseed}" \
+        --split confirm \
+        --backend libsumo \
+        --num-workers "${EVAL_WORKERS}" \
+        --output-json "${out_json}" \
+        --no-progress
+      if [[ "${DRY_RUN}" != "1" ]]; then
+        verify_eval_file "${out_json}" "" "${eseed}" "" "${env_cfg_p}" "${pol}"
+      fi
+    fi
+  done
 }
 
 run_one() {
@@ -227,21 +284,18 @@ run_one() {
 
   if [[ -f "${hard_json}" && -f "${ood_json}" ]]; then
     if [[ "${DRY_RUN}" != "1" ]]; then
-      verify_eval_file "${hard_json}" "${best_ckpt}" 2000 "${seed}"
-      verify_eval_file "${ood_json}" "${best_ckpt}" 0 "${seed}"
+      verify_eval_file "${hard_json}" "${best_ckpt}" 2000 "${seed}" "${ENV_HARD}" "checkpoint"
+      verify_eval_file "${ood_json}" "${best_ckpt}" 0 "${seed}" "${ENV_OOD}" "checkpoint"
     fi
     echo "[SKIP DONE] Verified Hard and OOD eval JSONs + checkpoint SHA-256 in ${run_dir}."
     return 0
   fi
 
-  if [[ "${DRY_RUN}" != "1" ]]; then
-    write_run_manifest "${run_dir}" "${algo_cfg}" "${seed}" ""
-  fi
-
   # 1) Training (skip if Hard eval JSON already exists and passes verification; auto-resume if latest.pt exists)
+  # Note: scripts/train.py is the single authoritative writer of run_manifest.json.
   if [[ -f "${hard_json}" ]]; then
     if [[ "${DRY_RUN}" != "1" ]]; then
-      verify_eval_file "${hard_json}" "${best_ckpt}" 2000 "${seed}"
+      verify_eval_file "${hard_json}" "${best_ckpt}" 2000 "${seed}" "${ENV_HARD}" "checkpoint"
     fi
     echo "[SKIP TRAIN] Verified ${hard_json}; training already finished."
   else
@@ -280,7 +334,7 @@ run_one() {
   # 2) Held-out Hard evaluation (utbm_hard_v2, seed=2000, 100 ep)
   if [[ -f "${hard_json}" ]]; then
     if [[ "${DRY_RUN}" != "1" ]]; then
-      verify_eval_file "${hard_json}" "${best_ckpt}" 2000 "${seed}"
+      verify_eval_file "${hard_json}" "${best_ckpt}" 2000 "${seed}" "${ENV_HARD}" "checkpoint"
     fi
     echo "[SKIP HARD EVAL] Verified ${hard_json}."
   else
@@ -296,12 +350,15 @@ run_one() {
       --num-workers "${EVAL_WORKERS}" \
       --output-json "${hard_json}" \
       --no-progress
+    if [[ "${DRY_RUN}" != "1" ]]; then
+      verify_eval_file "${hard_json}" "${best_ckpt}" 2000 "${seed}" "${ENV_HARD}" "checkpoint"
+    fi
   fi
 
   # 3) Zero-shot OOD evaluation (utbm_trimmed_v2, seed=0, 100 ep)
   if [[ -f "${ood_json}" ]]; then
     if [[ "${DRY_RUN}" != "1" ]]; then
-      verify_eval_file "${ood_json}" "${best_ckpt}" 0 "${seed}"
+      verify_eval_file "${ood_json}" "${best_ckpt}" 0 "${seed}" "${ENV_OOD}" "checkpoint"
     fi
     echo "[SKIP OOD EVAL] Verified ${ood_json}."
   else
@@ -317,10 +374,9 @@ run_one() {
       --num-workers "${EVAL_WORKERS}" \
       --output-json "${ood_json}" \
       --no-progress
-  fi
-
-  if [[ "${DRY_RUN}" != "1" ]]; then
-    write_run_manifest "${run_dir}" "${algo_cfg}" "${seed}" "${best_ckpt}"
+    if [[ "${DRY_RUN}" != "1" ]]; then
+      verify_eval_file "${ood_json}" "${best_ckpt}" 0 "${seed}" "${ENV_OOD}" "checkpoint"
+    fi
   fi
 
   echo "[DONE] ${run_name} -> ${run_dir}"
@@ -330,6 +386,7 @@ echo "======================================================================"
 echo "[Exp1208 3-Seed Local Suite] Start: $(date '+%Y-%m-%d %H:%M:%S')"
 echo "  Git commit   : $(git rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
 echo "  OUT_ROOT     : ${OUT_ROOT}"
+echo "  BASELINES_DIR: ${BASELINES_DIR}"
 echo "  SEEDS        : ${SEEDS}"
 echo "  NUM_ENVS     : ${NUM_ENVS} | EVAL_WORKERS: ${EVAL_WORKERS} | DEVICE: ${DEVICE} | THREADS: ${THREADS}"
 echo "  TIMESTEPS    : ${TOTAL_TIMESTEPS} (rollout=${ROLLOUT_STEPS}, eval_ep=${EVAL_EPISODES})"
@@ -337,6 +394,10 @@ echo "  DRY_RUN      : ${DRY_RUN}"
 echo "======================================================================"
 
 maybe_reuse_ours_s1000
+if [[ "${DRY_RUN}" != "1" ]]; then
+  preflight_check_existing_runs
+fi
+ensure_idm_baselines
 
 # Priority order: Ours -> 3 v2 ablations -> MAPPO-EntityAttn-GRU -> IPPO
 for s in ${SEEDS}; do
@@ -366,6 +427,7 @@ run_cmd "${PYTHON_BIN}" scripts/exp1208_tables.py \
   --runs-dir "${OUT_ROOT}" \
   --baselines-dir "${BASELINES_DIR}" \
   --out-dir "${OUT_ROOT}/tables" \
+  --mode paper \
   --expected-seeds "${SEEDS}" \
   --expected-episodes "${EVAL_EPISODES}" \
   --format markdown

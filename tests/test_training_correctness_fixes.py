@@ -20,6 +20,7 @@ import numpy as np
 import torch
 
 from marl_decision.algos import AlgoConfig, CheckpointPolicy, MAPPOTrainer
+from marl_decision.algos.shield import LagrangianMultiplier
 from marl_decision.protocol import (
     GateStatus,
     check_stage3_gates,
@@ -27,16 +28,26 @@ from marl_decision.protocol import (
 )
 from marl_decision.provenance import (
     MANIFEST_FILENAME,
+    METRICS_VERSION,
     build_experiment_manifest,
     compute_config_hash,
+    compute_eval_config_hash,
+    compute_file_sha256,
+    extract_algo_signature,
     get_git_provenance,
     resolve_train_experiment_configs,
     validate_eval_json_artifact,
+    validate_eval_payload_integrity,
     validate_run_dir_reuse,
 )
+from marl_decision.utils.config import load_config
 from scripts.exp1208_tables import (
+    DEFAULT_BASELINES_DIR,
+    DEFAULT_RUNS_DIR,
+    METHOD_FINGERPRINTS,
     aggregate_paths,
     build_specs,
+    expected_eval_hashes_for_scenario,
     extract_row,
     render_latex,
     render_markdown,
@@ -1248,6 +1259,626 @@ class TestTrainingCorrectnessFixes(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertNotIn("[SKIP DONE]", proc.stdout)
             self.assertIn("[ERROR]", proc.stderr)
+
+    # ------------------------------------------------------------------
+    # Round-2 Review Fixes: P1-1, P1-2, P1-3, and P2
+    # ------------------------------------------------------------------
+    def test_p1_1_train_refuses_stale_run_dir_and_cleans_on_explicit_overwrite(self) -> None:
+        env_p = str(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml")
+        algo_p = str(REPO_ROOT / "configs" / "algo" / "mappo.yaml")
+        git_info = get_git_provenance(REPO_ROOT)
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "reused_run"
+            run_dir.mkdir(parents=True)
+            best_pt = run_dir / "best_model.pt"
+            latest_pt = run_dir / "latest.pt"
+            best_pt.write_bytes(b"seed-1000-best-weights")
+            latest_pt.write_bytes(b"seed-1000-latest-weights")
+
+            env_cfg, algo_cfg, _ = resolve_train_experiment_configs(
+                env_p,
+                algo_p,
+                total_timesteps=8,
+                rollout_steps=8,
+                eval_interval=1,
+                eval_episodes=2,
+                device="cpu",
+            )
+            orig_manifest = build_experiment_manifest(
+                config_obj={"env": env_cfg, "algo": algo_cfg.to_dict()},
+                training_seed=1000,
+                evaluation_seed=11000,
+                num_episodes=2,
+                checkpoint_path=best_pt,
+                repo_root=REPO_ROOT,
+            )
+            manifest_path = run_dir / MANIFEST_FILENAME
+            manifest_path.write_text(json.dumps(orig_manifest), encoding="utf-8")
+
+            # 1) Fresh run (no --resume) targeting existing directory MUST fail before touching manifest/weights
+            with self.assertRaisesRegex(RuntimeError, "Refusing to start a fresh training run"):
+                run_train_cli(
+                    [
+                        "--env-config",
+                        env_p,
+                        "--algo-config",
+                        algo_p,
+                        "--seed",
+                        "1001",
+                        "--total-timesteps",
+                        "8",
+                        "--rollout-steps",
+                        "8",
+                        "--eval-interval",
+                        "1",
+                        "--eval-episodes",
+                        "2",
+                        "--run-dir",
+                        str(run_dir),
+                        "--no-progress",
+                    ]
+                )
+            self.assertEqual(best_pt.read_bytes(), b"seed-1000-best-weights")
+            after_man = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(after_man["training_seed"], 1000)
+
+            # 2) --resume with mismatched seed MUST fail closed before overwriting manifest
+            with self.assertRaisesRegex(RuntimeError, "incompatible run_dir"):
+                run_train_cli(
+                    [
+                        "--env-config",
+                        env_p,
+                        "--algo-config",
+                        algo_p,
+                        "--seed",
+                        "1001",
+                        "--resume",
+                        str(latest_pt),
+                        "--total-timesteps",
+                        "8",
+                        "--rollout-steps",
+                        "8",
+                        "--eval-interval",
+                        "1",
+                        "--eval-episodes",
+                        "2",
+                        "--run-dir",
+                        str(run_dir),
+                        "--no-progress",
+                    ]
+                )
+            self.assertEqual(
+                json.loads(manifest_path.read_text(encoding="utf-8"))["training_seed"],
+                1000,
+            )
+
+            # 3) Explicit --overwrite-run-dir MUST remove old best_model.pt so INVALID_DATA never reuses it
+            bad_sum = _valid_eval_summary()
+            bad_sum["cyclist_collision_rate_pct"] = {"mean": float("nan"), "count": 2}
+            with (
+                mock.patch("scripts.train.evaluate_baseline", return_value=([], bad_sum)),
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "INVALID_DATA"):
+                    run_train_cli(
+                        [
+                            "--env-config",
+                            env_p,
+                            "--algo-config",
+                            algo_p,
+                            "--seed",
+                            "1001",
+                            "--total-timesteps",
+                            "8",
+                            "--rollout-steps",
+                            "8",
+                            "--eval-interval",
+                            "1",
+                            "--eval-episodes",
+                            "2",
+                            "--run-dir",
+                            str(run_dir),
+                            "--overwrite-run-dir",
+                            "--no-progress",
+                        ]
+                    )
+            self.assertFalse(best_pt.exists(), "Stale seed-1000 best_model.pt survived --overwrite-run-dir!")
+            new_man = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(new_man["training_seed"], 1001)
+            self.assertIsNone(new_man["checkpoint_sha256"])
+            self.assertEqual(new_man["git_commit"], git_info["git_commit"])
+
+    def test_p1_2_eval_artifact_enforces_seed_range_scenario_hash_version_and_training_seed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            ckpt = rdir / "best_model.pt"
+            ckpt.write_bytes(b"valid-ckpt-bytes")
+            ckpt_sha = compute_file_sha256(ckpt)
+            env_hash = compute_config_hash({"scenario": {"name": "utbm_hard_v2"}})
+
+            def _write_case(name: str, payload: dict[str, Any]) -> Path:
+                p = rdir / f"{name}.json"
+                p.write_text(json.dumps(payload), encoding="utf-8")
+                return p
+
+            base_payload = _make_full_eval_payload(train_seed=1000, eval_seed=2000, episodes=10)
+            base_payload["policy"] = "checkpoint"
+            base_payload["provenance"] = {
+                "git_commit": "abc1234",
+                "config_hash": "cfg_hash_1",
+                "checkpoint_sha256": ckpt_sha,
+                "training_seed": 1000,
+                "evaluation_seed": 2000,
+                "num_episodes": 10,
+                "metrics_version": METRICS_VERSION,
+                "scenario": "utbm_hard_v2",
+                "env_config_hash": env_hash,
+                "policy": "checkpoint",
+            }
+
+            # Valid baseline passes all strict checks
+            p_ok = _write_case("ok", copy.deepcopy(base_payload))
+            ok, reason = validate_eval_json_artifact(
+                p_ok,
+                expected_checkpoint_path=ckpt,
+                expected_git_commit="abc1234",
+                expected_eval_seed=2000,
+                expected_episodes=10,
+                expected_training_seed=1000,
+                expected_scenario="utbm_hard_v2",
+                expected_env_config_hash=env_hash,
+                expected_policy="checkpoint",
+            )
+            self.assertTrue(ok, reason)
+
+            # 1) Shifted unique episode seeds (9000..9009 instead of 2000..2009) MUST fail
+            shifted = copy.deepcopy(base_payload)
+            for idx, rec in enumerate(shifted["episode_records"]):
+                rec["seed"] = 9000 + idx
+            ok_pay, errs_pay = validate_eval_payload_integrity(
+                shifted, expected_episodes=10, expected_eval_seed=2000
+            )
+            self.assertFalse(ok_pay)
+            self.assertTrue(any("seed range mismatch" in e for e in errs_pay), errs_pay)
+            p_shifted = _write_case("shifted", shifted)
+            ok_s, reason_s = validate_eval_json_artifact(
+                p_shifted, expected_eval_seed=2000, expected_episodes=10
+            )
+            self.assertFalse(ok_s)
+            self.assertIn("seed range mismatch", reason_s)
+
+            # 2) Missing provenance.training_seed when expected_training_seed is given MUST fail
+            missing_ts = copy.deepcopy(base_payload)
+            missing_ts["provenance"]["training_seed"] = None
+            p_mts = _write_case("missing_ts", missing_ts)
+            ok_mts, reason_mts = validate_eval_json_artifact(
+                p_mts, expected_eval_seed=2000, expected_episodes=10, expected_training_seed=1000
+            )
+            self.assertFalse(ok_mts)
+            self.assertIn("training_seed", reason_mts)
+
+            # 3) Wrong scenario or env_config_hash MUST fail
+            wrong_map = copy.deepcopy(base_payload)
+            wrong_map["provenance"]["scenario"] = "utbm_trimmed_v2"
+            p_wmap = _write_case("wrong_map", wrong_map)
+            ok_wm, reason_wm = validate_eval_json_artifact(
+                p_wmap, expected_eval_seed=2000, expected_episodes=10, expected_scenario="utbm_hard_v2"
+            )
+            self.assertFalse(ok_wm)
+            self.assertIn("scenario mismatch", reason_wm)
+
+            wrong_ehash = copy.deepcopy(base_payload)
+            wrong_ehash["provenance"]["env_config_hash"] = "deadbeef"
+            p_weh = _write_case("wrong_ehash", wrong_ehash)
+            ok_we, reason_we = validate_eval_json_artifact(
+                p_weh, expected_eval_seed=2000, expected_episodes=10, expected_env_config_hash=env_hash
+            )
+            self.assertFalse(ok_we)
+            self.assertIn("env_config_hash mismatch", reason_we)
+
+            # 4) Wrong metrics_version MUST fail
+            wrong_ver = copy.deepcopy(base_payload)
+            wrong_ver["provenance"]["metrics_version"] = 1
+            p_wver = _write_case("wrong_ver", wrong_ver)
+            ok_wv, reason_wv = validate_eval_json_artifact(
+                p_wver, expected_eval_seed=2000, expected_episodes=10
+            )
+            self.assertFalse(ok_wv)
+            self.assertIn("metrics_version mismatch", reason_wv)
+
+    def test_p1_3_paper_mode_blocks_cross_arm_mixing_missing_methods_and_legacy_files(self) -> None:
+        self.assertEqual(DEFAULT_RUNS_DIR, REPO_ROOT / "outputs/runs/exp1213_full_fix")
+        self.assertEqual(DEFAULT_BASELINES_DIR, DEFAULT_RUNS_DIR / "baselines")
+
+        arm_prefixes = [
+            ("ours", "Ours (v2, Full)"),
+            ("wo_belief", "w/o Belief (v2)"),
+            ("wo_shield", "w/o Shield (v2)"),
+            ("static_calib", "Static IDM Calib (v2)"),
+            ("mappo_entity_gru", "MAPPO-EntityAttn-GRU"),
+            ("ippo", "IPPO"),
+        ]
+
+        def _populate_complete_matrix(runs_dir: Path, base_dir: Path) -> None:
+            base_dir.mkdir(parents=True, exist_ok=True)
+            for b_fn, b_pol, scen, eseed, off in (
+                ("oracle_idm_hard_s2000_100ep.json", "idm", "utbm_hard_v2", 2000, 0.1),
+                ("occluded_idm_hard_s2000_100ep.json", "occluded_idm", "utbm_hard_v2", 2000, 0.2),
+                ("oracle_idm_trimmed_s0_100ep.json", "idm", "utbm_trimmed_v2", 0, 0.3),
+                ("occluded_idm_trimmed_s0_100ep.json", "occluded_idm", "utbm_trimmed_v2", 0, 0.4),
+            ):
+                env_hash, eval_cfg_hash = expected_eval_hashes_for_scenario(scen, policy=b_pol)
+                p = _make_full_eval_payload(train_seed=None, eval_seed=eseed, episodes=10, ret_offset=off)
+                p["policy"] = b_pol
+                p["provenance"] = {
+                    "git_commit": "deadbeef1234",
+                    "config_hash": eval_cfg_hash,
+                    "env_config_hash": env_hash,
+                    "metrics_version": METRICS_VERSION,
+                    "scenario": scen,
+                    "policy": b_pol,
+                }
+                (base_dir / b_fn).write_text(json.dumps(p), encoding="utf-8")
+
+            offset = 1.0
+            for prefix, label in arm_prefixes:
+                sig = {k: v for k, v in METHOD_FINGERPRINTS[label].items() if k != "policy"}
+                for s in (1000, 1001, 1002):
+                    rdir = runs_dir / f"{prefix}_s{s}"
+                    rdir.mkdir(parents=True, exist_ok=True)
+                    ckpt = rdir / "best_model.pt"
+                    ckpt.write_bytes(f"{prefix}-seed-{s}-weights".encode("utf-8"))
+                    ckpt_sha = compute_file_sha256(ckpt)
+                    man = {
+                        "git_commit": "deadbeef1234",
+                        "config_hash": f"cfg-{prefix}",
+                        "checkpoint_sha256": ckpt_sha,
+                        "training_seed": s,
+                        "metrics_version": METRICS_VERSION,
+                        "algo_signature": sig,
+                    }
+                    (rdir / MANIFEST_FILENAME).write_text(json.dumps(man), encoding="utf-8")
+                    for fn, scen, eseed in (
+                        ("eval_hard_s2000_100ep.json", "utbm_hard_v2", 2000),
+                        ("eval_trimmed_s0_100ep.json", "utbm_trimmed_v2", 0),
+                    ):
+                        env_hash, eval_cfg_hash = expected_eval_hashes_for_scenario(
+                            scen, policy="checkpoint"
+                        )
+                        offset += 0.1
+                        p = _make_full_eval_payload(
+                            train_seed=s, eval_seed=eseed, episodes=10, ret_offset=offset
+                        )
+                        p["policy"] = "checkpoint"
+                        p["provenance"] = {
+                            "git_commit": "deadbeef1234",
+                            "config_hash": eval_cfg_hash,
+                            "env_config_hash": env_hash,
+                            "checkpoint_sha256": ckpt_sha,
+                            "training_seed": s,
+                            "evaluation_seed": eseed,
+                            "num_episodes": 10,
+                            "metrics_version": METRICS_VERSION,
+                            "scenario": scen,
+                            "policy": "checkpoint",
+                            "algo_signature": sig,
+                        }
+                        (rdir / fn).write_text(json.dumps(p), encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            runs_dir = Path(td) / "runs"
+            base_dir = Path(td) / "baselines"
+            _populate_complete_matrix(runs_dir, base_dir)
+            specs = build_specs(runs_dir, base_dir)
+
+            # 1) Complete valid matrix passes strict paper mode for both Markdown & LaTeX
+            md = render_markdown(specs, expected_episodes=10, mode="paper")
+            tex = render_latex(specs, expected_episodes=10, mode="paper")
+            self.assertNotIn("TBD", md)
+            self.assertNotIn("[DEV MODE]", md)
+            self.assertIn("Ours (v2, Full)", tex)
+
+            # 1b) Round-3 P1-2: --no-shield, --stochastic, and wrong env_config_hash on SAME ckpt MUST fail paper mode
+            hard_env_cfg = load_config(REPO_ROOT / "configs/env/utbm_hard_v2.yaml")
+            ours_2 = runs_dir / "ours_s1002" / "eval_hard_s2000_100ep.json"
+            orig_ours_2 = json.loads(ours_2.read_text(encoding="utf-8"))
+
+            for tamper_name, field_key, bad_val in (
+                (
+                    "no_shield_eval",
+                    "config_hash",
+                    compute_eval_config_hash(
+                        hard_env_cfg, policy="checkpoint", use_shield_override=False
+                    ),
+                ),
+                (
+                    "stochastic_eval",
+                    "config_hash",
+                    compute_eval_config_hash(hard_env_cfg, policy="checkpoint", stochastic=True),
+                ),
+                ("wrong_env_hash", "env_config_hash", "0" * 64),
+            ):
+                with self.subTest(tamper=tamper_name):
+                    tampered = copy.deepcopy(orig_ours_2)
+                    tampered["provenance"][field_key] = bad_val
+                    ours_2.write_text(json.dumps(tampered), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                        render_markdown(specs, expected_episodes=10, mode="paper")
+            ours_2.write_text(json.dumps(orig_ours_2), encoding="utf-8")
+
+            # 2) Cross-arm contamination: put wo_shield eval (even with matching seed/sha) into ours_s1002
+            tampered_cross = json.loads(ours_2.read_text(encoding="utf-8"))
+            tampered_cross["provenance"]["algo_signature"]["use_shield"] = False
+            ours_2.write_text(json.dumps(tampered_cross), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "algo_signature|Method configuration mismatch"):
+                render_markdown(specs, expected_episodes=10, mode="paper")
+            with self.assertRaisesRegex(ValueError, "algo_signature|Method configuration mismatch"):
+                render_markdown(specs, expected_episodes=10, mode="dev")
+
+            # 3) Legacy eval without provenance placed into ours_s1002 -> rejected in paper mode
+            legacy_copy = _make_full_eval_payload(train_seed=1002, eval_seed=2000, episodes=10, ret_offset=99.0)
+            legacy_copy.pop("provenance", None)
+            ours_2.write_text(json.dumps(legacy_copy), encoding="utf-8")
+            (runs_dir / "ours_s1002" / MANIFEST_FILENAME).unlink()
+            with self.assertRaisesRegex(ValueError, "provenance"):
+                render_markdown(specs, expected_episodes=10, mode="paper")
+
+            # 4) Missing entire method (e.g. IPPO) -> rejected in paper mode, allowed as TBD in dev mode
+            runs_dir2 = Path(td) / "runs_missing"
+            base_dir2 = Path(td) / "baselines_missing"
+            _populate_complete_matrix(runs_dir2, base_dir2)
+            for s in (1000, 1001, 1002):
+                for fn in ("eval_hard_s2000_100ep.json", "eval_trimmed_s0_100ep.json"):
+                    (runs_dir2 / f"ippo_s{s}" / fn).unlink()
+            specs_missing = build_specs(runs_dir2, base_dir2)
+            with self.assertRaisesRegex(ValueError, "Missing evaluation data for 'IPPO'"):
+                render_markdown(specs_missing, expected_episodes=10, mode="paper")
+            with self.assertRaisesRegex(ValueError, "Missing evaluation data for 'IPPO'"):
+                render_latex(specs_missing, expected_episodes=10, mode="paper")
+            md_dev = render_markdown(specs_missing, expected_episodes=10, mode="dev")
+            self.assertIn("[DEV MODE]", md_dev)
+            self.assertIn("TBD", md_dev)
+
+    def test_p2_lagrangian_rejects_nonfinite_external_costs(self) -> None:
+        # 1) Direct LagrangianMultiplier.update() rejects NaN / Inf without mutating value
+        lam = LagrangianMultiplier(enabled=True, lambda_init=0.25, lr=0.4, cost_limit=0.14, lambda_max=1.5)
+        for bad_cost in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(FloatingPointError):
+                lam.update(bad_cost)
+            self.assertEqual(lam.value, 0.25)
+
+        # 2) Round-3 P2-1: MAPPOTrainer.update(buf, completed_episode_costs=[nan]) must be 100% atomic:
+        #    raises BEFORE mutating policy params, optimizer state, update_count, OR lagrangian value.
+        cfg = AlgoConfig(
+            algo="mappo",
+            use_recurrent=False,
+            use_entity_attn=False,
+            use_belief=False,
+            use_shield=False,
+            use_lagrangian=True,
+            lambda_init=0.1,
+            lagrangian_lr=0.4,
+            cost_limit=0.14,
+            lambda_max=1.5,
+            rollout_steps=8,
+            num_minibatches=2,
+            update_epochs=1,
+        )
+        trainer = MAPPOTrainer(
+            obs_dim=92,
+            state_dim=32,
+            num_actions=7,
+            agent_ids=["av_0", "av_1"],
+            algo_cfg=cfg,
+            ego_dim=11,
+            max_cyclists=4,
+            max_vehicles=5,
+            seed=7,
+        )
+        env = _LongEpisodeSingleEnv(ep_len=20)
+        buf = trainer.collect_rollout(env)
+        before_params = {k: v.detach().clone() for k, v in trainer.policy.named_parameters()}
+        before_opt_len = len(trainer.optimizer.state)
+        before_upd = trainer.update_count
+        lam_before = trainer.lagrangian.value
+
+        for kwargs in (
+            {"completed_episode_costs": [float("nan")]},
+            {"completed_episode_costs": [0.1], "completed_episode_coll_costs": [float("inf")]},
+        ):
+            with self.assertRaises(FloatingPointError):
+                trainer.update(buf, **kwargs)
+            self.assertEqual(trainer.lagrangian.value, lam_before)
+            self.assertTrue(math.isfinite(trainer.lagrangian.value))
+            self.assertEqual(trainer.update_count, before_upd)
+            self.assertEqual(len(trainer.optimizer.state), before_opt_len)
+            for k, p in trainer.policy.named_parameters():
+                self.assertTrue(
+                    torch.equal(p, before_params[k]),
+                    f"Parameter {k} mutated despite FloatingPointError in cost check!",
+                )
+
+    def test_round3_p1_3_recomputes_core_metrics_and_enforces_seed_order(self) -> None:
+        base = _make_full_eval_payload(train_seed=1000, eval_seed=2000, episodes=10, av_cyc_crash_eps=1)
+        ok, errs = validate_eval_payload_integrity(base, expected_episodes=10, expected_eval_seed=2000)
+        self.assertTrue(ok, errs)
+
+        # 1) Tampering CycDRAC mean (3.74 -> 0.01) MUST be rejected
+        tampered_drac = copy.deepcopy(base)
+        tampered_drac["summary"]["av_cyclist_max_drac_mps2"]["mean"] = 0.01
+        ok_d, errs_d = validate_eval_payload_integrity(
+            tampered_drac, expected_episodes=10, expected_eval_seed=2000
+        )
+        self.assertFalse(ok_d)
+        self.assertTrue(any("av_cyclist_max_drac_mps2.mean mismatch" in e for e in errs_d), errs_d)
+
+        # 2) Tampering CycDRAC p95, TTC risk, jerk, or shield rate MUST be rejected
+        for s_key, field, bad_v in (
+            ("av_cyclist_max_drac_mps2", "p95", 0.5),
+            ("av_cyclist_ttc_risk_rate_pct", "mean", 0.0),
+            ("av_mean_abs_jerk_mps3", "mean", 9.9),
+            ("shield_intervention_rate_pct", "mean", 42.0),
+        ):
+            with self.subTest(metric=f"{s_key}.{field}"):
+                t = copy.deepcopy(base)
+                t["summary"][s_key][field] = bad_v
+                ok_m, errs_m = validate_eval_payload_integrity(
+                    t, expected_episodes=10, expected_eval_seed=2000
+                )
+                self.assertFalse(ok_m)
+                self.assertTrue(any(f"{s_key}.{field} mismatch" in e for e in errs_m), errs_m)
+
+        # 3) Swapping seeds of two episodes (same set 2000..2009, wrong order) MUST be rejected
+        swapped = copy.deepcopy(base)
+        swapped["episode_records"][0]["seed"], swapped["episode_records"][1]["seed"] = (
+            swapped["episode_records"][1]["seed"],
+            swapped["episode_records"][0]["seed"],
+        )
+        ok_sw, errs_sw = validate_eval_payload_integrity(
+            swapped, expected_episodes=10, expected_eval_seed=2000
+        )
+        self.assertFalse(ok_sw)
+        self.assertTrue(any("seed order mismatch" in e for e in errs_sw), errs_sw)
+
+    def test_round3_p1_1_runner_defaults_to_isolated_baselines_and_runs_them_first(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td) / "exp_dry"
+            env_vars = dict(os.environ)
+            env_vars.update(
+                {
+                    "OUT_ROOT": str(out_root),
+                    "DRY_RUN": "1",
+                    "SEEDS": "1000",
+                    "USE_CAFFEINATE": "0",
+                    "PYTHON_BIN": sys.executable,
+                }
+            )
+            proc = subprocess.run(
+                ["bash", str(REPO_ROOT / "scripts" / "run_exp1208_3seed_local.sh")],
+                cwd=str(REPO_ROOT),
+                env=env_vars,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(f"BASELINES_DIR: {out_root}/baselines", proc.stdout)
+            self.assertNotIn("baselines_1206", proc.stdout)
+            # All 4 IDM baselines must be scheduled BEFORE the first RL training invocation
+            idx_base = proc.stdout.find("oracle_idm_hard_s2000_100ep.json")
+            idx_base_ood = proc.stdout.find("occluded_idm_trimmed_s0_100ep.json")
+            idx_train = proc.stdout.find("scripts/train.py")
+            self.assertGreater(idx_base, -1)
+            self.assertGreater(idx_base_ood, -1)
+            self.assertGreater(idx_train, idx_base_ood)
+
+    def test_round3_p2_2_cross_dir_and_wrong_algo_resume_rejected_before_dir_creation(self) -> None:
+        env_p = str(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml")
+        algo_mappo = str(REPO_ROOT / "configs" / "algo" / "mappo.yaml")
+        algo_shield = str(REPO_ROOT / "configs" / "algo" / "mappo_belief_shield_v2.yaml")
+
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src_s1000"
+            src_dir.mkdir(parents=True)
+            env_cfg, algo_cfg, _ = resolve_train_experiment_configs(
+                env_p,
+                algo_mappo,
+                total_timesteps=8,
+                rollout_steps=8,
+                eval_interval=1,
+                eval_episodes=2,
+                device="cpu",
+            )
+            src_ckpt = src_dir / "latest.pt"
+            torch.save({"algo_config": algo_cfg.to_dict(), "extra": {}}, str(src_ckpt))
+            src_man = build_experiment_manifest(
+                config_obj={"env": env_cfg, "algo": algo_cfg.to_dict()},
+                training_seed=1000,
+                evaluation_seed=11000,
+                num_episodes=2,
+                repo_root=REPO_ROOT,
+            )
+            (src_dir / MANIFEST_FILENAME).write_text(json.dumps(src_man), encoding="utf-8")
+
+            # 1) Cross-directory --resume into a fresh target dir MUST fail BEFORE creating target dir
+            fresh_target = Path(td) / "brand_new_s1001"
+            with self.assertRaisesRegex(RuntimeError, "cross-directory --resume"):
+                run_train_cli(
+                    [
+                        "--env-config",
+                        env_p,
+                        "--algo-config",
+                        algo_mappo,
+                        "--seed",
+                        "1001",
+                        "--resume",
+                        str(src_ckpt),
+                        "--total-timesteps",
+                        "8",
+                        "--rollout-steps",
+                        "8",
+                        "--eval-interval",
+                        "1",
+                        "--eval-episodes",
+                        "2",
+                        "--run-dir",
+                        str(fresh_target),
+                        "--no-progress",
+                    ]
+                )
+            self.assertFalse(
+                fresh_target.exists(),
+                "Target directory must NOT be created when cross-directory --resume is rejected!",
+            )
+
+            # 2) Same-directory --resume where checkpoint internal algo_config disagrees MUST fail
+            env_s, cfg_s, _ = resolve_train_experiment_configs(
+                env_p,
+                algo_shield,
+                total_timesteps=8,
+                rollout_steps=8,
+                eval_interval=1,
+                eval_episodes=2,
+                device="cpu",
+            )
+            bad_dir = Path(td) / "tampered_algo_ckpt"
+            bad_dir.mkdir(parents=True)
+            # Manifest claims shield v2, but checkpoint inside has plain mappo (use_shield=False)
+            bad_man = build_experiment_manifest(
+                config_obj={"env": env_s, "algo": cfg_s.to_dict()},
+                training_seed=1000,
+                evaluation_seed=1000,
+                num_episodes=2,
+                repo_root=REPO_ROOT,
+            )
+            (bad_dir / MANIFEST_FILENAME).write_text(json.dumps(bad_man), encoding="utf-8")
+            bad_ckpt = bad_dir / "latest.pt"
+            torch.save({"algo_config": algo_cfg.to_dict(), "extra": {}}, str(bad_ckpt))
+            with self.assertRaisesRegex(RuntimeError, "algo_signature"):
+                run_train_cli(
+                    [
+                        "--env-config",
+                        env_p,
+                        "--algo-config",
+                        algo_shield,
+                        "--seed",
+                        "1000",
+                        "--resume",
+                        str(bad_ckpt),
+                        "--total-timesteps",
+                        "8",
+                        "--rollout-steps",
+                        "8",
+                        "--eval-interval",
+                        "1",
+                        "--eval-episodes",
+                        "2",
+                        "--run-dir",
+                        str(bad_dir),
+                        "--no-progress",
+                    ]
+                )
 
 
 if __name__ == "__main__":

@@ -25,16 +25,137 @@ if str(REPO_ROOT / "src") not in sys.path:
 from marl_decision.protocol import GateStatus, Stage3GateReport, check_stage3_gates
 from marl_decision.provenance import (
     MANIFEST_FILENAME,
+    METRICS_VERSION,
     compute_config_hash,
+    compute_eval_config_hash,
     compute_file_sha256,
+    extract_algo_signature,
+    validate_eval_json_artifact,
     validate_eval_payload_integrity,
 )
+from marl_decision.utils.config import load_config
 
 BASELINE_LABELS: frozenset[str] = frozenset({"Oracle-IDM", "Occluded-IDM"})
 VALID_DEFAULT_SEED_SETS: tuple[frozenset[str], ...] = (
     frozenset({"1000", "1001", "1002"}),
     frozenset({"0", "1", "2"}),
 )
+DEFAULT_RUNS_DIR: Path = REPO_ROOT / "outputs/runs/exp1213_full_fix"
+DEFAULT_BASELINES_DIR: Path = DEFAULT_RUNS_DIR / "baselines"
+
+SCENARIO_ENV_CONFIGS: dict[str, Path] = {
+    "utbm_hard_v2": REPO_ROOT / "configs/env/utbm_hard_v2.yaml",
+    "utbm_trimmed_v2": REPO_ROOT / "configs/env/utbm_trimmed_v2.yaml",
+}
+_SCENARIO_ENV_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _load_canonical_env_cfg(scenario: str | None) -> dict[str, Any] | None:
+    if not scenario or scenario not in SCENARIO_ENV_CONFIGS:
+        return None
+    if scenario not in _SCENARIO_ENV_CACHE:
+        _SCENARIO_ENV_CACHE[scenario] = load_config(SCENARIO_ENV_CONFIGS[scenario])
+    return _SCENARIO_ENV_CACHE[scenario]
+
+
+def expected_eval_hashes_for_scenario(
+    scenario: str | None,
+    *,
+    policy: str | None,
+) -> tuple[str | None, str | None]:
+    """Return canonical ``(env_config_hash, eval_config_hash)`` for a standard benchmark scenario."""
+    env_cfg = _load_canonical_env_cfg(scenario)
+    if env_cfg is None:
+        return None, None
+    env_hash = compute_config_hash(env_cfg)
+    eval_hash = (
+        compute_eval_config_hash(
+            env_cfg,
+            policy=policy,
+            drain_cyclists=True,
+            stochastic=False,
+            shield_motor_vehicle_gating=None,
+            use_shield_override=None,
+        )
+        if policy
+        else None
+    )
+    return env_hash, eval_hash
+
+METHOD_FINGERPRINTS: dict[str, dict[str, Any]] = {
+    "Ours (v2, Full)": {
+        "policy": "checkpoint",
+        "algo": "mappo",
+        "centralized_critic": True,
+        "use_recurrent": True,
+        "use_entity_attn": True,
+        "use_belief": True,
+        "use_shield": True,
+        "shield_static_calib": False,
+    },
+    "Ours (v2, Zero-Shot)": {
+        "policy": "checkpoint",
+        "algo": "mappo",
+        "centralized_critic": True,
+        "use_recurrent": True,
+        "use_entity_attn": True,
+        "use_belief": True,
+        "use_shield": True,
+        "shield_static_calib": False,
+    },
+    "w/o Belief (v2)": {
+        "policy": "checkpoint",
+        "algo": "mappo",
+        "centralized_critic": True,
+        "use_recurrent": True,
+        "use_entity_attn": True,
+        "use_belief": False,
+        "use_shield": True,
+        "shield_static_calib": False,
+    },
+    "w/o Shield (v2)": {
+        "policy": "checkpoint",
+        "algo": "mappo",
+        "centralized_critic": True,
+        "use_recurrent": True,
+        "use_entity_attn": True,
+        "use_belief": True,
+        "use_shield": False,
+        "shield_static_calib": False,
+    },
+    "Static IDM Calib (v2)": {
+        "policy": "checkpoint",
+        "algo": "mappo",
+        "centralized_critic": True,
+        "use_recurrent": True,
+        "use_entity_attn": True,
+        "use_belief": True,
+        "use_shield": True,
+        "shield_static_calib": True,
+    },
+    "MAPPO-EntityAttn-GRU": {
+        "policy": "checkpoint",
+        "algo": "mappo",
+        "centralized_critic": True,
+        "use_recurrent": True,
+        "use_entity_attn": True,
+        "use_belief": False,
+        "use_shield": False,
+        "shield_static_calib": False,
+    },
+    "IPPO": {
+        "policy": "checkpoint",
+        "algo": "ippo",
+        "centralized_critic": False,
+        "use_recurrent": False,
+        "use_entity_attn": False,
+        "use_belief": False,
+        "use_shield": False,
+        "shield_static_calib": False,
+    },
+    "Oracle-IDM": {"policy": "idm"},
+    "Occluded-IDM": {"policy": "occluded_idm"},
+}
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -135,6 +256,96 @@ def _infer_seed_and_ckpt_meta(path: Path, payload: dict[str, Any]) -> tuple[str 
     return seed_id, ckpt_sha
 
 
+def _extract_known_algo_signature(path: Path, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Collect and cross-check method algo_signature from eval provenance, manifest, and resolved_config."""
+    sources: list[tuple[str, dict[str, Any]]] = []
+    prov = payload.get("provenance")
+    if isinstance(prov, dict) and isinstance(prov.get("algo_signature"), dict):
+        sources.append(("provenance", extract_algo_signature(prov["algo_signature"])))
+
+    manifest_p = path.parent / MANIFEST_FILENAME
+    if manifest_p.is_file():
+        try:
+            man = json.loads(manifest_p.read_text(encoding="utf-8"))
+            if isinstance(man.get("algo_signature"), dict):
+                sources.append(("manifest", extract_algo_signature(man["algo_signature"])))
+        except Exception:
+            pass
+
+    rcfg_p = path.parent / "resolved_config.json"
+    if rcfg_p.is_file():
+        try:
+            rcfg = json.loads(rcfg_p.read_text(encoding="utf-8"))
+            if isinstance(rcfg.get("algo_signature"), dict):
+                sources.append(("resolved_config", extract_algo_signature(rcfg["algo_signature"])))
+            elif isinstance(rcfg.get("algo"), dict):
+                sources.append(("resolved_config.algo", extract_algo_signature(rcfg["algo"])))
+        except Exception:
+            pass
+
+    if not sources:
+        return None
+    ref_name, ref_sig = sources[0]
+    for src_name, sig in sources[1:]:
+        if sig != ref_sig:
+            raise ValueError(
+                f"Conflicting algo_signature metadata for '{path}': "
+                f"{ref_name}={ref_sig} vs {src_name}={sig}."
+            )
+    return ref_sig
+
+
+def _validate_method_fingerprint(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    method_label: str | None,
+    is_baseline: bool,
+    strict: bool,
+) -> None:
+    """Guard against cross-arm contamination (e.g. wo_shield eval placed into ours_*)."""
+    if not method_label or method_label not in METHOD_FINGERPRINTS:
+        return
+    expected = METHOD_FINGERPRINTS[method_label]
+    expected_policy = expected.get("policy")
+    prov = payload.get("provenance") if isinstance(payload.get("provenance"), dict) else {}
+    got_policy = payload.get("policy") or prov.get("policy")
+    if expected_policy is not None:
+        if got_policy is not None and str(got_policy) != str(expected_policy):
+            raise ValueError(
+                f"Policy mismatch for '{method_label}' in '{path}': "
+                f"expected policy={expected_policy!r}, got {got_policy!r}."
+            )
+        if strict and got_policy is None:
+            raise ValueError(
+                f"Missing 'policy' metadata for '{method_label}' in '{path}' (required in paper mode)."
+            )
+
+    if is_baseline:
+        return
+
+    expected_algo = {k: v for k, v in expected.items() if k != "policy"}
+    got_sig = _extract_known_algo_signature(path, payload)
+    if got_sig is None:
+        if strict:
+            raise ValueError(
+                f"Missing method algo_signature provenance for '{method_label}' in '{path}' "
+                "(paper mode refuses legacy/unverified eval files to prevent cross-method mixing)."
+            )
+        return
+
+    diffs = {
+        k: (expected_algo[k], got_sig.get(k))
+        for k in expected_algo
+        if got_sig.get(k) != expected_algo[k]
+    }
+    if diffs:
+        raise ValueError(
+            f"Method configuration mismatch for '{method_label}' in '{path}': "
+            f"expected vs actual diffs = {diffs}."
+        )
+
+
 def extract_row(
     payload: dict[str, Any],
     *,
@@ -221,24 +432,106 @@ def aggregate_paths(
     expected_seeds: set[str] | set[int] | None = None,
     expected_episodes: int | None = 100,
     expected_eval_seed: int | None = None,
+    expected_scenario: str | None = None,
+    expected_env_config_hash: str | None = None,
+    expected_eval_config_hash: str | None = None,
+    method_label: str | None = None,
     is_baseline: bool = False,
     allow_partial_seeds: bool = False,
     require_episode_records: bool = True,
+    mode: str = "dev",
 ) -> dict[str, Any] | None:
+    if mode not in ("dev", "paper"):
+        raise ValueError(f"Unsupported aggregation mode={mode!r}; expected 'dev' or 'paper'.")
+    strict_paper = mode == "paper"
+    if strict_paper and allow_partial_seeds:
+        raise ValueError("allow_partial_seeds=True is forbidden in strict 'paper' mode.")
+
     existing = [p for p in paths if p.exists()]
     if not existing:
+        if strict_paper:
+            raise ValueError(
+                f"Missing evaluation data for '{method_label or 'unknown'}' in strict paper mode "
+                f"(searched {[str(x) for x in paths]})."
+            )
         return None
 
     rows: list[dict[str, Any]] = []
     seen_seeds: list[str] = []
     seen_payload_hashes: dict[str, Path] = {}
     seen_ckpt_shas: dict[str, Path] = {}
+    seen_git_commits: set[str] = set()
+
+    expected_fp = METHOD_FINGERPRINTS.get(method_label or "", {})
+    expected_policy = expected_fp.get("policy")
+    eff_env_hash = expected_env_config_hash
+    eff_eval_cfg_hash = expected_eval_config_hash
+    if strict_paper and expected_scenario is not None and (eff_env_hash is None or eff_eval_cfg_hash is None):
+        canon_env_hash, canon_eval_hash = expected_eval_hashes_for_scenario(
+            expected_scenario,
+            policy=expected_policy,
+        )
+        if eff_env_hash is None:
+            eff_env_hash = canon_env_hash
+        if eff_eval_cfg_hash is None:
+            eff_eval_cfg_hash = canon_eval_hash
 
     for p in existing:
         payload = _load_json(p)
         seed_id, ckpt_sha = _infer_seed_and_ckpt_meta(p, payload)
         if not is_baseline and seed_id is None:
             raise ValueError(f"Could not determine training seed for RL evaluation file '{p}'.")
+
+        if strict_paper:
+            ok_art, art_reason = validate_eval_json_artifact(
+                p,
+                expected_checkpoint_path=(p.parent / "best_model.pt") if not is_baseline else None,
+                expected_eval_seed=expected_eval_seed,
+                expected_episodes=expected_episodes,
+                expected_training_seed=(int(seed_id) if (not is_baseline and seed_id is not None) else None),
+                expected_scenario=expected_scenario,
+                expected_env_config_hash=eff_env_hash,
+                expected_config_hash=eff_eval_cfg_hash,
+                expected_policy=expected_policy,
+                expected_metrics_version=METRICS_VERSION,
+                allow_stale_reuse=False,
+            )
+            if not ok_art:
+                raise ValueError(f"Strict paper-mode provenance check failed for '{p}': {art_reason}")
+
+            prov = payload.get("provenance") or {}
+            git_commit = str(prov.get("git_commit") or "")
+            if not git_commit or git_commit == "unknown":
+                raise ValueError(
+                    f"Missing or unknown provenance.git_commit in '{p}' (required in paper mode)."
+                )
+            if not is_baseline:
+                seen_git_commits.add(git_commit)
+                man_path = p.parent / MANIFEST_FILENAME
+                if not man_path.is_file():
+                    raise ValueError(
+                        f"Missing '{MANIFEST_FILENAME}' in '{p.parent}' (required in paper mode)."
+                    )
+                man_obj = _load_json(man_path)
+                if str(man_obj.get("git_commit") or "") != git_commit:
+                    raise ValueError(
+                        f"git_commit mismatch between eval '{p}' ({git_commit}) and "
+                        f"manifest '{man_path}' ({man_obj.get('git_commit')!r})."
+                    )
+                if man_obj.get("metrics_version") != METRICS_VERSION:
+                    raise ValueError(
+                        f"metrics_version mismatch in manifest '{man_path}': "
+                        f"{man_obj.get('metrics_version')!r} != {METRICS_VERSION}."
+                    )
+
+        _validate_method_fingerprint(
+            p,
+            payload,
+            method_label=method_label,
+            is_baseline=is_baseline,
+            strict=strict_paper,
+        )
+
         if seed_id is not None:
             if seed_id in seen_seeds:
                 raise ValueError(
@@ -276,6 +569,12 @@ def aggregate_paths(
             )
         )
 
+    if strict_paper and not is_baseline and len(seen_git_commits) > 1:
+        raise ValueError(
+            f"Mixed git_commit versions across seeds for '{method_label or 'unknown'}': "
+            f"{sorted(seen_git_commits)}."
+        )
+
     if not is_baseline:
         got_set = frozenset(seen_seeds)
         if expected_seeds is not None:
@@ -295,6 +594,7 @@ def aggregate_paths(
         r = dict(rows[0])
         r["n_seeds"] = 1
         r["gates_passed_seeds"] = 1 if r["gate"].passed else 0
+        r["git_commits"] = sorted(seen_git_commits)
         return r
 
     required_keys = (
@@ -319,7 +619,11 @@ def aggregate_paths(
         "sl",
         "jerk",
     )
-    agg: dict[str, Any] = {"n_seeds": len(rows), "seeds_rows": rows}
+    agg: dict[str, Any] = {
+        "n_seeds": len(rows),
+        "seeds_rows": rows,
+        "git_commits": sorted(seen_git_commits),
+    }
     for k in required_keys:
         vals = [float(x[k]) for x in rows]
         if any(not math.isfinite(v) for v in vals):
@@ -452,8 +756,13 @@ def render_markdown(
     expected_seeds: set[str] | set[int] | None = None,
     expected_episodes: int = 100,
     allow_partial_seeds: bool = False,
+    mode: str = "dev",
 ) -> str:
     out: list[str] = []
+    if mode == "dev":
+        out.append("> **[DEV MODE]** Legacy / partial-seed inspection only — do NOT copy directly into camera-ready paper tables.")
+        out.append("")
+    rl_git_commits: set[str] = set()
 
     out.append("### Table 1. Main Comparison (`utbm_hard_v2`, `seed=2000`, 100 ep, 1206/Exp1208 Unified)")
     out.append("| Method (n) | CycC (%) ↓ | AVMotor (/100) ↓ | CycDRAC m / p95 ↓ | CycTTC<3s (%) ↓ | PET<1.5s (%) | AVPass (%) ↑ | TO (%) ↓ | InJ / SL (s) ↓ | Mean \\|Jerk\\| ↓ | Shield (%) | Ret ↑ |")
@@ -465,12 +774,17 @@ def render_markdown(
             expected_seeds=None if is_base else expected_seeds,
             expected_episodes=expected_episodes,
             expected_eval_seed=2000,
+            expected_scenario="utbm_hard_v2",
+            method_label=label,
             is_baseline=is_base,
             allow_partial_seeds=allow_partial_seeds,
+            mode=mode,
         )
         if row is None:
             out.append(f"| {label} (`n=0`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |")
             continue
+        if not is_base:
+            rl_git_commits.update(row.get("git_commits", []))
         out.append(
             f"| {label} (`n={row['n_seeds']}`) "
             f"| {_fmt_md(row, 'cycc', 2)} "
@@ -497,12 +811,17 @@ def render_markdown(
             expected_seeds=None if is_base else expected_seeds,
             expected_episodes=expected_episodes,
             expected_eval_seed=2000,
+            expected_scenario="utbm_hard_v2",
+            method_label=label,
             is_baseline=is_base,
             allow_partial_seeds=allow_partial_seeds,
+            mode=mode,
         )
         if row is None:
             out.append(f"| {label} (`n=0`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |")
             continue
+        if not is_base:
+            rl_git_commits.update(row.get("git_commits", []))
         out.append(
             f"| {label} (`n={row['n_seeds']}`) "
             f"| {_fmt_md(row, 'cycc', 2)} "
@@ -528,12 +847,17 @@ def render_markdown(
             expected_seeds=None if is_base else expected_seeds,
             expected_episodes=expected_episodes,
             expected_eval_seed=0,
+            expected_scenario="utbm_trimmed_v2",
+            method_label=label,
             is_baseline=is_base,
             allow_partial_seeds=allow_partial_seeds,
+            mode=mode,
         )
         if row is None:
             out.append(f"| {label} (`n=0`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |")
             continue
+        if not is_base:
+            rl_git_commits.update(row.get("git_commits", []))
         out.append(
             f"| {label} (`n={row['n_seeds']}`) "
             f"| {_fmt_md(row, 'cycc', 2)} "
@@ -549,6 +873,10 @@ def render_markdown(
             f"| {_fmt_md(row, 'shield', 2)} |"
         )
     out.append("")
+    if mode == "paper" and len(rl_git_commits) > 1:
+        raise ValueError(
+            f"Mixed git_commit versions across RL methods in paper tables: {sorted(rl_git_commits)}."
+        )
     return "\n".join(out)
 
 
@@ -558,8 +886,12 @@ def render_latex(
     expected_seeds: set[str] | set[int] | None = None,
     expected_episodes: int = 100,
     allow_partial_seeds: bool = False,
+    mode: str = "dev",
 ) -> str:
     out: list[str] = ["% Auto-generated by scripts/exp1208_tables.py — do not hand-edit numbers."]
+    if mode == "dev":
+        out.append("% [DEV MODE] Legacy / partial-seed inspection only — do NOT use for camera-ready submission.")
+    rl_git_commits: set[str] = set()
 
     def _emit_table(
         caption: str,
@@ -568,6 +900,7 @@ def render_latex(
         header: str,
         rows_spec: list[tuple[str, list[Path]]],
         eval_seed: int,
+        scenario: str,
         row_fn,
     ) -> None:
         out.append(r"\begin{table*}[t]")
@@ -586,11 +919,16 @@ def render_latex(
                 expected_seeds=None if is_base else expected_seeds,
                 expected_episodes=expected_episodes,
                 expected_eval_seed=eval_seed,
+                expected_scenario=scenario,
+                method_label=lbl,
                 is_baseline=is_base,
                 allow_partial_seeds=allow_partial_seeds,
+                mode=mode,
             )
             if row is None:
                 continue
+            if not is_base:
+                rl_git_commits.update(row.get("git_commits", []))
             out.append(row_fn(lbl, row) + r" \\")
         out.append(r"\bottomrule")
         out.append(r"\end{tabular}")
@@ -604,6 +942,7 @@ def render_latex(
         r"Method & CycC (\%) $\downarrow$ & AVM (/100) $\downarrow$ & CycDRAC (m/p95) $\downarrow$ & TTC$<$3s (\%) $\downarrow$ & AVPass (\%) $\uparrow$ & TO (\%) $\downarrow$ & InJ (s) $\downarrow$ & $|$Jerk$|$ $\downarrow$ & Shield (\%)",
         specs["table1_hard"],
         2000,
+        "utbm_hard_v2",
         lambda lbl, r: (
             f"{lbl} & {_fmt_tex(r, 'cycc', 2)} & {_fmt_tex(r, 'av_motor', 2 if r['n_seeds'] > 1 else 0)} "
             f"& {_fmt_tex(r, 'drac_mean', 2)} / {_fmt_tex(r, 'drac_p95', 2)} & {_fmt_tex(r, 'ttc3', 2)} "
@@ -619,6 +958,7 @@ def render_latex(
         r"Variant & CycC (\%) $\downarrow$ & AVM (/100) $\downarrow$ & CycDRAC (m/p95) $\downarrow$ & TTC$<$3s (\%) $\downarrow$ & AVPass (\%) $\uparrow$ & TO (\%) $\downarrow$ & InJ (s) $\downarrow$ & Shield (\%) & 8-Gate",
         specs["table2_ablation"],
         2000,
+        "utbm_hard_v2",
         lambda lbl, r: (
             f"{lbl} & {_fmt_tex(r, 'cycc', 2)} & {_fmt_tex(r, 'av_motor', 2 if r['n_seeds'] > 1 else 0)} "
             f"& {_fmt_tex(r, 'drac_mean', 2)} / {_fmt_tex(r, 'drac_p95', 2)} & {_fmt_tex(r, 'ttc3', 2)} "
@@ -634,6 +974,7 @@ def render_latex(
         r"Method & CycC (\%) $\downarrow$ & AVM (/100) $\downarrow$ & CycDRAC m/p95 $\downarrow$ & TTC$<$3s (\%) $\downarrow$ & AVPass (\%) $\uparrow$ & TO (\%) $\downarrow$ & InJ (s) $\downarrow$ & GL (\%) $\downarrow$ & Shield (\%)",
         specs["table3_ood"],
         0,
+        "utbm_trimmed_v2",
         lambda lbl, r: (
             f"{lbl} & {_fmt_tex(r, 'cycc', 2)} & {_fmt_tex(r, 'av_motor', 2 if r['n_seeds'] > 1 else 0)} "
             f"& {_fmt_tex(r, 'drac_mean', 2)} / {_fmt_tex(r, 'drac_p95', 2)} & {_fmt_tex(r, 'ttc3', 2)} "
@@ -642,15 +983,30 @@ def render_latex(
         ),
     )
 
+    if mode == "paper" and len(rl_git_commits) > 1:
+        raise ValueError(
+            f"Mixed git_commit versions across RL methods in paper tables: {sorted(rl_git_commits)}."
+        )
     return "\n".join(out)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Aggregate Exp1208 3-seed tables to Markdown and LaTeX.")
-    parser.add_argument("--runs-dir", type=Path, default=REPO_ROOT / "outputs/runs/exp1208_3seed")
-    parser.add_argument("--baselines-dir", type=Path, default=REPO_ROOT / "outputs/runs/baselines_1206")
+    parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    parser.add_argument(
+        "--baselines-dir",
+        type=Path,
+        default=None,
+        help="Directory containing IDM baseline eval JSONs (defaults to <runs-dir>/baselines).",
+    )
     parser.add_argument("--out-dir", type=Path, default=None, help="If set, writes exp1208_tables.md and .tex")
     parser.add_argument("--format", choices=("markdown", "latex", "both"), default="both")
+    parser.add_argument(
+        "--mode",
+        choices=("paper", "dev"),
+        default="paper",
+        help="Aggregation strictness: 'paper' (default, fail-closed provenance/method/completeness checks) or 'dev' (WIP/legacy inspection).",
+    )
     parser.add_argument(
         "--expected-seeds",
         type=str,
@@ -666,19 +1022,23 @@ def main() -> None:
     parser.add_argument(
         "--allow-partial-seeds",
         action="store_true",
-        help="Allow incomplete/WIP RL seed sets instead of requiring all 3 seeds.",
+        help="Allow incomplete/WIP RL seed sets (only valid with --mode dev).",
     )
     parser.add_argument(
         "--allow-legacy-fallback",
         action="store_true",
-        help="Allow falling back to outputs/runs/local_1206_v2_s1000 when runs-dir has no ours_s*.",
+        help="Allow falling back to outputs/runs/local_1206_v2_s1000 when runs-dir has no ours_s* (only valid with --mode dev).",
     )
     args = parser.parse_args()
 
+    if args.mode == "paper" and (args.allow_partial_seeds or args.allow_legacy_fallback):
+        raise ValueError("--allow-partial-seeds and --allow-legacy-fallback require --mode dev.")
+
+    baselines_dir = args.baselines_dir if args.baselines_dir is not None else (args.runs_dir / "baselines")
     exp_seeds = _parse_seed_arg(args.expected_seeds)
     specs = build_specs(
         args.runs_dir,
-        args.baselines_dir,
+        baselines_dir,
         allow_legacy_fallback=bool(args.allow_legacy_fallback),
     )
     md = render_markdown(
@@ -686,12 +1046,14 @@ def main() -> None:
         expected_seeds=exp_seeds,
         expected_episodes=int(args.expected_episodes),
         allow_partial_seeds=bool(args.allow_partial_seeds),
+        mode=str(args.mode),
     )
     tex = render_latex(
         specs,
         expected_seeds=exp_seeds,
         expected_episodes=int(args.expected_episodes),
         allow_partial_seeds=bool(args.allow_partial_seeds),
+        mode=str(args.mode),
     )
 
     if args.out_dir is not None:
