@@ -105,25 +105,24 @@ check_run_dir_version() {
   local run_dir="$1"
   local algo_cfg="$2"
   local seed="$3"
-  "${PYTHON_BIN}" - "${run_dir}" "${ENV_HARD}" "${algo_cfg}" "${seed}" "${TOTAL_TIMESTEPS}" "${ROLLOUT_STEPS}" "${EVAL_EPISODES}" "${ALLOW_STALE_REUSE}" <<'PY'
+  "${PYTHON_BIN}" - "${run_dir}" "${ENV_HARD}" "${algo_cfg}" "${seed}" "${TOTAL_TIMESTEPS}" "${ROLLOUT_STEPS}" "${EVAL_EPISODES}" "${DEVICE}" "${ALLOW_STALE_REUSE}" <<'PY'
 import sys
 from pathlib import Path
-from marl_decision.algos import AlgoConfig
 from marl_decision.provenance import (
-    compute_config_hash,
     get_git_provenance,
+    resolve_train_experiment_configs,
     validate_run_dir_reuse,
 )
-from marl_decision.utils.config import load_config
 
-run_dir, env_path, algo_path, seed_s, total_s, rollout_s, eval_ep_s, allow_s = sys.argv[1:9]
-env_cfg = load_config(env_path)
-algo_raw = load_config(algo_path)
-algo_raw["total_timesteps"] = int(total_s)
-algo_raw["rollout_steps"] = int(rollout_s)
-algo_raw["eval_episodes"] = int(eval_ep_s)
-algo_cfg = AlgoConfig.from_dict(algo_raw)
-cfg_hash = compute_config_hash({"env": env_cfg, "algo": algo_cfg.to_dict()})
+run_dir, env_path, algo_path, seed_s, total_s, rollout_s, eval_ep_s, device_s, allow_s = sys.argv[1:10]
+_, _, cfg_hash = resolve_train_experiment_configs(
+    env_path,
+    algo_path,
+    total_timesteps=int(total_s),
+    rollout_steps=int(rollout_s),
+    eval_episodes=int(eval_ep_s),
+    device=device_s,
+)
 git_info = get_git_provenance()
 ok, reason = validate_run_dir_reuse(
     Path(run_dir),
@@ -138,26 +137,56 @@ if not ok:
 PY
 }
 
+verify_eval_file() {
+  local eval_json="$1"
+  local best_ckpt="$2"
+  local eval_seed="$3"
+  local train_seed="$4"
+  "${PYTHON_BIN}" - "${eval_json}" "${best_ckpt}" "${eval_seed}" "${EVAL_EPISODES}" "${train_seed}" "${ALLOW_STALE_REUSE}" <<'PY'
+import sys
+from marl_decision.provenance import get_git_provenance, validate_eval_json_artifact
+
+eval_json, best_ckpt, eval_seed_s, eval_ep_s, train_seed_s, allow_s = sys.argv[1:7]
+git_info = get_git_provenance()
+ok, reason = validate_eval_json_artifact(
+    eval_json,
+    expected_checkpoint_path=best_ckpt,
+    expected_git_commit=git_info["git_commit"],
+    expected_eval_seed=int(eval_seed_s),
+    expected_episodes=int(eval_ep_s),
+    expected_training_seed=int(train_seed_s),
+    allow_stale_reuse=(allow_s == "1"),
+)
+if not ok:
+    print(f"[ERROR] Refusing to reuse invalid/tampered eval artifact {eval_json}: {reason}", file=sys.stderr)
+    sys.exit(2)
+PY
+}
+
 write_run_manifest() {
   local run_dir="$1"
   local algo_cfg="$2"
   local seed="$3"
   local ckpt_path="$4"
-  "${PYTHON_BIN}" - "${run_dir}" "${ENV_HARD}" "${algo_cfg}" "${seed}" "${TOTAL_TIMESTEPS}" "${ROLLOUT_STEPS}" "${EVAL_EPISODES}" "${ckpt_path}" <<'PY'
+  "${PYTHON_BIN}" - "${run_dir}" "${ENV_HARD}" "${algo_cfg}" "${seed}" "${TOTAL_TIMESTEPS}" "${ROLLOUT_STEPS}" "${EVAL_EPISODES}" "${DEVICE}" "${ckpt_path}" <<'PY'
 import json
 import sys
 from pathlib import Path
-from marl_decision.algos import AlgoConfig
-from marl_decision.provenance import MANIFEST_FILENAME, build_experiment_manifest
-from marl_decision.utils.config import load_config
+from marl_decision.provenance import (
+    MANIFEST_FILENAME,
+    build_experiment_manifest,
+    resolve_train_experiment_configs,
+)
 
-run_dir, env_path, algo_path, seed_s, total_s, rollout_s, eval_ep_s, ckpt_path = sys.argv[1:9]
-env_cfg = load_config(env_path)
-algo_raw = load_config(algo_path)
-algo_raw["total_timesteps"] = int(total_s)
-algo_raw["rollout_steps"] = int(rollout_s)
-algo_raw["eval_episodes"] = int(eval_ep_s)
-algo_cfg = AlgoConfig.from_dict(algo_raw)
+run_dir, env_path, algo_path, seed_s, total_s, rollout_s, eval_ep_s, device_s, ckpt_path = sys.argv[1:10]
+env_cfg, algo_cfg, _ = resolve_train_experiment_configs(
+    env_path,
+    algo_path,
+    total_timesteps=int(total_s),
+    rollout_steps=int(rollout_s),
+    eval_episodes=int(eval_ep_s),
+    device=device_s,
+)
 manifest = build_experiment_manifest(
     config_obj={"env": env_cfg, "algo": algo_cfg.to_dict()},
     training_seed=int(seed_s),
@@ -197,7 +226,11 @@ run_one() {
   echo "----------------------------------------------------------------------"
 
   if [[ -f "${hard_json}" && -f "${ood_json}" ]]; then
-    echo "[SKIP DONE] Found verified Hard and OOD eval JSONs in ${run_dir}."
+    if [[ "${DRY_RUN}" != "1" ]]; then
+      verify_eval_file "${hard_json}" "${best_ckpt}" 2000 "${seed}"
+      verify_eval_file "${ood_json}" "${best_ckpt}" 0 "${seed}"
+    fi
+    echo "[SKIP DONE] Verified Hard and OOD eval JSONs + checkpoint SHA-256 in ${run_dir}."
     return 0
   fi
 
@@ -205,9 +238,12 @@ run_one() {
     write_run_manifest "${run_dir}" "${algo_cfg}" "${seed}" ""
   fi
 
-  # 1) Training (skip if Hard eval JSON already exists; auto-resume if latest.pt exists)
+  # 1) Training (skip if Hard eval JSON already exists and passes verification; auto-resume if latest.pt exists)
   if [[ -f "${hard_json}" ]]; then
-    echo "[SKIP TRAIN] Found ${hard_json}; training already finished."
+    if [[ "${DRY_RUN}" != "1" ]]; then
+      verify_eval_file "${hard_json}" "${best_ckpt}" 2000 "${seed}"
+    fi
+    echo "[SKIP TRAIN] Verified ${hard_json}; training already finished."
   else
     local extra_args=()
     if [[ -n "${train_split}" ]]; then
@@ -243,12 +279,16 @@ run_one() {
 
   # 2) Held-out Hard evaluation (utbm_hard_v2, seed=2000, 100 ep)
   if [[ -f "${hard_json}" ]]; then
-    echo "[SKIP HARD EVAL] Found ${hard_json}."
+    if [[ "${DRY_RUN}" != "1" ]]; then
+      verify_eval_file "${hard_json}" "${best_ckpt}" 2000 "${seed}"
+    fi
+    echo "[SKIP HARD EVAL] Verified ${hard_json}."
   else
     run_cmd "${PYTHON_BIN}" -u scripts/run_baseline.py \
       --env-config "${ENV_HARD}" \
       --policy checkpoint \
       --checkpoint "${best_ckpt}" \
+      --training-seed "${seed}" \
       --episodes "${EVAL_EPISODES}" \
       --seed 2000 \
       --split confirm \
@@ -260,12 +300,16 @@ run_one() {
 
   # 3) Zero-shot OOD evaluation (utbm_trimmed_v2, seed=0, 100 ep)
   if [[ -f "${ood_json}" ]]; then
-    echo "[SKIP OOD EVAL] Found ${ood_json}."
+    if [[ "${DRY_RUN}" != "1" ]]; then
+      verify_eval_file "${ood_json}" "${best_ckpt}" 0 "${seed}"
+    fi
+    echo "[SKIP OOD EVAL] Verified ${ood_json}."
   else
     run_cmd "${PYTHON_BIN}" -u scripts/run_baseline.py \
       --env-config "${ENV_OOD}" \
       --policy checkpoint \
       --checkpoint "${best_ckpt}" \
+      --training-seed "${seed}" \
       --episodes "${EVAL_EPISODES}" \
       --seed 0 \
       --split confirm \
@@ -322,6 +366,8 @@ run_cmd "${PYTHON_BIN}" scripts/exp1208_tables.py \
   --runs-dir "${OUT_ROOT}" \
   --baselines-dir "${BASELINES_DIR}" \
   --out-dir "${OUT_ROOT}/tables" \
+  --expected-seeds "${SEEDS}" \
+  --expected-episodes "${EVAL_EPISODES}" \
   --format markdown
 
 echo ""

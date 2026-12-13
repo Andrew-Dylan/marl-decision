@@ -130,6 +130,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional path to save per-episode and aggregated metrics as JSON.",
     )
     parser.add_argument(
+        "--training-seed",
+        type=int,
+        default=None,
+        help="Optional training seed provenance tag recorded in output JSON manifest.",
+    )
+    parser.add_argument(
         "--export-xai-json",
         type=str,
         default=None,
@@ -291,6 +297,38 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
         100.0 * float(r.get("admissible_action_changed_rate", 0.0))
         for r in episode_records
     ]
+    active_decision_count_total = int(
+        sum(int(r.get("active_decision_count", 0)) for r in episode_records)
+    )
+    nominal_blocked_count_total = int(
+        sum(int(r.get("nominal_blocked_count", 0)) for r in episode_records)
+    )
+    decision_changed_count_total = int(
+        sum(int(r.get("decision_changed_count", 0)) for r in episode_records)
+    )
+    admissible_changed_count_total = int(
+        sum(int(r.get("admissible_changed_count", 0)) for r in episode_records)
+    )
+    pooled_nom_blocked_pct = (
+        100.0 * float(nominal_blocked_count_total) / float(active_decision_count_total)
+        if active_decision_count_total > 0
+        else 0.0
+    )
+    pooled_det_changed_pct = (
+        100.0 * float(decision_changed_count_total) / float(active_decision_count_total)
+        if active_decision_count_total > 0
+        else 0.0
+    )
+    pooled_adm_changed_pct = (
+        100.0 * float(admissible_changed_count_total) / float(active_decision_count_total)
+        if active_decision_count_total > 0
+        else 0.0
+    )
+    pooled_adm_among_changed_pct = (
+        100.0 * float(admissible_changed_count_total) / float(decision_changed_count_total)
+        if decision_changed_count_total > 0
+        else 0.0
+    )
     non_timeout_records = [r for r in episode_records if not r.get("av_timeout", False)]
     non_timeout_av_pass = [
         100.0 * float(r["av_passing_rate"]) for r in non_timeout_records
@@ -385,6 +423,14 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
         "nominal_action_blocked_rate_pct": _stats(nominal_blocked_rate),
         "deterministic_action_changed_rate_pct": _stats(det_changed_rate),
         "admissible_action_changed_rate_pct": _stats(admissible_changed_rate),
+        "active_decision_count": active_decision_count_total,
+        "nominal_blocked_count": nominal_blocked_count_total,
+        "decision_changed_count": decision_changed_count_total,
+        "admissible_changed_count": admissible_changed_count_total,
+        "pooled_nominal_action_blocked_rate_pct": pooled_nom_blocked_pct,
+        "pooled_deterministic_action_changed_rate_pct": pooled_det_changed_pct,
+        "pooled_admissible_action_changed_rate_pct": pooled_adm_changed_pct,
+        "pooled_admissible_among_changed_pct": pooled_adm_among_changed_pct,
         "av_passing_rate_pct": _stats(av_passing_rate),
         "av_passing_rate_non_timeout_pct": _stats(non_timeout_av_pass),
         "cyclist_passing_rate_pct": _stats(cyclist_passing_rate),
@@ -678,6 +724,10 @@ def _eval_worker_run_chunk(
             record["admissible_action_changed_rate"] = float(
                 sh_stats.get("admissible_action_changed_rate", 0.0)
             )
+            record["active_decision_count"] = int(sh_stats.get("active_decision_count", 0))
+            record["nominal_blocked_count"] = int(sh_stats.get("nominal_blocked_count", 0))
+            record["decision_changed_count"] = int(sh_stats.get("decision_changed_count", 0))
+            record["admissible_changed_count"] = int(sh_stats.get("admissible_changed_count", 0))
             record["visible_shield_rate"] = float(sh_stats.get("visible_shield_rate", 0.0))
             record["belief_shield_rate"] = float(sh_stats.get("belief_shield_rate", 0.0))
             result_queue.put(("record", record))
@@ -1072,6 +1122,10 @@ def evaluate_baseline(
             record["admissible_action_changed_rate"] = float(
                 sh_stats.get("admissible_action_changed_rate", 0.0)
             )
+            record["active_decision_count"] = int(sh_stats.get("active_decision_count", 0))
+            record["nominal_blocked_count"] = int(sh_stats.get("nominal_blocked_count", 0))
+            record["decision_changed_count"] = int(sh_stats.get("decision_changed_count", 0))
+            record["admissible_changed_count"] = int(sh_stats.get("admissible_changed_count", 0))
             record["visible_shield_rate"] = float(sh_stats.get("visible_shield_rate", 0.0))
             record["belief_shield_rate"] = float(sh_stats.get("belief_shield_rate", 0.0))
             episode_records.append(record)
@@ -1469,6 +1523,22 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.output_json:
         out_path = Path(args.output_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        inferred_train_seed = args.training_seed
+        if inferred_train_seed is None and args.checkpoint:
+            ckpt_dir = Path(args.checkpoint).parent
+            for meta_fn, meta_key in (
+                ("run_manifest.json", "training_seed"),
+                ("resolved_config.json", "seed"),
+            ):
+                meta_p = ckpt_dir / meta_fn
+                if meta_p.is_file():
+                    try:
+                        meta_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+                        if meta_obj.get(meta_key) is not None:
+                            inferred_train_seed = int(meta_obj[meta_key])
+                            break
+                    except Exception:
+                        pass
         manifest = build_experiment_manifest(
             config_obj={
                 "env": env_cfg,
@@ -1478,6 +1548,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "shield_motor_vehicle_gating": sh_motor_override,
                 "use_shield_override": args.use_shield_override,
             },
+            training_seed=inferred_train_seed,
             evaluation_seed=args.seed,
             num_episodes=args.episodes,
             checkpoint_path=args.checkpoint,
@@ -1487,6 +1558,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "env_config": str(cfg_path),
             "policy": args.policy,
             "checkpoint": args.checkpoint,
+            "training_seed": inferred_train_seed,
             "backend": args.backend or env_cfg.get("sim", {}).get("backend", "traci"),
             "episodes": args.episodes,
             "seed": args.seed,

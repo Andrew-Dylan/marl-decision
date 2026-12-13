@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import hashlib
 import json
+import math
 from pathlib import Path
 import subprocess
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from marl_decision.protocol import GateStatus, check_stage3_gates
+from marl_decision.utils.config import load_config
+
+if TYPE_CHECKING:
+    from marl_decision.algos.config import AlgoConfig
 
 METRICS_VERSION: int = 2
 MANIFEST_FILENAME: str = "run_manifest.json"
@@ -154,6 +161,267 @@ def check_manifest_compatibility(
             return (
                 False,
                 f"training_seed mismatch: existing={old_seed!r} vs current={int(expected_training_seed)}",
+            )
+
+    return True, "ok"
+
+
+def resolve_train_experiment_configs(
+    env_config_path: str | Path,
+    algo_config_path: str | Path,
+    *,
+    total_timesteps: int | None = None,
+    rollout_steps: int | None = None,
+    eval_interval: int | None = None,
+    eval_episodes: int | None = None,
+    freeze_actor_updates: int | None = None,
+    device: str | None = None,
+) -> tuple[dict[str, Any], AlgoConfig, str]:
+    """Single source of truth for resolving train CLI config overrides and ``config_hash``."""
+    from marl_decision.algos.config import AlgoConfig
+
+    env_cfg = load_config(env_config_path)
+    algo_raw = load_config(algo_config_path)
+    if total_timesteps is not None:
+        algo_raw["total_timesteps"] = int(total_timesteps)
+    if rollout_steps is not None:
+        algo_raw["rollout_steps"] = int(rollout_steps)
+    if eval_interval is not None:
+        algo_raw["eval_interval_updates"] = int(eval_interval)
+    if eval_episodes is not None:
+        algo_raw["eval_episodes"] = int(eval_episodes)
+    if freeze_actor_updates is not None:
+        algo_raw["freeze_actor_updates"] = int(freeze_actor_updates)
+    if device is not None:
+        algo_raw["device"] = str(device)
+
+    algo_cfg = AlgoConfig.from_dict(algo_raw)
+    cfg_hash = compute_config_hash({"env": env_cfg, "algo": algo_cfg.to_dict()})
+    return env_cfg, algo_cfg, cfg_hash
+
+
+def _is_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and (not isinstance(val, bool)) and val >= 0
+
+
+def validate_eval_payload_integrity(
+    payload: Any,
+    *,
+    expected_episodes: int | None = None,
+    expected_eval_seed: int | None = None,
+    require_episode_records: bool = True,
+) -> tuple[bool, list[str]]:
+    """Strictly validate evaluation JSON structure, 8-gate schema, episode records, and pair totals."""
+    errors: list[str] = []
+    if not isinstance(payload, Mapping):
+        return False, ["eval payload is not a JSON object"]
+    summary = payload.get("summary")
+    if not isinstance(summary, Mapping):
+        return False, ["eval payload missing valid 'summary' mapping"]
+
+    declared_eps = payload.get("episodes")
+    if declared_eps is not None:
+        if not _is_nonneg_int(declared_eps) or int(declared_eps) <= 0:
+            errors.append(f"invalid top-level episodes={declared_eps!r}")
+        elif expected_episodes is not None and int(declared_eps) != int(expected_episodes):
+            errors.append(
+                f"episodes mismatch: payload={int(declared_eps)} vs expected={int(expected_episodes)}"
+            )
+    elif expected_episodes is not None:
+        errors.append(f"missing top-level 'episodes' (expected {int(expected_episodes)})")
+
+    if expected_eval_seed is not None:
+        got_eval_seed = payload.get("seed")
+        if not isinstance(got_eval_seed, int) or isinstance(got_eval_seed, bool):
+            errors.append(f"missing or invalid top-level eval seed={got_eval_seed!r}")
+        elif int(got_eval_seed) != int(expected_eval_seed):
+            errors.append(
+                f"eval seed mismatch: payload={int(got_eval_seed)} vs expected={int(expected_eval_seed)}"
+            )
+
+    eff_eps = (
+        int(expected_episodes)
+        if expected_episodes is not None
+        else (int(declared_eps) if _is_nonneg_int(declared_eps) and int(declared_eps) > 0 else None)
+    )
+    gate = check_stage3_gates(summary, expected_episodes=eff_eps)
+    if gate.status is GateStatus.INVALID_DATA:
+        errors.extend(gate.invalid_reasons)
+        return False, errors
+
+    n_eps = int(gate.metrics["n_eps"])
+    eps = payload.get("episode_records")
+    if eps is None or (isinstance(eps, Sequence) and len(eps) == 0):
+        if require_episode_records:
+            errors.append("missing or empty 'episode_records'")
+            return False, errors
+        return (len(errors) == 0), errors
+
+    if not isinstance(eps, list):
+        errors.append("'episode_records' is not a list")
+        return False, errors
+
+    if len(eps) != n_eps:
+        errors.append(f"episode_records length ({len(eps)}) != summary episode count ({n_eps})")
+
+    pair_keys = (
+        "av_av",
+        "av_hdv",
+        "av_cyclist",
+        "hdv_hdv",
+        "hdv_cyclist",
+        "cyclist_cyclist",
+        "other",
+    )
+    required_ep_pair_keys = ("av_av", "av_hdv", "av_cyclist")
+    summed_pairs: dict[str, int] = {k: 0 for k in pair_keys}
+    ep_seeds: set[int] = set()
+    ep_indices: list[int] = []
+    pass_rates: list[float] = []
+    cyc_coll_flags: list[float] = []
+    has_all_cyc_flags = True
+
+    for idx, rec in enumerate(eps):
+        if not isinstance(rec, Mapping):
+            errors.append(f"episode_records[{idx}] is not a mapping")
+            continue
+        ep_no = rec.get("episode")
+        if _is_nonneg_int(ep_no) and int(ep_no) > 0:
+            ep_indices.append(int(ep_no))
+        else:
+            errors.append(f"episode_records[{idx}] invalid 'episode'={ep_no!r}")
+
+        ep_seed = rec.get("seed")
+        if isinstance(ep_seed, int) and not isinstance(ep_seed, bool):
+            ep_seeds.add(int(ep_seed))
+        else:
+            errors.append(f"episode_records[{idx}] invalid 'seed'={ep_seed!r}")
+
+        cpc = rec.get("collision_pair_counts")
+        if not isinstance(cpc, Mapping) or any(k not in cpc for k in required_ep_pair_keys):
+            errors.append(
+                f"episode_records[{idx}] missing or incomplete 'collision_pair_counts'"
+            )
+        else:
+            for pk, pv in cpc.items():
+                if not _is_nonneg_int(pv):
+                    errors.append(
+                        f"episode_records[{idx}].collision_pair_counts[{pk!r}]={pv!r} invalid"
+                    )
+                elif pk in summed_pairs:
+                    summed_pairs[pk] += int(pv)
+
+        for req_f in ("av_passing_rate", "mean_av_return", "av_cyclist_max_drac"):
+            rv = rec.get(req_f)
+            if rv is None or isinstance(rv, bool):
+                errors.append(f"episode_records[{idx}] missing '{req_f}'")
+            else:
+                try:
+                    fv = float(rv)
+                    if not math.isfinite(fv):
+                        errors.append(f"episode_records[{idx}] non-finite '{req_f}'={fv!r}")
+                    elif req_f == "av_passing_rate":
+                        pass_rates.append(fv)
+                except (TypeError, ValueError):
+                    errors.append(f"episode_records[{idx}] non-numeric '{req_f}'={rv!r}")
+
+        if "cyclist_collision_occurred" in rec and isinstance(rec["cyclist_collision_occurred"], bool):
+            cyc_coll_flags.append(100.0 if rec["cyclist_collision_occurred"] else 0.0)
+        else:
+            has_all_cyc_flags = False
+
+    if len(ep_seeds) != len(eps):
+        errors.append(
+            f"duplicate episode seeds inside episode_records: {len(ep_seeds)} unique out of {len(eps)}"
+        )
+    if len(ep_indices) == len(eps) and sorted(ep_indices) != list(range(1, len(eps) + 1)):
+        errors.append("episode_records 'episode' indices do not form 1..N")
+
+    if not errors:
+        cpt = summary["collision_pair_totals"]
+        for pk in pair_keys:
+            if pk in cpt and int(cpt[pk]) != summed_pairs[pk]:
+                errors.append(
+                    f"collision_pair_totals[{pk!r}] mismatch: summary={int(cpt[pk])} vs "
+                    f"sum(episode_records)={summed_pairs[pk]}"
+                )
+        if pass_rates:
+            mean_pass_ep = 100.0 * float(sum(pass_rates)) / float(len(pass_rates))
+            sum_pass = float(summary["av_passing_rate_pct"]["mean"])
+            if abs(mean_pass_ep - sum_pass) > 1e-2:
+                errors.append(
+                    f"av_passing_rate_pct mismatch: summary={sum_pass:.4f} vs episodes={mean_pass_ep:.4f}"
+                )
+        if has_all_cyc_flags and cyc_coll_flags:
+            mean_cyc_ep = float(sum(cyc_coll_flags)) / float(len(cyc_coll_flags))
+            sum_cyc = float(summary["cyclist_collision_rate_pct"]["mean"])
+            if abs(mean_cyc_ep - sum_cyc) > 1e-2:
+                errors.append(
+                    f"cyclist_collision_rate_pct mismatch: summary={sum_cyc:.4f} vs episodes={mean_cyc_ep:.4f}"
+                )
+
+    return (len(errors) == 0), errors
+
+
+def validate_eval_json_artifact(
+    eval_json_path: str | Path,
+    *,
+    expected_checkpoint_path: str | Path | None = None,
+    expected_git_commit: str | None = None,
+    expected_eval_seed: int | None = None,
+    expected_episodes: int | None = None,
+    expected_training_seed: int | None = None,
+    allow_stale_reuse: bool = False,
+) -> tuple[bool, str]:
+    """Validate an on-disk evaluation JSON artifact before skipping re-evaluation."""
+    p = Path(eval_json_path)
+    if not p.is_file():
+        return False, f"missing eval file '{p}'"
+    try:
+        payload = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"corrupt JSON in '{p}': {exc}"
+
+    ok_data, errs = validate_eval_payload_integrity(
+        payload,
+        expected_episodes=expected_episodes,
+        expected_eval_seed=expected_eval_seed,
+        require_episode_records=True,
+    )
+    if not ok_data:
+        return False, f"invalid eval payload in '{p}': " + "; ".join(errs)
+
+    if allow_stale_reuse:
+        return True, "override_allow_stale_reuse"
+
+    prov = payload.get("provenance")
+    if not isinstance(prov, Mapping):
+        return False, f"missing 'provenance' block in '{p}'"
+
+    if expected_git_commit is not None:
+        got_git = str(prov.get("git_commit") or "")
+        if got_git != str(expected_git_commit):
+            return (
+                False,
+                f"eval git_commit mismatch in '{p}': '{got_git}' != '{expected_git_commit}'",
+            )
+
+    if expected_training_seed is not None and prov.get("training_seed") is not None:
+        if int(prov["training_seed"]) != int(expected_training_seed):
+            return (
+                False,
+                f"eval training_seed mismatch in '{p}': {prov['training_seed']} != {int(expected_training_seed)}",
+            )
+
+    if expected_checkpoint_path is not None:
+        ckpt_sha = compute_file_sha256(expected_checkpoint_path)
+        if ckpt_sha is None:
+            return False, f"missing expected checkpoint '{expected_checkpoint_path}'"
+        got_sha = prov.get("checkpoint_sha256")
+        if not got_sha or str(got_sha) != ckpt_sha:
+            return (
+                False,
+                f"checkpoint_sha256 mismatch in '{p}': eval='{str(got_sha)[:12]}' vs ckpt='{ckpt_sha[:12]}'",
             )
 
     return True, "ok"

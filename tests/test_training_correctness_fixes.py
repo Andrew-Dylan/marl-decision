@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 import math
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
+from typing import Any
 import unittest
+from unittest import mock
 
 import numpy as np
 import torch
@@ -23,15 +29,27 @@ from marl_decision.provenance import (
     MANIFEST_FILENAME,
     build_experiment_manifest,
     compute_config_hash,
+    get_git_provenance,
+    resolve_train_experiment_configs,
+    validate_eval_json_artifact,
     validate_run_dir_reuse,
 )
-from scripts.exp1208_tables import aggregate_paths, extract_row
+from scripts.exp1208_tables import (
+    aggregate_paths,
+    build_specs,
+    extract_row,
+    render_latex,
+    render_markdown,
+)
 from scripts.run_baseline import aggregate_metrics
 from scripts.train import (
     check_eval_hard_constraints,
     compute_eval_selection_key,
     compute_eval_selection_score,
+    train as run_train_cli,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _valid_eval_summary() -> dict[str, object]:
@@ -47,6 +65,82 @@ def _valid_eval_summary() -> dict[str, object]:
         "av_cyclist_max_drac_mps2": {"mean": 3.1, "p50": 2.4, "p95": 6.8, "count": 100},
         "shield_intervention_rate_pct": {"mean": 5.0, "count": 100},
         "collision_pair_totals": {"av_av": 1, "av_hdv": 0, "av_cyclist": 0, "hdv_hdv": 2},
+    }
+
+
+def _make_full_eval_payload(
+    *,
+    train_seed: int | None = 1000,
+    eval_seed: int = 2000,
+    episodes: int = 100,
+    ret_offset: float = 0.0,
+    av_cyc_crash_eps: int = 0,
+    ckpt_sha: str | None = None,
+) -> dict[str, Any]:
+    records: list[dict[str, Any]] = []
+    for idx in range(episodes):
+        has_cyc = idx < av_cyc_crash_eps
+        has_av_av = idx == 0 and not has_cyc
+        records.append(
+            {
+                "episode": idx + 1,
+                "seed": eval_seed + idx,
+                "av_spawned": 4,
+                "av_spawn_rate": 1.0,
+                "collision_occurred": bool(has_cyc or has_av_av),
+                "cyclist_collision_occurred": bool(has_cyc),
+                "total_collisions": 1 if (has_cyc or has_av_av) else 0,
+                "cyclist_collisions": 1 if has_cyc else 0,
+                "min_ttc": 2.2 if has_cyc else 4.5,
+                "ttc_risk_rate": 0.05,
+                "av_cyclist_min_ttc": 2.2 if has_cyc else 4.8,
+                "av_cyclist_ttc_risk_rate": 0.04,
+                "av_cyclist_max_drac": 9.5 if has_cyc else 3.1,
+                "max_drac": 9.5 if has_cyc else 4.0,
+                "av_passing_rate": 0.95,
+                "cyclist_passing_rate": 0.98,
+                "av_mean_speed": 6.2,
+                "cyclist_mean_speed": 3.8,
+                "av_mean_stop_time": 1.5,
+                "av_in_junction_stop_time": 2.0,
+                "av_stopline_stop_time": 0.8,
+                "av_mean_abs_jerk": 1.2,
+                "av_timeout": False,
+                "cyclist_drain_censored": False,
+                "gridlock": False,
+                "mean_inference_ms": 0.4,
+                "max_connector_queue": 1,
+                "mean_av_return": 18.0 + ret_offset + 0.001 * idx,
+                "shield_intervention_rate": 0.05,
+                "collision_pair_counts": {
+                    "av_av": 1 if has_av_av else 0,
+                    "av_hdv": 0,
+                    "av_cyclist": 1 if has_cyc else 0,
+                    "hdv_hdv": 0,
+                    "hdv_cyclist": 0,
+                    "cyclist_cyclist": 0,
+                    "other": 0,
+                },
+            }
+        )
+    summary = aggregate_metrics(records)
+    git_info = get_git_provenance(REPO_ROOT)
+    sha = ckpt_sha or f"sha256_seed_{train_seed}_{eval_seed}_{ret_offset}"
+    return {
+        "episodes": episodes,
+        "seed": eval_seed,
+        "training_seed": train_seed,
+        "provenance": {
+            "git_commit": git_info["git_commit"],
+            "config_hash": f"cfg_{train_seed}",
+            "checkpoint_sha256": sha,
+            "training_seed": train_seed,
+            "evaluation_seed": eval_seed,
+            "num_episodes": episodes,
+            "metrics_version": 2,
+        },
+        "summary": summary,
+        "episode_records": records,
     }
 
 
@@ -494,12 +588,15 @@ class TestTrainingCorrectnessFixes(unittest.TestCase):
             p0 = root / "ours_s1000" / "eval.json"
             p1 = root / "ours_s1001" / "eval.json"
             p2 = root / "ours_s1002" / "eval.json"
-            for p in (p0, p1, p2):
+            for idx, (seed_i, p) in enumerate(((1000, p0), (1001, p1), (1002, p2))):
                 p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(
-                    json.dumps({"episodes": 100, "summary": _valid_eval_summary(), "episode_records": []}),
-                    encoding="utf-8",
+                payload = _make_full_eval_payload(
+                    train_seed=seed_i,
+                    eval_seed=2000,
+                    episodes=100,
+                    ret_offset=float(idx),
                 )
+                p.write_text(json.dumps(payload), encoding="utf-8")
 
             agg_ok = aggregate_paths([p0, p1, p2], expected_seeds={1000, 1001, 1002})
             self.assertIsNotNone(agg_ok)
@@ -511,17 +608,21 @@ class TestTrainingCorrectnessFixes(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Duplicate seed"):
                 aggregate_paths([p0, p0])
 
-            # Missing expected seed rejected
+            # Missing expected seed rejected (even with default expected_seeds=None!)
             with self.assertRaisesRegex(ValueError, "Seed set mismatch"):
                 aggregate_paths([p0, p1], expected_seeds={1000, 1001, 1002})
+            with self.assertRaisesRegex(ValueError, "Incomplete or non-standard RL training seed set"):
+                aggregate_paths([p0, p1])
 
             # NaN in one seed's optional metric rejected instead of silently dropping
-            bad_s = _valid_eval_summary()
-            bad_s["av_mean_abs_jerk_mps3"] = {"mean": float("nan"), "count": 100}
-            p2.write_text(
-                json.dumps({"episodes": 100, "summary": bad_s, "episode_records": []}),
-                encoding="utf-8",
+            bad_payload = _make_full_eval_payload(
+                train_seed=1002,
+                eval_seed=2000,
+                episodes=100,
+                ret_offset=5.0,
             )
+            bad_payload["summary"]["av_mean_abs_jerk_mps3"] = {"mean": float("nan"), "count": 100}
+            p2.write_text(json.dumps(bad_payload), encoding="utf-8")
             with self.assertRaises(ValueError):
                 aggregate_paths([p0, p1, p2])
 
@@ -819,43 +920,334 @@ class TestTrainingCorrectnessFixes(unittest.TestCase):
         self.assertEqual(stats_fast["nominal_action_blocked_rate"], 0.0)
         self.assertEqual(stats_fast["deterministic_action_changed_rate"], 1.0)
         self.assertEqual(stats_fast["admissible_action_changed_rate"], 1.0)
+        self.assertEqual(stats_fast["active_decision_count"], 1)
+        self.assertEqual(stats_fast["nominal_blocked_count"], 0)
+        self.assertEqual(stats_fast["decision_changed_count"], 1)
+        self.assertEqual(stats_fast["admissible_changed_count"], 1)
 
-        # Verify aggregate_metrics propagates all new fields cleanly
-        agg = aggregate_metrics(
-            [
-                {
-                    "av_spawned": 1,
-                    "av_spawn_rate": 1.0,
-                    "collision_occurred": False,
-                    "cyclist_collision_occurred": False,
-                    "total_collisions": 0,
-                    "cyclist_collisions": 0,
-                    "min_ttc": float("inf"),
-                    "ttc_risk_rate": 0.0,
-                    "av_cyclist_min_ttc": float("inf"),
-                    "av_cyclist_ttc_risk_rate": 0.0,
-                    "av_passing_rate": 1.0,
-                    "cyclist_passing_rate": 1.0,
-                    "av_mean_speed": 5.0,
-                    "cyclist_mean_speed": 3.0,
-                    "av_mean_stop_time": 0.0,
-                    "av_timeout": False,
-                    "cyclist_drain_censored": False,
-                    "gridlock": False,
-                    "mean_inference_ms": 0.5,
-                    "max_connector_queue": 0,
-                    "mean_av_return": 10.0,
-                    "shield_intervention_rate": 0.0,
-                    "nominal_action_blocked_rate": 0.0,
-                    "deterministic_action_changed_rate": 1.0,
-                    "admissible_action_changed_rate": 1.0,
-                    "collision_pair_counts": {"av_av": 0, "av_hdv": 0, "av_cyclist": 0},
-                }
-            ]
+        # Verify aggregate_metrics propagates raw counts and exact pooled A/D vs A/N ratios
+        base_ep = {
+            "av_spawned": 1,
+            "av_spawn_rate": 1.0,
+            "collision_occurred": False,
+            "cyclist_collision_occurred": False,
+            "total_collisions": 0,
+            "cyclist_collisions": 0,
+            "min_ttc": float("inf"),
+            "ttc_risk_rate": 0.0,
+            "av_cyclist_min_ttc": float("inf"),
+            "av_cyclist_ttc_risk_rate": 0.0,
+            "av_passing_rate": 1.0,
+            "cyclist_passing_rate": 1.0,
+            "av_mean_speed": 5.0,
+            "cyclist_mean_speed": 3.0,
+            "av_mean_stop_time": 0.0,
+            "av_timeout": False,
+            "cyclist_drain_censored": False,
+            "gridlock": False,
+            "mean_inference_ms": 0.5,
+            "max_connector_queue": 0,
+            "mean_av_return": 10.0,
+            "collision_pair_counts": {"av_av": 0, "av_hdv": 0, "av_cyclist": 0},
+        }
+        ep1 = dict(
+            base_ep,
+            shield_intervention_rate=0.0,
+            nominal_action_blocked_rate=0.0,
+            deterministic_action_changed_rate=0.5,
+            admissible_action_changed_rate=0.5,
+            active_decision_count=10,
+            nominal_blocked_count=0,
+            decision_changed_count=5,
+            admissible_changed_count=5,
         )
-        self.assertAlmostEqual(agg["nominal_action_blocked_rate_pct"]["mean"], 0.0)
-        self.assertAlmostEqual(agg["deterministic_action_changed_rate_pct"]["mean"], 100.0)
-        self.assertAlmostEqual(agg["admissible_action_changed_rate_pct"]["mean"], 100.0)
+        ep2 = dict(
+            base_ep,
+            shield_intervention_rate=0.5,
+            nominal_action_blocked_rate=0.5,
+            deterministic_action_changed_rate=0.5,
+            admissible_action_changed_rate=0.0,
+            active_decision_count=30,
+            nominal_blocked_count=15,
+            decision_changed_count=15,
+            admissible_changed_count=0,
+        )
+        agg = aggregate_metrics([ep1, ep2])
+        # Total N=40, B=15, D=20, A=5 -> pooled A/N = 12.5%, pooled A/D = 25.0%
+        self.assertEqual(agg["active_decision_count"], 40)
+        self.assertEqual(agg["nominal_blocked_count"], 15)
+        self.assertEqual(agg["decision_changed_count"], 20)
+        self.assertEqual(agg["admissible_changed_count"], 5)
+        self.assertAlmostEqual(agg["pooled_admissible_action_changed_rate_pct"], 12.5)
+        self.assertAlmostEqual(agg["pooled_admissible_among_changed_pct"], 25.0)
+
+    # ------------------------------------------------------------------
+    # Review Round 2 Adversarial End-to-End Regression Tests
+    # ------------------------------------------------------------------
+    def test_nan_injection_aborts_before_corrupting_policy_parameters(self) -> None:
+        for use_rec in (True, False):
+            with self.subTest(use_recurrent=use_rec):
+                cfg = AlgoConfig(
+                    algo="mappo",
+                    use_recurrent=use_rec,
+                    use_entity_attn=use_rec,
+                    use_belief=True,
+                    use_shield=True,
+                    use_lagrangian=False,
+                    rollout_steps=16,
+                    seq_len=8,
+                    burn_in=2,
+                    num_minibatches=2,
+                    update_epochs=2,
+                    ratio_check_tol=1e-5,
+                )
+                trainer = MAPPOTrainer(
+                    obs_dim=92,
+                    state_dim=32,
+                    num_actions=7,
+                    agent_ids=["av_0", "av_1"],
+                    algo_cfg=cfg,
+                    seed=17,
+                )
+                env = _LongEpisodeSingleEnv(ep_len=30)
+                buf = trainer.collect_rollout(env)
+                before_params = {
+                    k: v.detach().clone() for k, v in trainer.policy.named_parameters()
+                }
+
+                # 1) Inject NaN into a single valid sample's old_logprobs
+                buf_nan_lp = copy.deepcopy(buf)
+                buf_nan_lp.logprobs[0, 0] = float("nan")
+                with self.assertRaises(FloatingPointError):
+                    trainer.update(buf_nan_lp)
+                for k, p in trainer.policy.named_parameters():
+                    self.assertTrue(bool(torch.isfinite(p).all().item()), f"NaN polluted {k}")
+                    self.assertTrue(torch.equal(p, before_params[k]), f"Param {k} mutated")
+
+                # 2) Inject NaN into returns -> caught before optimizer.step()
+                buf_nan_ret = copy.deepcopy(buf)
+                buf_nan_ret.returns[0, 0] = float("nan")
+                with self.assertRaises(FloatingPointError):
+                    trainer.update(buf_nan_ret)
+                for k, p in trainer.policy.named_parameters():
+                    self.assertTrue(bool(torch.isfinite(p).all().item()), f"NaN polluted {k}")
+                    self.assertTrue(torch.equal(p, before_params[k]), f"Param {k} mutated")
+
+                # 3) Dynamic NaN gradient during backward() -> caught before optimizer.step()
+                target_param = next(iter(trainer.policy.actor_head.parameters()))
+                handle = target_param.register_hook(
+                    lambda g: torch.full_like(g, float("nan"))
+                )
+                try:
+                    with self.assertRaises(FloatingPointError):
+                        trainer.update(copy.deepcopy(buf))
+                finally:
+                    handle.remove()
+                for k, p in trainer.policy.named_parameters():
+                    self.assertTrue(bool(torch.isfinite(p).all().item()), f"NaN polluted {k}")
+                    self.assertTrue(torch.equal(p, before_params[k]), f"Param {k} mutated")
+
+    def test_train_end_to_end_invalid_eval_never_writes_best_model_or_keyerrors(self) -> None:
+        nan_summary = _valid_eval_summary()
+        nan_summary["cyclist_collision_rate_pct"] = {"mean": float("nan"), "count": 2}
+        nan_summary["av_passing_rate_pct"] = {"mean": 95.0, "count": 2}
+
+        missing_key_summary = _valid_eval_summary()
+        missing_key_summary.pop("cyclist_collision_rate_pct")
+        missing_key_summary.pop("max_drac_mps2", None)
+        missing_key_summary["av_passing_rate_pct"] = {"mean": 95.0, "count": 2}
+
+        for case_name, bad_sum in (("nan_cycc", nan_summary), ("missing_cycc", missing_key_summary)):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as td:
+                run_dir = Path(td) / case_name
+                with (
+                    mock.patch(
+                        "scripts.train.evaluate_baseline",
+                        return_value=([], copy.deepcopy(bad_sum)),
+                    ),
+                    mock.patch("sys.stdout", new_callable=io.StringIO),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "INVALID_DATA"):
+                        run_train_cli(
+                            [
+                                "--env-config",
+                                str(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml"),
+                                "--algo-config",
+                                str(REPO_ROOT / "configs" / "algo" / "mappo.yaml"),
+                                "--backend",
+                                "libsumo",
+                                "--rollout-steps",
+                                "8",
+                                "--total-timesteps",
+                                "8",
+                                "--eval-interval",
+                                "1",
+                                "--eval-episodes",
+                                "2",
+                                "--threads",
+                                "1",
+                                "--no-progress",
+                                "--log-lines",
+                                "--run-dir",
+                                str(run_dir),
+                            ]
+                        )
+                self.assertTrue((run_dir / "latest.pt").exists())
+                self.assertFalse(
+                    (run_dir / "best_model.pt").exists(),
+                    f"best_model.pt must NOT exist when all evaluations are INVALID_DATA ({case_name})",
+                )
+
+    def test_exp1208_tables_adversarial_duplicate_copy_and_missing_episode_pair_counts(self) -> None:
+        # Test A: Same 2-episode (or 100-episode) evaluation copied into 3 distinct seed dirs
+        with tempfile.TemporaryDirectory() as td:
+            runs_dir = Path(td) / "runs"
+            base_dir = Path(td) / "baselines"
+            two_ep = _make_full_eval_payload(train_seed=None, eval_seed=2000, episodes=2)
+            for s in (1000, 1001, 1002):
+                d = runs_dir / f"ours_s{s}"
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "eval_hard_s2000_100ep.json").write_text(
+                    json.dumps(two_ep), encoding="utf-8"
+                )
+            specs_2ep = build_specs(runs_dir, base_dir)
+            with self.assertRaises(ValueError):
+                render_markdown(specs_2ep)
+            with self.assertRaises(ValueError):
+                render_latex(specs_2ep)
+
+            # Even with 100 episodes and stripped provenance, copying identical eval across seeds fails
+            hundred_ep = _make_full_eval_payload(train_seed=None, eval_seed=2000, episodes=100)
+            hundred_ep.pop("provenance", None)
+            hundred_ep.pop("training_seed", None)
+            for s in (1000, 1001, 1002):
+                d = runs_dir / f"ours_s{s}"
+                (d / "eval_hard_s2000_100ep.json").write_text(
+                    json.dumps(hundred_ep), encoding="utf-8"
+                )
+            specs_dup = build_specs(runs_dir, base_dir)
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                render_markdown(specs_dup)
+
+        # Test B: 36 episodes with AV-cyclist collisions in summary, but collision_pair_counts deleted from records
+        payload_b = _make_full_eval_payload(
+            train_seed=1000,
+            eval_seed=2000,
+            episodes=100,
+            av_cyc_crash_eps=36,
+        )
+        self.assertGreater(payload_b["summary"]["collision_pair_totals"]["av_cyclist"], 0)
+        for rec in payload_b["episode_records"]:
+            rec.pop("collision_pair_counts", None)
+        with self.assertRaisesRegex(ValueError, "collision_pair_counts"):
+            extract_row(payload_b, expected_episodes=100, expected_eval_seed=2000)
+
+    def test_runner_cuda_config_hash_parity_and_tampered_eval_rejection(self) -> None:
+        # 1) CPU vs CUDA config_hash parity through unified resolve_train_experiment_configs
+        env_p = REPO_ROOT / "configs" / "env" / "utbm_hard_v2.yaml"
+        algo_p = REPO_ROOT / "configs" / "algo" / "mappo_belief_shield_v2.yaml"
+        _, cfg_cpu, hash_cpu = resolve_train_experiment_configs(
+            env_p,
+            algo_p,
+            total_timesteps=204800,
+            rollout_steps=2048,
+            eval_episodes=100,
+            device="cpu",
+        )
+        _, cfg_cuda, hash_cuda = resolve_train_experiment_configs(
+            env_p,
+            algo_p,
+            total_timesteps=204800,
+            rollout_steps=2048,
+            eval_episodes=100,
+            device="cuda",
+        )
+        self.assertEqual(cfg_cpu.device, "cpu")
+        self.assertEqual(cfg_cuda.device, "cuda")
+        self.assertNotEqual(hash_cpu, hash_cuda)
+
+        # 2) Valid manifest + swapped best_model.pt + corrupt/empty eval JSONs MUST NOT [SKIP DONE]!
+        with tempfile.TemporaryDirectory() as td:
+            out_root = Path(td) / "exp_tampered"
+            run_dir = out_root / "ours_s1000"
+            run_dir.mkdir(parents=True)
+            best_pt = run_dir / "best_model.pt"
+            best_pt.write_bytes(b"original-weights")
+
+            env_cfg, algo_cfg, _ = resolve_train_experiment_configs(
+                env_p,
+                algo_p,
+                total_timesteps=204800,
+                rollout_steps=2048,
+                eval_episodes=100,
+                device="cuda",
+            )
+            manifest = build_experiment_manifest(
+                config_obj={"env": env_cfg, "algo": algo_cfg.to_dict()},
+                training_seed=1000,
+                evaluation_seed=2000,
+                num_episodes=100,
+                checkpoint_path=best_pt,
+                repo_root=REPO_ROOT,
+            )
+            (run_dir / MANIFEST_FILENAME).write_text(json.dumps(manifest), encoding="utf-8")
+
+            # CUDA manifest check passes before tampering
+            git_info = get_git_provenance(REPO_ROOT)
+            ok_cuda, reason_cuda = validate_run_dir_reuse(
+                run_dir,
+                expected_git_commit=git_info["git_commit"],
+                expected_config_hash=hash_cuda,
+                expected_training_seed=1000,
+            )
+            self.assertTrue(ok_cuda, reason_cuda)
+
+            # Tamper: replace weights, write broken JSON + empty dict JSON
+            best_pt.write_bytes(b"swapped-weights")
+            hard_j = run_dir / "eval_hard_s2000_100ep.json"
+            ood_j = run_dir / "eval_trimmed_s0_100ep.json"
+            hard_j.write_text('{"corrupt": ', encoding="utf-8")
+            ood_j.write_text("{}", encoding="utf-8")
+
+            ok_h, _ = validate_eval_json_artifact(
+                hard_j,
+                expected_checkpoint_path=best_pt,
+                expected_git_commit=git_info["git_commit"],
+                expected_eval_seed=2000,
+                expected_episodes=100,
+            )
+            ok_o, _ = validate_eval_json_artifact(
+                ood_j,
+                expected_checkpoint_path=best_pt,
+                expected_git_commit=git_info["git_commit"],
+                expected_eval_seed=0,
+                expected_episodes=100,
+            )
+            self.assertFalse(ok_h)
+            self.assertFalse(ok_o)
+
+            # End-to-end shell runner invocation with DEVICE=cuda must fail closed (not [SKIP DONE])
+            env_vars = dict(os.environ)
+            env_vars.update(
+                {
+                    "OUT_ROOT": str(out_root),
+                    "DEVICE": "cuda",
+                    "SEEDS": "1000",
+                    "USE_CAFFEINATE": "0",
+                    "PYTHON_BIN": sys.executable,
+                }
+            )
+            proc = subprocess.run(
+                ["bash", str(REPO_ROOT / "scripts" / "run_exp1208_3seed_local.sh")],
+                cwd=str(REPO_ROOT),
+                env=env_vars,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("[SKIP DONE]", proc.stdout)
+            self.assertIn("[ERROR]", proc.stderr)
 
 
 if __name__ == "__main__":

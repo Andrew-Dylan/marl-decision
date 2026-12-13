@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import math
 from pathlib import Path
 from typing import Any
 
@@ -52,11 +53,12 @@ def _summarize_ratio_deviations(
     clip_eps: float,
     outlier_tol: float = 1e-2,
 ) -> dict[str, float]:
-    """Summarize pre-update importance-ratio deviations from 1.0."""
+    """Summarize pre-update importance-ratio deviations from 1.0 (fail-closed on NaN/Inf)."""
     arr = np.asarray(ratios, dtype=np.float64).reshape(-1)
     if arr.size == 0:
         return {
             "valid_decisions": 0.0,
+            "non_finite_count": 0.0,
             "init_ratio_max_dev": 0.0,
             "init_ratio_mean_dev": 0.0,
             "init_ratio_p99_dev": 0.0,
@@ -65,9 +67,27 @@ def _summarize_ratio_deviations(
             "max_ratio": 1.0,
             "outside_clip_count": 0.0,
         }
+    finite_mask = np.isfinite(arr)
+    non_finite = int(np.sum(~finite_mask))
+    if non_finite > 0:
+        safe_dev = np.abs(np.where(finite_mask, arr, 1.0) - 1.0)
+        outlier_mask = (~finite_mask) | (safe_dev > float(outlier_tol))
+        clip_mask = (~finite_mask) | (safe_dev > float(clip_eps))
+        return {
+            "valid_decisions": float(arr.size),
+            "non_finite_count": float(non_finite),
+            "init_ratio_max_dev": float("inf"),
+            "init_ratio_mean_dev": float("inf"),
+            "init_ratio_p99_dev": float("inf"),
+            "init_ratio_outlier_fraction": float(np.mean(outlier_mask)),
+            "min_ratio": float("nan"),
+            "max_ratio": float("nan"),
+            "outside_clip_count": float(np.sum(clip_mask)),
+        }
     dev = np.abs(arr - 1.0)
     return {
         "valid_decisions": float(arr.size),
+        "non_finite_count": 0.0,
         "init_ratio_max_dev": float(np.max(dev)),
         "init_ratio_mean_dev": float(np.mean(dev)),
         "init_ratio_p99_dev": float(np.quantile(dev, 0.99)),
@@ -76,6 +96,19 @@ def _summarize_ratio_deviations(
         "max_ratio": float(np.max(arr)),
         "outside_clip_count": float(np.sum(dev > float(clip_eps))),
     }
+
+
+def _assert_finite_policy_grads(
+    policy: nn.Module,
+    optimizer: torch.optim.Optimizer,
+) -> None:
+    """Verify all non-None policy gradients are finite before ``optimizer.step()``."""
+    for name, p in policy.named_parameters():
+        if p.grad is not None and not bool(torch.isfinite(p.grad).all().item()):
+            optimizer.zero_grad(set_to_none=True)
+            raise FloatingPointError(
+                f"Non-finite gradient detected in parameter '{name}' before optimizer.step()."
+            )
 
 
 def _validate_ckpt_schema(ckpt_schema: str, algo_cfg: AlgoConfig) -> str:
@@ -243,8 +276,8 @@ class CheckpointPolicy:
         self._ep_vis_shield_triggers = 0
         self._ep_bel_shield_triggers = 0
 
-    def get_episode_shield_stats(self) -> dict[str, float]:
-        """Return per-episode shield intervention and deterministic decision-change rates."""
+    def get_episode_shield_stats(self) -> dict[str, float | int]:
+        """Return per-episode shield intervention rates and exact raw decision counts."""
         denom = float(max(self._ep_active_decisions, 1))
         has_dec = self._ep_active_decisions > 0
         nominal_blocked = (
@@ -265,6 +298,10 @@ class CheckpointPolicy:
             "belief_shield_rate": (
                 float(self._ep_bel_shield_triggers) / denom if has_dec else 0.0
             ),
+            "active_decision_count": int(self._ep_active_decisions),
+            "nominal_blocked_count": int(self._ep_shield_interventions),
+            "decision_changed_count": int(self._ep_det_action_changed),
+            "admissible_changed_count": int(self._ep_admissible_action_changed),
         }
 
     def _step_internal(
@@ -1474,7 +1511,10 @@ class MAPPOTrainer:
                     )
                     new_logp = Categorical(logits=logits_seq).log_prob(mb["actions"])
                     ratio = torch.exp(new_logp - mb["old_logprobs"])
-                    valid_ratios = ratio[mb["valid_mask"]].detach().cpu().numpy()
+                    valid_r_t = ratio[mb["valid_mask"]]
+                    if not bool(torch.isfinite(valid_r_t).all().item()):
+                        raise FloatingPointError("Non-finite PPO ratio in rollout consistency audit.")
+                    valid_ratios = valid_r_t.detach().cpu().numpy()
                     if valid_ratios.size > 0:
                         ratios_all.append(valid_ratios)
             else:
@@ -1490,7 +1530,10 @@ class MAPPOTrainer:
                         return_aux=True,
                     )
                     new_logp = Categorical(logits=logits).log_prob(mb.actions)
-                    ratio = torch.exp(new_logp - mb.old_logprobs).detach().cpu().numpy()
+                    ratio_t = torch.exp(new_logp - mb.old_logprobs)
+                    if not bool(torch.isfinite(ratio_t).all().item()):
+                        raise FloatingPointError("Non-finite PPO ratio in rollout consistency audit.")
+                    ratio = ratio_t.detach().cpu().numpy()
                     if ratio.size > 0:
                         ratios_all.append(ratio)
         finally:
@@ -1556,6 +1599,10 @@ class MAPPOTrainer:
                 "nominal_action_blocked_rate": 0.0,
                 "deterministic_action_changed_rate": 0.0,
                 "admissible_action_changed_rate": 0.0,
+                "active_decision_count": 0,
+                "nominal_blocked_count": 0,
+                "decision_changed_count": 0,
+                "admissible_changed_count": 0,
                 "raw_act_dist": [0.0] * self.num_actions,
                 "raw_act_accel_frac": 0.0,
                 "raw_act_brake_frac": 0.0,
@@ -1574,6 +1621,33 @@ class MAPPOTrainer:
         pg_losses, vf_losses, cvf_losses, bel_losses, shd_imit_losses, entropies, kls, clip_fracs, g_norms = (
             [], [], [], [], [], [], [], [], []
         )
+        # Fail-fast pre-flight finiteness check across the entire active rollout buffer before any optimizer step.
+        active_rows = np.any(active_mask, axis=1)
+        buf_checks: list[tuple[str, np.ndarray]] = [
+            ("obs", buf.obs[:t_len][active_mask]),
+            ("global_states", buf.global_states[:t_len][active_rows]),
+            ("logprobs", buf.logprobs[:t_len][active_mask]),
+            ("rewards", buf.rewards[:t_len][active_mask]),
+            ("costs", buf.costs[:t_len][active_mask]),
+            ("returns", buf.returns[:t_len][active_mask]),
+            ("advantages", buf.advantages[:t_len][active_mask]),
+            ("reward_values", buf.reward_values[:t_len][active_mask]),
+        ]
+        if self.config.use_belief:
+            buf_checks.append(("belief_targets", buf.belief_targets[:t_len][active_mask]))
+        if self.config.use_lagrangian:
+            buf_checks.extend(
+                [
+                    ("cost_returns", buf.cost_returns[:t_len][active_mask]),
+                    ("cost_advantages", buf.cost_advantages[:t_len][active_mask]),
+                    ("cost_values", buf.cost_values[:t_len][active_mask]),
+                ]
+            )
+        for field_name, arr_chk in buf_checks:
+            if not bool(np.isfinite(arr_chk).all()):
+                raise FloatingPointError(
+                    f"Non-finite values detected in rollout buffer field '{field_name}' before PPO update."
+                )
         epochs_ran = 0
         actor_frozen = int(self.update_count) < max(0, int(self.config.freeze_actor_updates))
         first_mb_ratio_stats: dict[str, float] | None = None
@@ -1598,6 +1672,17 @@ class MAPPOTrainer:
                         return_belief=True,
                         return_raw_logits=True,
                     )
+                    valid_bool = mb["valid_mask"]
+                    if not (
+                        bool(torch.isfinite(mb["obs"][valid_bool]).all().item())
+                        and bool(torch.isfinite(mb["old_logprobs"][valid_bool]).all().item())
+                        and bool(torch.isfinite(mb["advantages"][valid_bool]).all().item())
+                        and bool(torch.isfinite(mb["returns"][valid_bool]).all().item())
+                    ):
+                        raise FloatingPointError("Non-finite rollout tensor in recurrent PPO minibatch.")
+                    if not bool(torch.isfinite(logits_seq[valid_bool]).all().item()):
+                        raise FloatingPointError("Non-finite actor logits in recurrent PPO minibatch.")
+
                     dist = Categorical(logits=logits_seq)
                     new_logp = dist.log_prob(mb["actions"])
                     entropy = dist.entropy()
@@ -1611,20 +1696,22 @@ class MAPPOTrainer:
                     )
                     new_val = self.policy.forward_value(obs_flat, gs_flat).reshape(bsz, slen)
 
-                    valid = mb["valid_mask"].float()
+                    valid = valid_bool.float()
                     denom = valid.sum().clamp_min(1.0)
 
                     logratio = new_logp - mb["old_logprobs"]
                     ratio = torch.exp(logratio)
+                    if not bool(torch.isfinite(ratio[valid_bool]).all().item()):
+                        raise FloatingPointError("Non-finite PPO ratio in recurrent minibatch.")
                     if first_mb_ratio_stats is None:
                         with torch.no_grad():
                             first_mb_ratio_stats = _summarize_ratio_deviations(
-                                ratio[mb["valid_mask"]].detach().cpu().numpy(),
+                                ratio[valid_bool].detach().cpu().numpy(),
                                 clip_eps=self.config.clip_eps,
                             )
-                        if (
-                            self.config.ratio_check_tol is not None
-                            and first_mb_ratio_stats["init_ratio_max_dev"]
+                        if self.config.ratio_check_tol is not None and (
+                            (not math.isfinite(first_mb_ratio_stats["init_ratio_max_dev"]))
+                            or first_mb_ratio_stats["init_ratio_max_dev"]
                             > float(self.config.ratio_check_tol)
                         ):
                             raise RuntimeError(
@@ -1697,11 +1784,14 @@ class MAPPOTrainer:
                         loss = loss + self.config.value_coef * cvf_loss
                         cvf_losses.append(float(cvf_loss.item()))
 
+                    if not bool(torch.isfinite(loss).all().item()):
+                        raise FloatingPointError("Non-finite PPO loss in recurrent minibatch.")
                     self.optimizer.zero_grad()
                     loss.backward()
                     if actor_frozen:
                         for p in self._actor_params:
                             p.grad = None
+                    _assert_finite_policy_grads(self.policy, self.optimizer)
                     gn_actor = (
                         0.0
                         if actor_frozen
@@ -1752,12 +1842,21 @@ class MAPPOTrainer:
                     self.rng,
                     device=self.device,
                 ):
+                    if not (
+                        bool(torch.isfinite(mb.obs).all().item())
+                        and bool(torch.isfinite(mb.old_logprobs).all().item())
+                        and bool(torch.isfinite(mb.advantages).all().item())
+                        and bool(torch.isfinite(mb.returns).all().item())
+                    ):
+                        raise FloatingPointError("Non-finite rollout tensor in flat PPO minibatch.")
                     logits, _, _, _, aux = self.policy.forward_actor_step(
                         mb.obs,
                         env_mask=mb.env_masks if mb.env_masks is not None else mb.eff_masks,
                         shield_mask=mb.eff_masks,
                         return_aux=True,
                     )
+                    if not bool(torch.isfinite(logits).all().item()):
+                        raise FloatingPointError("Non-finite actor logits in flat PPO minibatch.")
                     dist = Categorical(logits=logits)
                     new_logp = dist.log_prob(mb.actions)
                     entropy = dist.entropy().mean()
@@ -1766,15 +1865,17 @@ class MAPPOTrainer:
 
                     logratio = new_logp - mb.old_logprobs
                     ratio = torch.exp(logratio)
+                    if not bool(torch.isfinite(ratio).all().item()):
+                        raise FloatingPointError("Non-finite PPO ratio in flat minibatch.")
                     if first_mb_ratio_stats is None:
                         with torch.no_grad():
                             first_mb_ratio_stats = _summarize_ratio_deviations(
                                 ratio.detach().cpu().numpy(),
                                 clip_eps=self.config.clip_eps,
                             )
-                        if (
-                            self.config.ratio_check_tol is not None
-                            and first_mb_ratio_stats["init_ratio_max_dev"]
+                        if self.config.ratio_check_tol is not None and (
+                            (not math.isfinite(first_mb_ratio_stats["init_ratio_max_dev"]))
+                            or first_mb_ratio_stats["init_ratio_max_dev"]
                             > float(self.config.ratio_check_tol)
                         ):
                             raise RuntimeError(
@@ -1843,11 +1944,14 @@ class MAPPOTrainer:
                         loss = loss + self.config.value_coef * cvf_loss
                         cvf_losses.append(float(cvf_loss.item()))
 
+                    if not bool(torch.isfinite(loss).all().item()):
+                        raise FloatingPointError("Non-finite PPO loss in flat minibatch.")
                     self.optimizer.zero_grad()
                     loss.backward()
                     if actor_frozen:
                         for p in self._actor_params:
                             p.grad = None
+                    _assert_finite_policy_grads(self.policy, self.optimizer)
                     gn_actor = (
                         0.0
                         if actor_frozen
@@ -1979,6 +2083,10 @@ class MAPPOTrainer:
             "admissible_action_changed_rate": float(
                 np.mean(buf.admissible_action_changed[:t_len][active_mask])
             ),
+            "active_decision_count": int(active_count),
+            "nominal_blocked_count": int(np.sum(buf.shield_intervened[:t_len][active_mask])),
+            "decision_changed_count": int(np.sum(buf.det_action_changed[:t_len][active_mask])),
+            "admissible_changed_count": int(np.sum(buf.admissible_action_changed[:t_len][active_mask])),
             "raw_act_dist": raw_act_dist,
             "raw_act_accel_frac": raw_act_accel_frac,
             "raw_act_brake_frac": raw_act_brake_frac,

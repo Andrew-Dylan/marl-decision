@@ -23,6 +23,18 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from marl_decision.protocol import GateStatus, Stage3GateReport, check_stage3_gates
+from marl_decision.provenance import (
+    MANIFEST_FILENAME,
+    compute_config_hash,
+    compute_file_sha256,
+    validate_eval_payload_integrity,
+)
+
+BASELINE_LABELS: frozenset[str] = frozenset({"Oracle-IDM", "Occluded-IDM"})
+VALID_DEFAULT_SEED_SETS: tuple[frozenset[str], ...] = (
+    frozenset({"1000", "1001", "1002"}),
+    frozenset({"0", "1", "2"}),
+)
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -63,43 +75,92 @@ def _optional_finite(summary: dict[str, Any], key: str, field: str = "mean") -> 
     return fval
 
 
-def _infer_seed_id(path: Path, payload: dict[str, Any]) -> str | None:
+def _infer_seed_and_ckpt_meta(path: Path, payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Infer and cross-check training seed & checkpoint SHA-256 from directory, payload, and manifest."""
+    m = re.search(r"_s(\d+)$", path.parent.name)
+    dir_seed = m.group(1) if m else None
+
+    internal_seed: str | None = None
     for key in ("training_seed", "train_seed"):
         if payload.get(key) is not None:
-            return str(payload[key])
+            internal_seed = str(payload[key])
+            break
     prov = payload.get("provenance")
-    if isinstance(prov, dict) and prov.get("training_seed") is not None:
-        return str(prov["training_seed"])
-    m = re.search(r"_s(\d+)$", path.parent.name)
-    if m:
-        return m.group(1)
-    return None
+    if internal_seed is None and isinstance(prov, dict) and prov.get("training_seed") is not None:
+        internal_seed = str(prov["training_seed"])
+
+    manifest_seed: str | None = None
+    manifest_ckpt_sha: str | None = None
+    manifest_p = path.parent / MANIFEST_FILENAME
+    if manifest_p.is_file():
+        try:
+            man = json.loads(manifest_p.read_text(encoding="utf-8"))
+            if man.get("training_seed") is not None:
+                manifest_seed = str(man["training_seed"])
+            if man.get("checkpoint_sha256"):
+                manifest_ckpt_sha = str(man["checkpoint_sha256"])
+        except Exception:
+            pass
+    if manifest_seed is None:
+        rcfg_p = path.parent / "resolved_config.json"
+        if rcfg_p.is_file():
+            try:
+                rcfg = json.loads(rcfg_p.read_text(encoding="utf-8"))
+                if rcfg.get("seed") is not None:
+                    manifest_seed = str(rcfg["seed"])
+            except Exception:
+                pass
+
+    known_seeds = [s for s in (dir_seed, internal_seed, manifest_seed) if s is not None]
+    if len(set(known_seeds)) > 1:
+        raise ValueError(
+            f"Training seed mismatch for '{path}': dir_seed={dir_seed!r}, "
+            f"payload_seed={internal_seed!r}, manifest_seed={manifest_seed!r}."
+        )
+    seed_id = known_seeds[0] if known_seeds else None
+
+    payload_ckpt_sha = (
+        str(prov["checkpoint_sha256"])
+        if isinstance(prov, dict) and prov.get("checkpoint_sha256")
+        else None
+    )
+    disk_ckpt_sha = compute_file_sha256(path.parent / "best_model.pt")
+    known_shas = [h for h in (payload_ckpt_sha, manifest_ckpt_sha, disk_ckpt_sha) if h is not None]
+    if len(set(known_shas)) > 1:
+        raise ValueError(
+            f"Checkpoint SHA-256 mismatch for '{path}': payload={payload_ckpt_sha!r}, "
+            f"manifest={manifest_ckpt_sha!r}, disk={disk_ckpt_sha!r}."
+        )
+    ckpt_sha = known_shas[0] if known_shas else None
+    return seed_id, ckpt_sha
 
 
 def extract_row(
     payload: dict[str, Any],
     *,
     expected_episodes: int | None = None,
+    expected_eval_seed: int | None = None,
+    require_episode_records: bool = True,
 ) -> dict[str, Any]:
     if not isinstance(payload, dict) or not isinstance(payload.get("summary"), dict):
         raise ValueError("Eval payload is missing a valid 'summary' mapping.")
+
+    ok_payload, errs = validate_eval_payload_integrity(
+        payload,
+        expected_episodes=expected_episodes,
+        expected_eval_seed=expected_eval_seed,
+        require_episode_records=require_episode_records,
+    )
+    if not ok_payload:
+        raise ValueError(
+            "Invalid evaluation payload rejected during paper table extraction: "
+            + "; ".join(errs)
+        )
+
     s = payload["summary"]
     eps = payload.get("episode_records", [])
     declared_eps = payload.get("episodes")
-    eff_expected_eps = expected_episodes
-    if declared_eps is not None:
-        if not isinstance(declared_eps, int) or isinstance(declared_eps, bool) or declared_eps <= 0:
-            raise ValueError(f"Invalid top-level 'episodes'={declared_eps!r} in eval payload.")
-        if expected_episodes is not None and declared_eps != int(expected_episodes):
-            raise ValueError(
-                f"Episode count mismatch: payload declares {declared_eps}, expected {expected_episodes}."
-            )
-        eff_expected_eps = declared_eps
-        if eps and len(eps) != declared_eps:
-            raise ValueError(
-                f"episode_records length ({len(eps)}) != declared episodes ({declared_eps})."
-            )
-
+    eff_expected_eps = expected_episodes if expected_episodes is not None else declared_eps
     gate: Stage3GateReport = check_stage3_gates(s, expected_episodes=eff_expected_eps)
     if gate.status is GateStatus.INVALID_DATA:
         raise ValueError(
@@ -112,20 +173,20 @@ def extract_row(
     av_hdv = int(cpt["av_hdv"])
     av_cyc = int(cpt.get("av_cyclist", 0))
     hc = int(cpt.get("hdv_cyclist", 0))
-    drac20 = sum(1 for e in eps if float(e.get("av_cyclist_max_drac", 0.0) or 0.0) >= 19.999)
+    drac20 = sum(1 for e in eps if float(e["av_cyclist_max_drac"]) >= 19.999)
     av_cyc_ep_pct = (
         100.0
-        * sum(
-            1
-            for e in eps
-            if int(e.get("collision_pair_counts", {}).get("av_cyclist", 0) or 0) > 0
-        )
+        * sum(1 for e in eps if int(e["collision_pair_counts"]["av_cyclist"]) > 0)
         / len(eps)
         if eps
         else _require_finite(s, "cyclist_collision_rate_pct")
     )
     if not math.isfinite(av_cyc_ep_pct):
         raise ValueError(f"Non-finite av_cyc_ep_pct={av_cyc_ep_pct!r}")
+    if eps and av_cyc > 0 and av_cyc_ep_pct <= 0.0:
+        raise ValueError(
+            f"Inconsistent AV-cyclist collision stats: total={av_cyc} > 0 but episode rate={av_cyc_ep_pct}%"
+        )
 
     return {
         "cycc": av_cyc_ep_pct,
@@ -158,7 +219,11 @@ def aggregate_paths(
     paths: list[Path],
     *,
     expected_seeds: set[str] | set[int] | None = None,
-    expected_episodes: int | None = None,
+    expected_episodes: int | None = 100,
+    expected_eval_seed: int | None = None,
+    is_baseline: bool = False,
+    allow_partial_seeds: bool = False,
+    require_episode_records: bool = True,
 ) -> dict[str, Any] | None:
     existing = [p for p in paths if p.exists()]
     if not existing:
@@ -166,23 +231,64 @@ def aggregate_paths(
 
     rows: list[dict[str, Any]] = []
     seen_seeds: list[str] = []
+    seen_payload_hashes: dict[str, Path] = {}
+    seen_ckpt_shas: dict[str, Path] = {}
+
     for p in existing:
         payload = _load_json(p)
-        seed_id = _infer_seed_id(p, payload)
+        seed_id, ckpt_sha = _infer_seed_and_ckpt_meta(p, payload)
+        if not is_baseline and seed_id is None:
+            raise ValueError(f"Could not determine training seed for RL evaluation file '{p}'.")
         if seed_id is not None:
             if seed_id in seen_seeds:
                 raise ValueError(
                     f"Duplicate seed '{seed_id}' detected while aggregating {[str(x) for x in existing]}"
                 )
             seen_seeds.append(seed_id)
-        rows.append(extract_row(payload, expected_episodes=expected_episodes))
 
-    if expected_seeds is not None:
-        exp_set = {str(s) for s in expected_seeds}
-        got_set = set(seen_seeds)
-        if got_set != exp_set:
+        payload_digest = compute_config_hash(
+            {
+                "summary": payload.get("summary"),
+                "episode_records": payload.get("episode_records"),
+            }
+        )
+        if payload_digest in seen_payload_hashes:
             raise ValueError(
-                f"Seed set mismatch: expected {sorted(exp_set)}, got {sorted(got_set)}."
+                f"Duplicate evaluation data detected across distinct seed files: "
+                f"'{p}' is identical to '{seen_payload_hashes[payload_digest]}'."
+            )
+        seen_payload_hashes[payload_digest] = p
+
+        if ckpt_sha is not None:
+            if ckpt_sha in seen_ckpt_shas:
+                raise ValueError(
+                    f"Duplicate checkpoint SHA-256 ({ckpt_sha[:12]}) shared by "
+                    f"'{p}' and '{seen_ckpt_shas[ckpt_sha]}'."
+                )
+            seen_ckpt_shas[ckpt_sha] = p
+
+        rows.append(
+            extract_row(
+                payload,
+                expected_episodes=expected_episodes,
+                expected_eval_seed=expected_eval_seed,
+                require_episode_records=require_episode_records,
+            )
+        )
+
+    if not is_baseline:
+        got_set = frozenset(seen_seeds)
+        if expected_seeds is not None:
+            exp_set = frozenset(str(s) for s in expected_seeds)
+            if got_set != exp_set:
+                raise ValueError(
+                    f"Seed set mismatch: expected {sorted(exp_set)}, got {sorted(got_set)}."
+                )
+        elif not allow_partial_seeds and got_set not in VALID_DEFAULT_SEED_SETS:
+            raise ValueError(
+                f"Incomplete or non-standard RL training seed set {sorted(got_set)} "
+                f"(expected {[sorted(s) for s in VALID_DEFAULT_SEED_SETS]}; "
+                "pass --expected-seeds or --allow-partial-seeds to override)."
             )
 
     if len(rows) == 1:
@@ -331,14 +437,37 @@ def build_specs(
     }
 
 
-def render_markdown(specs: dict[str, list[tuple[str, list[Path]]]]) -> str:
+def _parse_seed_arg(raw: str | None) -> set[str] | None:
+    if raw is None or not raw.strip() or raw.strip().lower() == "auto":
+        return None
+    tokens = [t for t in re.split(r"[\s,]+", raw.strip()) if t]
+    if not tokens:
+        return None
+    return set(tokens)
+
+
+def render_markdown(
+    specs: dict[str, list[tuple[str, list[Path]]]],
+    *,
+    expected_seeds: set[str] | set[int] | None = None,
+    expected_episodes: int = 100,
+    allow_partial_seeds: bool = False,
+) -> str:
     out: list[str] = []
 
     out.append("### Table 1. Main Comparison (`utbm_hard_v2`, `seed=2000`, 100 ep, 1206/Exp1208 Unified)")
     out.append("| Method (n) | CycC (%) ↓ | AVMotor (/100) ↓ | CycDRAC m / p95 ↓ | CycTTC<3s (%) ↓ | PET<1.5s (%) | AVPass (%) ↑ | TO (%) ↓ | InJ / SL (s) ↓ | Mean \\|Jerk\\| ↓ | Shield (%) | Ret ↑ |")
     out.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for label, paths in specs["table1_hard"]:
-        row = aggregate_paths(paths)
+        is_base = label in BASELINE_LABELS
+        row = aggregate_paths(
+            paths,
+            expected_seeds=None if is_base else expected_seeds,
+            expected_episodes=expected_episodes,
+            expected_eval_seed=2000,
+            is_baseline=is_base,
+            allow_partial_seeds=allow_partial_seeds,
+        )
         if row is None:
             out.append(f"| {label} (`n=0`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |")
             continue
@@ -362,7 +491,15 @@ def render_markdown(specs: dict[str, list[tuple[str, list[Path]]]]) -> str:
     out.append("| Variant (n) | CycC (%) ↓ | AVMotor (/100) ↓ | CycDRAC m / p95 ↓ | CycTTC<3s (%) ↓ | AVPass (%) ↑ | TO (%) ↓ | InJ (s) ↓ | Mean \\|Jerk\\| ↓ | Shield (%) | 8-Gate |")
     out.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
     for label, paths in specs["table2_ablation"]:
-        row = aggregate_paths(paths)
+        is_base = label in BASELINE_LABELS
+        row = aggregate_paths(
+            paths,
+            expected_seeds=None if is_base else expected_seeds,
+            expected_episodes=expected_episodes,
+            expected_eval_seed=2000,
+            is_baseline=is_base,
+            allow_partial_seeds=allow_partial_seeds,
+        )
         if row is None:
             out.append(f"| {label} (`n=0`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |")
             continue
@@ -385,7 +522,15 @@ def render_markdown(specs: dict[str, list[tuple[str, list[Path]]]]) -> str:
     out.append("| Method (n) | CycC (%) ↓ | AVMotor (/100) ↓ | CycDRAC m / p95 (`≥20`) ↓ | CycTTC<3s (%) ↓ | AVPass (%) ↑ | CycPass (%) ↑ | TO (%) ↓ | InJ (s) ↓ | GL (%) ↓ | Mean \\|Jerk\\| ↓ | Shield (%) |")
     out.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for label, paths in specs["table3_ood"]:
-        row = aggregate_paths(paths)
+        is_base = label in BASELINE_LABELS
+        row = aggregate_paths(
+            paths,
+            expected_seeds=None if is_base else expected_seeds,
+            expected_episodes=expected_episodes,
+            expected_eval_seed=0,
+            is_baseline=is_base,
+            allow_partial_seeds=allow_partial_seeds,
+        )
         if row is None:
             out.append(f"| {label} (`n=0`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |")
             continue
@@ -407,7 +552,13 @@ def render_markdown(specs: dict[str, list[tuple[str, list[Path]]]]) -> str:
     return "\n".join(out)
 
 
-def render_latex(specs: dict[str, list[tuple[str, list[Path]]]]) -> str:
+def render_latex(
+    specs: dict[str, list[tuple[str, list[Path]]]],
+    *,
+    expected_seeds: set[str] | set[int] | None = None,
+    expected_episodes: int = 100,
+    allow_partial_seeds: bool = False,
+) -> str:
     out: list[str] = ["% Auto-generated by scripts/exp1208_tables.py — do not hand-edit numbers."]
 
     def _emit_table(
@@ -416,6 +567,7 @@ def render_latex(specs: dict[str, list[tuple[str, list[Path]]]]) -> str:
         colspec: str,
         header: str,
         rows_spec: list[tuple[str, list[Path]]],
+        eval_seed: int,
         row_fn,
     ) -> None:
         out.append(r"\begin{table*}[t]")
@@ -428,7 +580,15 @@ def render_latex(specs: dict[str, list[tuple[str, list[Path]]]]) -> str:
         out.append(header + r" \\")
         out.append(r"\midrule")
         for lbl, paths in rows_spec:
-            row = aggregate_paths(paths)
+            is_base = lbl in BASELINE_LABELS
+            row = aggregate_paths(
+                paths,
+                expected_seeds=None if is_base else expected_seeds,
+                expected_episodes=expected_episodes,
+                expected_eval_seed=eval_seed,
+                is_baseline=is_base,
+                allow_partial_seeds=allow_partial_seeds,
+            )
             if row is None:
                 continue
             out.append(row_fn(lbl, row) + r" \\")
@@ -443,6 +603,7 @@ def render_latex(specs: dict[str, list[tuple[str, list[Path]]]]) -> str:
         "lrrrrrrrrr",
         r"Method & CycC (\%) $\downarrow$ & AVM (/100) $\downarrow$ & CycDRAC (m/p95) $\downarrow$ & TTC$<$3s (\%) $\downarrow$ & AVPass (\%) $\uparrow$ & TO (\%) $\downarrow$ & InJ (s) $\downarrow$ & $|$Jerk$|$ $\downarrow$ & Shield (\%)",
         specs["table1_hard"],
+        2000,
         lambda lbl, r: (
             f"{lbl} & {_fmt_tex(r, 'cycc', 2)} & {_fmt_tex(r, 'av_motor', 2 if r['n_seeds'] > 1 else 0)} "
             f"& {_fmt_tex(r, 'drac_mean', 2)} / {_fmt_tex(r, 'drac_p95', 2)} & {_fmt_tex(r, 'ttc3', 2)} "
@@ -457,6 +618,7 @@ def render_latex(specs: dict[str, list[tuple[str, list[Path]]]]) -> str:
         "lrrrrrrrrl",
         r"Variant & CycC (\%) $\downarrow$ & AVM (/100) $\downarrow$ & CycDRAC (m/p95) $\downarrow$ & TTC$<$3s (\%) $\downarrow$ & AVPass (\%) $\uparrow$ & TO (\%) $\downarrow$ & InJ (s) $\downarrow$ & Shield (\%) & 8-Gate",
         specs["table2_ablation"],
+        2000,
         lambda lbl, r: (
             f"{lbl} & {_fmt_tex(r, 'cycc', 2)} & {_fmt_tex(r, 'av_motor', 2 if r['n_seeds'] > 1 else 0)} "
             f"& {_fmt_tex(r, 'drac_mean', 2)} / {_fmt_tex(r, 'drac_p95', 2)} & {_fmt_tex(r, 'ttc3', 2)} "
@@ -471,6 +633,7 @@ def render_latex(specs: dict[str, list[tuple[str, list[Path]]]]) -> str:
         "lrrrrrrrrr",
         r"Method & CycC (\%) $\downarrow$ & AVM (/100) $\downarrow$ & CycDRAC m/p95 $\downarrow$ & TTC$<$3s (\%) $\downarrow$ & AVPass (\%) $\uparrow$ & TO (\%) $\downarrow$ & InJ (s) $\downarrow$ & GL (\%) $\downarrow$ & Shield (\%)",
         specs["table3_ood"],
+        0,
         lambda lbl, r: (
             f"{lbl} & {_fmt_tex(r, 'cycc', 2)} & {_fmt_tex(r, 'av_motor', 2 if r['n_seeds'] > 1 else 0)} "
             f"& {_fmt_tex(r, 'drac_mean', 2)} / {_fmt_tex(r, 'drac_p95', 2)} & {_fmt_tex(r, 'ttc3', 2)} "
@@ -489,19 +652,47 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=None, help="If set, writes exp1208_tables.md and .tex")
     parser.add_argument("--format", choices=("markdown", "latex", "both"), default="both")
     parser.add_argument(
+        "--expected-seeds",
+        type=str,
+        default="auto",
+        help="Expected RL training seeds (comma/space-separated, e.g. '1000 1001 1002' or '0,1,2'; 'auto' requires a complete standard 3-seed set).",
+    )
+    parser.add_argument(
+        "--expected-episodes",
+        type=int,
+        default=100,
+        help="Required episode count per evaluation JSON (default: 100).",
+    )
+    parser.add_argument(
+        "--allow-partial-seeds",
+        action="store_true",
+        help="Allow incomplete/WIP RL seed sets instead of requiring all 3 seeds.",
+    )
+    parser.add_argument(
         "--allow-legacy-fallback",
         action="store_true",
         help="Allow falling back to outputs/runs/local_1206_v2_s1000 when runs-dir has no ours_s*.",
     )
     args = parser.parse_args()
 
+    exp_seeds = _parse_seed_arg(args.expected_seeds)
     specs = build_specs(
         args.runs_dir,
         args.baselines_dir,
         allow_legacy_fallback=bool(args.allow_legacy_fallback),
     )
-    md = render_markdown(specs)
-    tex = render_latex(specs)
+    md = render_markdown(
+        specs,
+        expected_seeds=exp_seeds,
+        expected_episodes=int(args.expected_episodes),
+        allow_partial_seeds=bool(args.allow_partial_seeds),
+    )
+    tex = render_latex(
+        specs,
+        expected_seeds=exp_seeds,
+        expected_episodes=int(args.expected_episodes),
+        allow_partial_seeds=bool(args.allow_partial_seeds),
+    )
 
     if args.out_dir is not None:
         args.out_dir.mkdir(parents=True, exist_ok=True)
