@@ -479,7 +479,7 @@ class TestM3M4BeliefShield(unittest.TestCase):
             np.zeros(1, dtype=np.float32),
             last_cost_bootstrap_values=np.zeros(1, dtype=np.float32),
         )
-        stats = trainer.update(buf)
+        stats = trainer.update(buf, completed_episode_costs=[2.0])
         self.assertAlmostEqual(stats["lr"], 0.005, places=6)
         belief_grp = [pg for pg in trainer.optimizer.param_groups if pg.get("name") == "belief"]
         self.assertEqual(len(belief_grp), 1)

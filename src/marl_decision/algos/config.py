@@ -86,6 +86,7 @@ class AlgoConfig:
     eval_min_steps: int = 0
     save_interval_updates: int = 20
     device: str = "cpu"
+    ratio_check_tol: float | None = None
     schema_version: str = SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -99,6 +100,8 @@ class AlgoConfig:
         self.belief_dim = int(self.belief_dim)
         if self.target_kl is not None:
             self.target_kl = float(self.target_kl)
+        if self.ratio_check_tol is not None:
+            self.ratio_check_tol = float(self.ratio_check_tol)
         self.actor_hidden_dims = tuple(int(h) for h in self.actor_hidden_dims)
         self.critic_hidden_dims = tuple(int(h) for h in self.critic_hidden_dims)
         if not self.actor_hidden_dims or not self.critic_hidden_dims:
@@ -186,6 +189,9 @@ class AlgoConfig:
             eval_min_steps=int(cfg.get("eval_min_steps", 0)),
             save_interval_updates=int(cfg.get("save_interval_updates", 20)),
             device=str(cfg.get("device", "cpu")),
+            ratio_check_tol=(
+                None if cfg.get("ratio_check_tol") is None else float(cfg.get("ratio_check_tol"))
+            ),
             schema_version=str(cfg.get("schema_version", SCHEMA_VERSION)),
         )
 

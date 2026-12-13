@@ -1394,9 +1394,21 @@ class PreSamplingShield:
             "tau1_by_region": dict(self.tau1_by_region),
             "recalib_count": int(self.recalib_count),
             "static_calib": bool(self.static_calib),
+            "calibration_history": [
+                (
+                    np.asarray(probs, dtype=np.float32).copy(),
+                    np.asarray(targs, dtype=np.float32).copy(),
+                )
+                for probs, targs in self._calib_episodes
+            ],
         }
 
-    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+    def load_state_dict(
+        self,
+        state: Mapping[str, Any],
+        *,
+        restore_calibration_history: bool = True,
+    ) -> None:
         if "tau0_by_region" in state and isinstance(state["tau0_by_region"], Mapping):
             for k, v in state["tau0_by_region"].items():
                 if k in self.tau0_by_region:
@@ -1407,3 +1419,13 @@ class PreSamplingShield:
                     self.tau1_by_region[k] = float(v)
         if "recalib_count" in state:
             self.recalib_count = int(state["recalib_count"])
+        if restore_calibration_history and "calibration_history" in state:
+            hist = state["calibration_history"]
+            if isinstance(hist, Sequence):
+                self._calib_episodes.clear()
+                for item in hist:
+                    if isinstance(item, (tuple, list)) and len(item) == 2:
+                        probs = np.asarray(item[0], dtype=np.float32)
+                        targs = np.asarray(item[1], dtype=np.float32)
+                        if probs.ndim == 2 and probs.shape[0] > 0 and probs.shape == targs.shape:
+                            self._calib_episodes.append((probs.copy(), targs.copy()))

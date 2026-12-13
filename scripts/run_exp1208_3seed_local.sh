@@ -34,9 +34,11 @@ else
   PYTHON_BIN="${PYTHON_BIN:-python}"
 fi
 
-OUT_ROOT="${OUT_ROOT:-outputs/runs/exp1208_3seed}"
+EXP_TAG="${EXP_TAG:-exp1213_full_fix}"
+OUT_ROOT="${OUT_ROOT:-outputs/runs/${EXP_TAG}}"
 BASELINES_DIR="${BASELINES_DIR:-outputs/runs/baselines_1206}"
-REUSE_LOCAL_1206="${REUSE_LOCAL_1206:-1}"
+REUSE_LOCAL_1206="${REUSE_LOCAL_1206:-0}"
+ALLOW_STALE_REUSE="${ALLOW_STALE_REUSE:-0}"
 LOCAL_1206_S1000="${LOCAL_1206_S1000:-outputs/runs/local_1206_v2_s1000}"
 
 NUM_ENVS="${NUM_ENVS:-8}"
@@ -99,6 +101,77 @@ maybe_reuse_ours_s1000() {
   fi
 }
 
+check_run_dir_version() {
+  local run_dir="$1"
+  local algo_cfg="$2"
+  local seed="$3"
+  "${PYTHON_BIN}" - "${run_dir}" "${ENV_HARD}" "${algo_cfg}" "${seed}" "${TOTAL_TIMESTEPS}" "${ROLLOUT_STEPS}" "${EVAL_EPISODES}" "${ALLOW_STALE_REUSE}" <<'PY'
+import sys
+from pathlib import Path
+from marl_decision.algos import AlgoConfig
+from marl_decision.provenance import (
+    compute_config_hash,
+    get_git_provenance,
+    validate_run_dir_reuse,
+)
+from marl_decision.utils.config import load_config
+
+run_dir, env_path, algo_path, seed_s, total_s, rollout_s, eval_ep_s, allow_s = sys.argv[1:9]
+env_cfg = load_config(env_path)
+algo_raw = load_config(algo_path)
+algo_raw["total_timesteps"] = int(total_s)
+algo_raw["rollout_steps"] = int(rollout_s)
+algo_raw["eval_episodes"] = int(eval_ep_s)
+algo_cfg = AlgoConfig.from_dict(algo_raw)
+cfg_hash = compute_config_hash({"env": env_cfg, "algo": algo_cfg.to_dict()})
+git_info = get_git_provenance()
+ok, reason = validate_run_dir_reuse(
+    Path(run_dir),
+    expected_git_commit=git_info["git_commit"],
+    expected_config_hash=cfg_hash,
+    expected_training_seed=int(seed_s),
+    allow_stale_reuse=(allow_s == "1"),
+)
+if not ok:
+    print(f"[ERROR] Refusing stale/unversioned reuse in {run_dir}: {reason}", file=sys.stderr)
+    sys.exit(2)
+PY
+}
+
+write_run_manifest() {
+  local run_dir="$1"
+  local algo_cfg="$2"
+  local seed="$3"
+  local ckpt_path="$4"
+  "${PYTHON_BIN}" - "${run_dir}" "${ENV_HARD}" "${algo_cfg}" "${seed}" "${TOTAL_TIMESTEPS}" "${ROLLOUT_STEPS}" "${EVAL_EPISODES}" "${ckpt_path}" <<'PY'
+import json
+import sys
+from pathlib import Path
+from marl_decision.algos import AlgoConfig
+from marl_decision.provenance import MANIFEST_FILENAME, build_experiment_manifest
+from marl_decision.utils.config import load_config
+
+run_dir, env_path, algo_path, seed_s, total_s, rollout_s, eval_ep_s, ckpt_path = sys.argv[1:9]
+env_cfg = load_config(env_path)
+algo_raw = load_config(algo_path)
+algo_raw["total_timesteps"] = int(total_s)
+algo_raw["rollout_steps"] = int(rollout_s)
+algo_raw["eval_episodes"] = int(eval_ep_s)
+algo_cfg = AlgoConfig.from_dict(algo_raw)
+manifest = build_experiment_manifest(
+    config_obj={"env": env_cfg, "algo": algo_cfg.to_dict()},
+    training_seed=int(seed_s),
+    evaluation_seed=2000,
+    num_episodes=int(eval_ep_s),
+    checkpoint_path=ckpt_path if ckpt_path and Path(ckpt_path).is_file() else None,
+    extra={"env_config_path": env_path, "algo_config_path": algo_path},
+)
+out = Path(run_dir) / MANIFEST_FILENAME
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+PY
+}
+
 run_one() {
   local prefix="$1"
   local algo_cfg="$2"
@@ -114,6 +187,7 @@ run_one() {
   train_split="$(split_for_seed "${seed}")"
 
   if [[ "${DRY_RUN}" != "1" ]]; then
+    check_run_dir_version "${run_dir}" "${algo_cfg}" "${seed}"
     mkdir -p "${run_dir}"
   fi
 
@@ -123,8 +197,12 @@ run_one() {
   echo "----------------------------------------------------------------------"
 
   if [[ -f "${hard_json}" && -f "${ood_json}" ]]; then
-    echo "[SKIP DONE] Found both Hard and OOD eval JSONs in ${run_dir}."
+    echo "[SKIP DONE] Found verified Hard and OOD eval JSONs in ${run_dir}."
     return 0
+  fi
+
+  if [[ "${DRY_RUN}" != "1" ]]; then
+    write_run_manifest "${run_dir}" "${algo_cfg}" "${seed}" ""
   fi
 
   # 1) Training (skip if Hard eval JSON already exists; auto-resume if latest.pt exists)
@@ -195,6 +273,10 @@ run_one() {
       --num-workers "${EVAL_WORKERS}" \
       --output-json "${ood_json}" \
       --no-progress
+  fi
+
+  if [[ "${DRY_RUN}" != "1" ]]; then
+    write_run_manifest "${run_dir}" "${algo_cfg}" "${seed}" "${best_ckpt}"
   fi
 
   echo "[DONE] ${run_name} -> ${run_dir}"

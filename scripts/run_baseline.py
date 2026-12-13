@@ -35,6 +35,7 @@ from marl_decision.envs.visibility import (
     compute_polar_hidden_belief_target,
     prepare_occluders,
 )
+from marl_decision.provenance import build_experiment_manifest
 from marl_decision.utils.config import load_config
 from marl_decision.utils.progress import ProgressBar
 
@@ -278,6 +279,18 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
     shield_interv_rate = [
         100.0 * float(r.get("shield_intervention_rate", 0.0)) for r in episode_records
     ]
+    nominal_blocked_rate = [
+        100.0 * float(r.get("nominal_action_blocked_rate", r.get("shield_intervention_rate", 0.0)))
+        for r in episode_records
+    ]
+    det_changed_rate = [
+        100.0 * float(r.get("deterministic_action_changed_rate", 0.0))
+        for r in episode_records
+    ]
+    admissible_changed_rate = [
+        100.0 * float(r.get("admissible_action_changed_rate", 0.0))
+        for r in episode_records
+    ]
     non_timeout_records = [r for r in episode_records if not r.get("av_timeout", False)]
     non_timeout_av_pass = [
         100.0 * float(r["av_passing_rate"]) for r in non_timeout_records
@@ -369,6 +382,9 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
         "av_p95_abs_jerk_mps3": _stats(av_p95_abs_jerk),
         "av_speed_std_mps": _stats(av_speed_std),
         "shield_intervention_rate_pct": _stats(shield_interv_rate),
+        "nominal_action_blocked_rate_pct": _stats(nominal_blocked_rate),
+        "deterministic_action_changed_rate_pct": _stats(det_changed_rate),
+        "admissible_action_changed_rate_pct": _stats(admissible_changed_rate),
         "av_passing_rate_pct": _stats(av_passing_rate),
         "av_passing_rate_non_timeout_pct": _stats(non_timeout_av_pass),
         "cyclist_passing_rate_pct": _stats(cyclist_passing_rate),
@@ -652,6 +668,15 @@ def _eval_worker_run_chunk(
             record["mean_inference_ms"] = mean_infer_ms
             record["shield_intervention_rate"] = float(
                 sh_stats.get("shield_intervention_rate", 0.0)
+            )
+            record["nominal_action_blocked_rate"] = float(
+                sh_stats.get("nominal_action_blocked_rate", record["shield_intervention_rate"])
+            )
+            record["deterministic_action_changed_rate"] = float(
+                sh_stats.get("deterministic_action_changed_rate", 0.0)
+            )
+            record["admissible_action_changed_rate"] = float(
+                sh_stats.get("admissible_action_changed_rate", 0.0)
             )
             record["visible_shield_rate"] = float(sh_stats.get("visible_shield_rate", 0.0))
             record["belief_shield_rate"] = float(sh_stats.get("belief_shield_rate", 0.0))
@@ -1038,6 +1063,15 @@ def evaluate_baseline(
             record["mean_av_return"] = mean_av_ret
             record["mean_inference_ms"] = mean_infer_ms
             record["shield_intervention_rate"] = float(sh_stats.get("shield_intervention_rate", 0.0))
+            record["nominal_action_blocked_rate"] = float(
+                sh_stats.get("nominal_action_blocked_rate", record["shield_intervention_rate"])
+            )
+            record["deterministic_action_changed_rate"] = float(
+                sh_stats.get("deterministic_action_changed_rate", 0.0)
+            )
+            record["admissible_action_changed_rate"] = float(
+                sh_stats.get("admissible_action_changed_rate", 0.0)
+            )
             record["visible_shield_rate"] = float(sh_stats.get("visible_shield_rate", 0.0))
             record["belief_shield_rate"] = float(sh_stats.get("belief_shield_rate", 0.0))
             episode_records.append(record)
@@ -1435,13 +1469,29 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.output_json:
         out_path = Path(args.output_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest = build_experiment_manifest(
+            config_obj={
+                "env": env_cfg,
+                "policy": args.policy,
+                "drain_cyclists": bool(args.drain_cyclists),
+                "stochastic": bool(args.stochastic),
+                "shield_motor_vehicle_gating": sh_motor_override,
+                "use_shield_override": args.use_shield_override,
+            },
+            evaluation_seed=args.seed,
+            num_episodes=args.episodes,
+            checkpoint_path=args.checkpoint,
+            repo_root=REPO_ROOT,
+        )
         payload = {
             "env_config": str(cfg_path),
             "policy": args.policy,
+            "checkpoint": args.checkpoint,
             "backend": args.backend or env_cfg.get("sim", {}).get("backend", "traci"),
             "episodes": args.episodes,
             "seed": args.seed,
             "drain_cyclists": bool(args.drain_cyclists),
+            "provenance": manifest,
             "summary": summary,
             "episode_records": episode_records,
         }

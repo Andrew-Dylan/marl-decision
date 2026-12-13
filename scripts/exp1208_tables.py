@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -20,42 +22,111 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from marl_decision.protocol import Stage3GateReport, check_stage3_gates
+from marl_decision.protocol import GateStatus, Stage3GateReport, check_stage3_gates
 
 
 def _load_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _safe_mean(summary: dict[str, Any], key: str, default: float = float("nan")) -> float:
+def _require_finite(
+    summary: dict[str, Any],
+    key: str,
+    *,
+    field: str = "mean",
+    default_if_optional: float | None = None,
+) -> float:
     val = summary.get(key)
-    if isinstance(val, dict):
-        return float(val.get("mean", default))
-    return float(val) if val is not None else default
+    raw = val.get(field) if isinstance(val, dict) else (val if field == "mean" else None)
+    if raw is None:
+        if default_if_optional is not None:
+            return float(default_if_optional)
+        raise ValueError(f"Missing required metric '{key}.{field}' in eval summary.")
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid boolean value for '{key}.{field}': {raw!r}")
+    fval = float(raw)
+    if not math.isfinite(fval):
+        raise ValueError(f"Non-finite value for '{key}.{field}': {fval!r}")
+    return fval
 
 
-def _safe_stat(summary: dict[str, Any], key: str, stat: str, default: float = float("nan")) -> float:
+def _optional_finite(summary: dict[str, Any], key: str, field: str = "mean") -> float:
     val = summary.get(key)
-    if isinstance(val, dict):
-        return float(val.get(stat, default))
-    return default
+    if not isinstance(val, dict):
+        return float("nan")
+    raw = val.get(field)
+    if raw is None:
+        return float("nan")
+    fval = float(raw)
+    if not math.isfinite(fval):
+        raise ValueError(f"Non-finite value for optional metric '{key}.{field}': {fval!r}")
+    return fval
 
 
-def extract_row(payload: dict[str, Any]) -> dict[str, Any]:
+def _infer_seed_id(path: Path, payload: dict[str, Any]) -> str | None:
+    for key in ("training_seed", "train_seed"):
+        if payload.get(key) is not None:
+            return str(payload[key])
+    prov = payload.get("provenance")
+    if isinstance(prov, dict) and prov.get("training_seed") is not None:
+        return str(prov["training_seed"])
+    m = re.search(r"_s(\d+)$", path.parent.name)
+    if m:
+        return m.group(1)
+    return None
+
+
+def extract_row(
+    payload: dict[str, Any],
+    *,
+    expected_episodes: int | None = None,
+) -> dict[str, Any]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("summary"), dict):
+        raise ValueError("Eval payload is missing a valid 'summary' mapping.")
     s = payload["summary"]
     eps = payload.get("episode_records", [])
-    cpt = s.get("collision_pair_totals", {})
-    av_av = int(cpt.get("av_av", 0) or 0)
-    av_hdv = int(cpt.get("av_hdv", 0) or 0)
-    av_cyc = int(cpt.get("av_cyclist", 0) or 0)
-    hc = int(cpt.get("hdv_cyclist", 0) or 0)
+    declared_eps = payload.get("episodes")
+    eff_expected_eps = expected_episodes
+    if declared_eps is not None:
+        if not isinstance(declared_eps, int) or isinstance(declared_eps, bool) or declared_eps <= 0:
+            raise ValueError(f"Invalid top-level 'episodes'={declared_eps!r} in eval payload.")
+        if expected_episodes is not None and declared_eps != int(expected_episodes):
+            raise ValueError(
+                f"Episode count mismatch: payload declares {declared_eps}, expected {expected_episodes}."
+            )
+        eff_expected_eps = declared_eps
+        if eps and len(eps) != declared_eps:
+            raise ValueError(
+                f"episode_records length ({len(eps)}) != declared episodes ({declared_eps})."
+            )
+
+    gate: Stage3GateReport = check_stage3_gates(s, expected_episodes=eff_expected_eps)
+    if gate.status is GateStatus.INVALID_DATA:
+        raise ValueError(
+            "INVALID_DATA rejected during paper table extraction: "
+            + "; ".join(gate.invalid_reasons)
+        )
+
+    cpt = s["collision_pair_totals"]
+    av_av = int(cpt["av_av"])
+    av_hdv = int(cpt["av_hdv"])
+    av_cyc = int(cpt.get("av_cyclist", 0))
+    hc = int(cpt.get("hdv_cyclist", 0))
     drac20 = sum(1 for e in eps if float(e.get("av_cyclist_max_drac", 0.0) or 0.0) >= 19.999)
     av_cyc_ep_pct = (
-        100.0 * sum(1 for e in eps if int(e.get("collision_pair_counts", {}).get("av_cyclist", 0) or 0) > 0) / len(eps)
+        100.0
+        * sum(
+            1
+            for e in eps
+            if int(e.get("collision_pair_counts", {}).get("av_cyclist", 0) or 0) > 0
+        )
+        / len(eps)
         if eps
-        else _safe_mean(s, "cyclist_collision_rate_pct", 0.0)
+        else _require_finite(s, "cyclist_collision_rate_pct")
     )
-    gate: Stage3GateReport = check_stage3_gates(s)
+    if not math.isfinite(av_cyc_ep_pct):
+        raise ValueError(f"Non-finite av_cyc_ep_pct={av_cyc_ep_pct!r}")
+
     return {
         "cycc": av_cyc_ep_pct,
         "av_cyc_total": av_cyc,
@@ -63,67 +134,110 @@ def extract_row(payload: dict[str, Any]) -> dict[str, Any]:
         "av_motor": float(av_av + av_hdv),
         "av_av": av_av,
         "av_hdv": av_hdv,
-        "drac_mean": _safe_mean(s, "av_cyclist_max_drac_mps2"),
-        "drac_p50": _safe_stat(s, "av_cyclist_max_drac_mps2", "p50"),
-        "drac_p95": _safe_stat(s, "av_cyclist_max_drac_mps2", "p95"),
+        "drac_mean": _require_finite(s, "av_cyclist_max_drac_mps2", field="mean"),
+        "drac_p50": _optional_finite(s, "av_cyclist_max_drac_mps2", field="p50"),
+        "drac_p95": _require_finite(s, "av_cyclist_max_drac_mps2", field="p95"),
         "drac20": float(drac20),
-        "ttc3": _safe_mean(s, "av_cyclist_ttc_risk_rate_pct"),
-        "pet15": _safe_mean(s, "av_cyclist_pet_below_1p5s_ep_pct"),
-        "min_pet": _safe_mean(s, "av_cyclist_min_pet_s"),
-        "av_pass": _safe_mean(s, "av_passing_rate_pct"),
-        "cyc_pass": _safe_mean(s, "cyclist_passing_rate_pct"),
-        "to": _safe_mean(s, "av_timeout_rate_pct"),
-        "inj": _safe_mean(s, "av_in_junction_stop_time_s"),
-        "sl": _safe_mean(s, "av_stopline_stop_time_s"),
-        "jerk": _safe_mean(s, "av_mean_abs_jerk_mps3"),
-        "shield": _safe_mean(s, "shield_intervention_rate_pct", 0.0),
-        "gridlock": _safe_mean(s, "gridlock_rate_pct", 0.0),
-        "ret": _safe_mean(s, "mean_av_return"),
+        "ttc3": _require_finite(s, "av_cyclist_ttc_risk_rate_pct"),
+        "pet15": _optional_finite(s, "av_cyclist_pet_below_1p5s_ep_pct"),
+        "min_pet": _optional_finite(s, "av_cyclist_min_pet_s"),
+        "av_pass": _require_finite(s, "av_passing_rate_pct"),
+        "cyc_pass": _optional_finite(s, "cyclist_passing_rate_pct"),
+        "to": _require_finite(s, "av_timeout_rate_pct"),
+        "inj": _require_finite(s, "av_in_junction_stop_time_s"),
+        "sl": _optional_finite(s, "av_stopline_stop_time_s"),
+        "jerk": _optional_finite(s, "av_mean_abs_jerk_mps3"),
+        "shield": _require_finite(s, "shield_intervention_rate_pct", default_if_optional=0.0),
+        "gridlock": _require_finite(s, "gridlock_rate_pct"),
+        "ret": _require_finite(s, "mean_av_return"),
         "gate": gate,
     }
 
 
-def aggregate_paths(paths: list[Path]) -> dict[str, Any] | None:
+def aggregate_paths(
+    paths: list[Path],
+    *,
+    expected_seeds: set[str] | set[int] | None = None,
+    expected_episodes: int | None = None,
+) -> dict[str, Any] | None:
     existing = [p for p in paths if p.exists()]
     if not existing:
         return None
-    rows = [extract_row(_load_json(p)) for p in existing]
+
+    rows: list[dict[str, Any]] = []
+    seen_seeds: list[str] = []
+    for p in existing:
+        payload = _load_json(p)
+        seed_id = _infer_seed_id(p, payload)
+        if seed_id is not None:
+            if seed_id in seen_seeds:
+                raise ValueError(
+                    f"Duplicate seed '{seed_id}' detected while aggregating {[str(x) for x in existing]}"
+                )
+            seen_seeds.append(seed_id)
+        rows.append(extract_row(payload, expected_episodes=expected_episodes))
+
+    if expected_seeds is not None:
+        exp_set = {str(s) for s in expected_seeds}
+        got_set = set(seen_seeds)
+        if got_set != exp_set:
+            raise ValueError(
+                f"Seed set mismatch: expected {sorted(exp_set)}, got {sorted(got_set)}."
+            )
+
     if len(rows) == 1:
         r = dict(rows[0])
         r["n_seeds"] = 1
         r["gates_passed_seeds"] = 1 if r["gate"].passed else 0
         return r
 
-    keys = (
+    required_keys = (
         "cycc",
         "av_motor",
         "drac_mean",
-        "drac_p50",
         "drac_p95",
         "drac20",
         "ttc3",
-        "pet15",
-        "min_pet",
         "av_pass",
-        "cyc_pass",
         "to",
         "inj",
-        "sl",
-        "jerk",
         "shield",
         "gridlock",
         "ret",
     )
+    optional_keys = (
+        "drac_p50",
+        "pet15",
+        "min_pet",
+        "cyc_pass",
+        "sl",
+        "jerk",
+    )
     agg: dict[str, Any] = {"n_seeds": len(rows), "seeds_rows": rows}
-    for k in keys:
-        vals = [float(x[k]) for x in rows if not np.isnan(float(x[k]))]
-        if vals:
-            arr = np.asarray(vals, dtype=np.float64)
+    for k in required_keys:
+        vals = [float(x[k]) for x in rows]
+        if any(not math.isfinite(v) for v in vals):
+            raise ValueError(
+                f"Non-finite value in required metric '{k}' across seeds (refusing silent NaN drop): {vals}"
+            )
+        arr = np.asarray(vals, dtype=np.float64)
+        agg[k] = float(arr.mean())
+        agg[f"{k}_std"] = float(arr.std(ddof=0))
+    for k in optional_keys:
+        vals = [float(x[k]) for x in rows]
+        finite_vals = [v for v in vals if math.isfinite(v)]
+        if len(finite_vals) == len(vals):
+            arr = np.asarray(finite_vals, dtype=np.float64)
             agg[k] = float(arr.mean())
             agg[f"{k}_std"] = float(arr.std(ddof=0))
-        else:
+        elif len(finite_vals) == 0:
             agg[k] = float("nan")
             agg[f"{k}_std"] = float("nan")
+        else:
+            raise ValueError(
+                f"Partial missing/NaN values in optional metric '{k}' across seeds "
+                f"({len(finite_vals)}/{len(vals)} finite): {vals}"
+            )
     agg["gates_passed_seeds"] = sum(1 for x in rows if x["gate"].passed)
     return agg
 
@@ -172,11 +286,20 @@ def _gate_str(row: dict[str, Any], latex: bool = False) -> str:
     return f"{k}/{n} PASS"
 
 
-def build_specs(runs_dir: Path, baselines_dir: Path) -> dict[str, list[tuple[str, list[Path]]]]:
+def build_specs(
+    runs_dir: Path,
+    baselines_dir: Path,
+    *,
+    allow_legacy_fallback: bool = False,
+) -> dict[str, list[tuple[str, list[Path]]]]:
     hard_fn = "eval_hard_s2000_100ep.json"
     ood_fn = "eval_trimmed_s0_100ep.json"
-    fallback_ours_hard = REPO_ROOT / "outputs/runs/local_1206_v2_s1000" / hard_fn
-    fallback_ours_ood = REPO_ROOT / "outputs/runs/local_1206_v2_s1000" / ood_fn
+    fallback_ours_hard = (
+        REPO_ROOT / "outputs/runs/local_1206_v2_s1000" / hard_fn if allow_legacy_fallback else None
+    )
+    fallback_ours_ood = (
+        REPO_ROOT / "outputs/runs/local_1206_v2_s1000" / ood_fn if allow_legacy_fallback else None
+    )
 
     ours_hard = _discover_seed_jsons(runs_dir, "ours", hard_fn, fallback=fallback_ours_hard)
     ours_ood = _discover_seed_jsons(runs_dir, "ours", ood_fn, fallback=fallback_ours_ood)
@@ -365,9 +488,18 @@ def main() -> None:
     parser.add_argument("--baselines-dir", type=Path, default=REPO_ROOT / "outputs/runs/baselines_1206")
     parser.add_argument("--out-dir", type=Path, default=None, help="If set, writes exp1208_tables.md and .tex")
     parser.add_argument("--format", choices=("markdown", "latex", "both"), default="both")
+    parser.add_argument(
+        "--allow-legacy-fallback",
+        action="store_true",
+        help="Allow falling back to outputs/runs/local_1206_v2_s1000 when runs-dir has no ours_s*.",
+    )
     args = parser.parse_args()
 
-    specs = build_specs(args.runs_dir, args.baselines_dir)
+    specs = build_specs(
+        args.runs_dir,
+        args.baselines_dir,
+        allow_legacy_fallback=bool(args.allow_legacy_fallback),
+    )
     md = render_markdown(specs)
     tex = render_latex(specs)
 
