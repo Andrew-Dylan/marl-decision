@@ -207,11 +207,16 @@ preflight_check_existing_runs() {
         best_ckpt="${run_dir}/best_model.pt"
         hard_json="${run_dir}/eval_hard_s2000_${EVAL_EPISODES}ep.json"
         ood_json="${run_dir}/eval_trimmed_s0_${EVAL_EPISODES}ep.json"
-        [[ -f "${hard_json}" ]] && verify_eval_file "${hard_json}" "${best_ckpt}" 2000 "${s}" "${ENV_HARD}" "checkpoint"
-        [[ -f "${ood_json}" ]] && verify_eval_file "${ood_json}" "${best_ckpt}" 0 "${s}" "${ENV_OOD}" "checkpoint"
+        if [[ -f "${hard_json}" ]]; then
+          verify_eval_file "${hard_json}" "${best_ckpt}" 2000 "${s}" "${ENV_HARD}" "checkpoint"
+        fi
+        if [[ -f "${ood_json}" ]]; then
+          verify_eval_file "${ood_json}" "${best_ckpt}" 0 "${s}" "${ENV_OOD}" "checkpoint"
+        fi
       fi
     done
   done
+  return 0
 }
 
 ensure_idm_baselines() {

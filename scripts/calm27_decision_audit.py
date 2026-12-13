@@ -14,26 +14,67 @@ import csv
 from hashlib import sha256
 import multiprocessing as mp
 from pathlib import Path
+import sys
 import time
 
 import numpy as np
 import torch
 
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (ROOT, ROOT / 'src', ROOT / 'scripts'):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
 from run_baseline import AVCyclistParallelEnv, _build_policy_for_env, load_config
 from marl_decision.algos.belief import compute_batch_belief_targets
 from marl_decision.algos.shield import PreSamplingShield
 
-ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / 'output/mac_audit'
+DEFAULT_RUNS_DIR = ROOT / 'outputs/runs/exp1213_confirm'
+OUT = ROOT / 'output/exp1213_confirm_audit'
+DEFAULT_SEEDS = (0, 1, 2)
 ARMS = [(name, s) for name in ('ours', 'static_calib', 'wo_belief', 'wo_shield')
-        for s in (1000, 1001, 1002)] + [('occluded_idm', -1)]
-VARIANTS = ('no_gate', 'fixed_gate', 'proxy_gate', 'mask_only')
+        for s in DEFAULT_SEEDS] + [('occluded_idm', -1)]
+VARIANTS = ('no_gate', 'fixed_gate', 'proxy_gate', 'mask_only', 'conditional_proj')
+
+
+def apply_conditional_projection_logits(
+    projected: torch.Tensor,
+    raw: torch.Tensor,
+    effective: torch.Tensor,
+    masked: torch.Tensor,
+) -> torch.Tensor:
+    """Preserve nominal argmax q(a) when admissible; apply ordered projection Pi(q) only when blocked.
+
+    Implements:
+        a* = argmax_a q(a)       if argmax_a q(a) in A_allow
+        a* = argmax_a Pi(q)(a)   otherwise
+    """
+    idx = torch.arange(raw.shape[0], device=raw.device)
+    nominal_allowed = effective[idx, raw]
+    if not nominal_allowed.any():
+        return projected
+    simple_masked = masked.masked_fill(~effective, -1e9)
+    return torch.where(nominal_allowed.unsqueeze(-1), simple_masked, projected)
 
 
 def intervene(policy, variant):
     """Keep weights and actor input fixed. Branches here affect entire trajectories."""
     if variant == 'mask_only':
         policy.policy.config.shield_ordered_projection = False
+    elif variant == 'conditional_proj':
+        policy.policy.config.shield_ordered_projection = True
+        orig_logits_fn = policy.policy.logits_from_features
+
+        def conditional_logits(feat, belief_logits, *, env_mask, shield_mask):
+            projected, raw, effective, masked = orig_logits_fn(
+                feat, belief_logits, env_mask=env_mask, shield_mask=shield_mask
+            )
+            chosen_scores = apply_conditional_projection_logits(
+                projected, raw, effective, masked
+            )
+            return chosen_scores, raw, effective, masked
+
+        policy.policy.logits_from_features = conditional_logits
     elif variant == 'fixed_gate':
         defaults = PreSamplingShield(policy.algo_cfg)
         policy.shield.tau0_by_region = defaults.tau0_by_region.copy()
@@ -51,6 +92,8 @@ def intervene(policy, variant):
             return original(obs, env_mask, belief_probs=scores, **kwargs)
 
         policy.shield.evaluate_masks = alternative
+    else:
+        raise ValueError(f"Unsupported intervention variant: {variant!r}")
 
 
 class Audit:
@@ -113,14 +156,19 @@ class Audit:
 
 
 def evaluate(job):
-    name, s, seeds = job
+    if len(job) == 3:
+        name, s, seeds = job
+        runs_dir = DEFAULT_RUNS_DIR
+    else:
+        name, s, seeds, runs_dir = job
+        runs_dir = Path(runs_dir)
     torch.set_num_threads(1)
     cfg = load_config(ROOT / 'configs/env/utbm_hard_v2.yaml')
     env = AVCyclistParallelEnv(cfg, backend='libsumo', control_mode='rl' if s >= 0 else name)
     rows = []
     try:
         prefix = 'ours' if name in VARIANTS else name
-        path = ROOT / f'outputs/runs/exp1208_3seed/{prefix}_s{s}/best_model.pt' if s >= 0 else None
+        path = runs_dir / f'{prefix}_s{s}' / 'best_model.pt' if s >= 0 else None
         digest = sha256(path.read_bytes()).hexdigest() if path else '-'
         p = _build_policy_for_env(env, policy_name='checkpoint' if path else name,
                                   seed=seeds[0], checkpoint_path=path)
@@ -162,26 +210,40 @@ def evaluate(job):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--runs-dir', type=Path, default=DEFAULT_RUNS_DIR)
+    parser.add_argument('--seeds', type=int, nargs='+', default=list(DEFAULT_SEEDS))
+    parser.add_argument('--traffic-start', type=int, default=3000)
+    parser.add_argument('--episodes', type=int, default=100)
+    parser.add_argument('--chunk-size', type=int, default=10)
+    parser.add_argument('--out-dir', type=Path, default=OUT)
     parser.add_argument('--workers', type=int, default=5)
     parser.add_argument('--smoke', action='store_true')
     parser.add_argument('--variants', action='store_true')
     args = parser.parse_args()
     if args.smoke:
-        print(evaluate(('ours', 1000, [2098])))
+        print(evaluate(('ours', args.seeds[0], [args.traffic_start], str(args.runs_dir))))
     else:
         start = time.monotonic()
-        arms = [(a, s) for a in VARIANTS for s in (1000, 1001, 1002)] if args.variants else ARMS
-        jobs = [(a, s, list(range(i, i+10))) for i in range(3000, 3100, 10) for a, s in arms]
+        if args.variants:
+            arms = [(a, s) for a in VARIANTS for s in args.seeds]
+        else:
+            arms = [(name, s) for name in ('ours', 'static_calib', 'wo_belief', 'wo_shield')
+                    for s in args.seeds] + [('occluded_idm', -1)]
+        jobs = [
+            (a, s, list(range(i, min(i + args.chunk_size, args.traffic_start + args.episodes))), str(args.runs_dir))
+            for i in range(args.traffic_start, args.traffic_start + args.episodes, args.chunk_size)
+            for a, s in arms
+        ]
         results = []
         with mp.get_context('spawn').Pool(args.workers) as pool:
             for batch in pool.imap_unordered(evaluate, jobs):
                 results.extend(batch)
                 print(f'{len(results)} episodes in {time.monotonic()-start:.1f} s', flush=True)
         results.sort(key=lambda r: (r['method'], r['train'], r['seed']))
-        assert len({(r['method'],r['train'],r['seed']) for r in results}) == len(arms)*100
-        OUT.mkdir(exist_ok=True, parents=True)
-        filename = 'variants_3000.csv' if args.variants else 'corridor_3000.csv'
-        with (OUT/filename).open('w', newline='') as f:
+        assert len({(r['method'], r['train'], r['seed']) for r in results}) == len(arms) * args.episodes
+        args.out_dir.mkdir(exist_ok=True, parents=True)
+        filename = f'variants_{args.traffic_start}.csv' if args.variants else f'corridor_{args.traffic_start}.csv'
+        with (args.out_dir / filename).open('w', newline='') as f:
             writer = csv.DictWriter(f, fieldnames=max(results, key=len).keys())
             writer.writeheader()
             writer.writerows(results)

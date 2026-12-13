@@ -1880,6 +1880,80 @@ class TestTrainingCorrectnessFixes(unittest.TestCase):
                     ]
                 )
 
+    def test_conditional_projection_preserves_admissible_nominal_and_projects_when_blocked(self) -> None:
+        from scripts.calm27_decision_audit import (
+            apply_conditional_projection_logits,
+            intervene,
+        )
+        from scripts.calm27_projection import Measure, allocate
+
+        # Row 0 (AV 10 @ 40.3s rank-reversal case): nominal=0 (0.3130) is admissible,
+        # action 2 (0.1583) is blocked -> Pi(q) promotes action 1 (0.3179 > 0.3130),
+        # while conditional_proj MUST keep nominal action 0!
+        # Row 1 (blocked nominal case where Pi(q) != ordinary masking):
+        # nominal=2 (0.45) is blocked; q[0]=0.22 > q[1]=0.15 so ordinary masking picks 0,
+        # while ordered projection transfers 0.45 from 2 -> 1 (0.60 > 0.22), so BOTH
+        # ordered projection AND conditional_proj MUST pick action 1!
+        q = np.array(
+            [
+                [0.3130, 0.1597, 0.1583, 0.2501, 0.1189, 1e-9, 1e-9],
+                [0.2200, 0.1500, 0.4500, 0.1300, 0.0500, 1e-9, 1e-9],
+            ],
+            dtype=np.float64,
+        )
+        q = q / q.sum(axis=1, keepdims=True)
+        allowed = np.array(
+            [
+                [True, True, False, True, True, False, False],
+                [True, True, False, True, True, False, False],
+            ],
+            dtype=bool,
+        )
+        inflow = allocate(q, allowed)
+        proj_probs = q * allowed + inflow
+        proj_probs = proj_probs / proj_probs.sum(axis=1, keepdims=True)
+
+        masked_logits = torch.log(torch.tensor(q, dtype=torch.float32))
+        proj_logits = torch.where(
+            torch.tensor(allowed),
+            torch.log(torch.tensor(np.clip(proj_probs, 1e-12, 1.0), dtype=torch.float32)),
+            torch.tensor(-1e9, dtype=torch.float32),
+        )
+        raw = masked_logits.argmax(dim=-1)
+        effective = torch.tensor(allowed, dtype=torch.bool)
+
+        # Verify precondition: ordered projection flips row 0 to 1, ordinary masking keeps 0;
+        # on row 1, ordinary masking picks 0 while ordered projection picks 1.
+        self.assertEqual(raw.tolist(), [0, 2])
+        self.assertEqual(proj_logits.argmax(dim=-1).tolist(), [1, 1])
+        self.assertEqual(masked_logits.masked_fill(~effective, -1e9).argmax(dim=-1).tolist(), [0, 0])
+
+        cond_logits = apply_conditional_projection_logits(proj_logits, raw, effective, masked_logits)
+        self.assertEqual(cond_logits.argmax(dim=-1).tolist(), [0, 1])
+
+        # End-to-end check via intervene(..., 'conditional_proj') + Measure(expect_zero_missed=True)
+        dummy_policy = SimpleNamespace(
+            policy=SimpleNamespace(
+                config=SimpleNamespace(shield_ordered_projection=True),
+                logits_from_features=lambda feat, b, *, env_mask, shield_mask: (
+                    proj_logits,
+                    raw,
+                    effective,
+                    masked_logits,
+                ),
+            )
+        )
+        intervene(dummy_policy, "conditional_proj")
+        m = Measure(dummy_policy, expect_zero_missed=True)
+        out_logits, _, _, _ = dummy_policy.policy.logits_from_features(
+            None, None, env_mask=effective, shield_mask=effective
+        )
+        self.assertEqual(out_logits.argmax(dim=-1).tolist(), [0, 1])
+        self.assertEqual(m.counter["active"], 2)
+        self.assertEqual(m.counter["blocked"], 1)
+        self.assertEqual(m.counter["changed"], 1)
+        self.assertEqual(m.counter["missed"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
