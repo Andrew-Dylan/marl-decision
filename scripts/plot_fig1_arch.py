@@ -214,7 +214,7 @@ def build_figure(out_pdf: pathlib.Path, out_png: pathlib.Path) -> None:
         }
     )
 
-    fig, ax = plt.subplots(figsize=(15.5, 6.2), dpi=260, facecolor="white")
+    fig, ax = plt.subplots(figsize=(12.6, 5.15), dpi=260, facecolor="white")
     ax.set_xlim(0, 100)
     ax.set_ylim(0, 40)
     ax.set_aspect("equal", adjustable="box")
@@ -268,7 +268,7 @@ def build_figure(out_pdf: pathlib.Path, out_png: pathlib.Path) -> None:
         ax,
         2.0,
         12.3,
-        "CTDE TRAINING ONLY  (Privileged Supervision & Closed-Loop Calibration — Unused at Test Time)",
+        "CTDE TRAINING ONLY (Unused at Test Time)",
         fc="#475569",
         ec="#1E293B",
         tc="white",
@@ -392,12 +392,12 @@ def build_figure(out_pdf: pathlib.Path, out_png: pathlib.Path) -> None:
     ax.text(55.9, 32.80, r"Raw action logits $z_i^t \in \mathbb{R}^7$", ha="center", va="center", fontsize=8.0, color=PALETTE["dark_tx"], zorder=3.0)
     ax.text(55.9, 30.75, "{keep, accel, strong_accel, decel, stop, L, R}", ha="center", va="center", fontsize=7.6, color=PALETTE["muted_tx"], zorder=3.0)
 
-    # Lower Head: M3 Online 18-Sector Polar Occlusion Belief
+    # Lower Head: Sec. 3.1 Online 18-Sector Polar Occlusion Belief
     draw_box(ax, 44.6, 15.6, 22.6, 11.8, fc=PALETTE["red_fc"], ec=PALETTE["red_ec"], lw=1.4, zorder=2.0)
-    ax.text(55.9, 25.95, "M3: Online 18-Sector Polar Belief", ha="center", va="center", fontsize=8.5, fontweight="bold", color=PALETTE["red_tx"], zorder=3.0)
+    ax.text(55.9, 25.95, "Sec. 3.1: 18-Sector Polar Belief", ha="center", va="center", fontsize=8.5, fontweight="bold", color=PALETTE["red_tx"], zorder=3.0)
     ax.text(45.5, 23.60, r"$\hat{b}_i^t = \sigma(W_b h_i^t + c_b) \in [0,1]^{18}$", ha="left", va="center", fontsize=7.8, fontweight="bold", color=PALETTE["dark_tx"], zorder=3.0)
     ax.text(45.5, 21.40, "• 3 rings (15 / 35 / 60 m)", ha="left", va="center", fontsize=7.8, color=PALETTE["dark_tx"], zorder=3.0)
-    ax.text(45.5, 19.55, "• 6 actionable sectors", ha="left", va="center", fontsize=7.8, color=PALETTE["dark_tx"], zorder=3.0)
+    ax.text(45.5, 19.55, "• 6 actionable sectors (270°)", ha="left", va="center", fontsize=7.6, color=PALETTE["dark_tx"], zorder=3.0)
     ax.text(45.5, 17.65, "• Hidden-cyclist risk prob.", ha="left", va="center", fontsize=7.7, color=PALETTE["red_tx"], zorder=3.0)
     draw_mini_polar_radar(ax, cx=63.1, cy=20.5, r_max=2.60)
 
@@ -405,12 +405,12 @@ def build_figure(out_pdf: pathlib.Path, out_png: pathlib.Path) -> None:
     # 5. COLUMN 4: M4 PRE-SAMPLING SHIELD & SAFE EXECUTION (x = 71.2 .. 98.0)
     # =========================================================================
     draw_box(ax, 71.2, 24.2, 26.8, 12.2, fc="white", ec=PALETTE["red_ec"], lw=1.45, zorder=2.0)
-    ax.text(72.3, 35.15, "M4: Two-Layer Pre-Sampling Shield", ha="left", va="center", fontsize=8.6, fontweight="bold", color=PALETTE["red_tx"], zorder=3.0)
+    ax.text(72.3, 35.15, "Sec. 3.2: Two-Layer Pre-Sampling Shield", ha="left", va="center", fontsize=8.3, fontweight="bold", color=PALETTE["red_tx"], zorder=3.0)
 
-    # L2 (Conformal Belief) on TOP-LEFT so b_hat & {tau_r} enter L2 directly!
+    # L2 (Conformal-Style Belief) on TOP-LEFT so b_hat & {tau0, tau1} enter L2 directly!
     draw_box(ax, 72.3, 30.1, 11.8, 4.0, fc=PALETTE["red_fc"], ec=PALETTE["red_ec"], lw=1.1, pad=0.18, rounding=0.45, zorder=2.5)
-    ax.text(78.20, 32.80, r"L2: $M_{\mathrm{bel}}(\hat{b}_i^t;\,\{\tau_r\})$", ha="center", va="center", fontsize=7.8, fontweight="bold", color=PALETTE["red_tx"], zorder=3.5)
-    ax.text(78.20, 31.10, "Mondrian gate + creep", ha="center", va="center", fontsize=7.6, color=PALETTE["dark_tx"], zorder=3.5)
+    ax.text(78.20, 32.80, r"L2: $M_{\mathrm{bel}}(\hat{b}_i^t;\,\tau_{0,r},\tau_{1,r})$", ha="center", va="center", fontsize=7.4, fontweight="bold", color=PALETTE["red_tx"], zorder=3.5)
+    ax.text(78.20, 31.10, "Dual Mondrian + creep", ha="center", va="center", fontsize=7.4, color=PALETTE["dark_tx"], zorder=3.5)
 
     # L1 (Visible Kinematic) on TOP-RIGHT so top o_i^t rail drops straight into L1!
     draw_box(ax, 85.1, 30.1, 11.8, 4.0, fc=PALETTE["amber_fc"], ec=PALETTE["amber_ec"], lw=1.1, pad=0.18, rounding=0.45, zorder=2.5)
@@ -426,10 +426,10 @@ def build_figure(out_pdf: pathlib.Path, out_png: pathlib.Path) -> None:
     ax.text(
         84.6,
         27.55,
-        r"$M_{\mathrm{eff}} = M_{\mathrm{env}} \cap M_{\mathrm{vis}} \cap M_{\mathrm{bel}}$  (logits $\to -\infty$)",
+        r"$M_{\mathrm{eff}} = M_{\mathrm{env}} \cap M_{\mathrm{vis}} \cap M_{\mathrm{bel}}$  (ordered proj.)",
         ha="center",
         va="center",
-        fontsize=7.8,
+        fontsize=7.6,
         fontweight="bold",
         color=PALETTE["dark_tx"],
         zorder=3.5,
@@ -445,9 +445,9 @@ def build_figure(out_pdf: pathlib.Path, out_png: pathlib.Path) -> None:
         zorder=3.5,
     )
 
-    # Lower: Safe Action & Ante-Hoc Trace
+    # Lower: Sec. 3.3 Safe Action & Ante-Hoc Trace
     draw_box(ax, 71.2, 15.6, 26.8, 7.2, fc=PALETTE["green_fc"], ec=PALETTE["green_ec"], lw=1.45, zorder=2.0)
-    ax.text(84.6, 21.30, "Safe Action & Ante-Hoc Causal Trace", ha="center", va="center", fontsize=8.5, fontweight="bold", color=PALETTE["green_tx"], zorder=3.0)
+    ax.text(84.6, 21.30, "Sec. 3.3: Safe Action & Ante-Hoc Trace", ha="center", va="center", fontsize=8.4, fontweight="bold", color=PALETTE["green_tx"], zorder=3.0)
     ax.text(
         84.6,
         19.25,
@@ -462,10 +462,10 @@ def build_figure(out_pdf: pathlib.Path, out_png: pathlib.Path) -> None:
     ax.text(
         84.6,
         17.10,
-        r"Trace $\mathcal{E}_i^t = (\alpha_{\mathrm{attn}},\, \hat{b}_i^t,\, \{\tau_r\},\, M_{\mathrm{vis}},\, M_{\mathrm{bel}},\, a_{\mathrm{raw}}\!\to\!a_{\mathrm{exec}})$",
+        r"$\mathcal{E}_i^t = (\alpha_{\mathrm{attn}},\, \hat{b}_i^t,\, \{\tau_{0,1}\},\, M_{\mathrm{vis}},\, M_{\mathrm{bel}},\, a_{\mathrm{raw}},\, a_{\mathrm{exec}},\, \mathrm{reason})$",
         ha="center",
         va="center",
-        fontsize=7.5,
+        fontsize=6.8,
         color=PALETTE["green_tx"],
         zorder=3.0,
     )
@@ -485,14 +485,14 @@ def build_figure(out_pdf: pathlib.Path, out_png: pathlib.Path) -> None:
     ax.text(35.0, 9.25, "Online Belief Supervision", ha="center", va="center", fontsize=8.1, fontweight="bold", color=PALETTE["red_tx"], zorder=3.0)
     ax.text(35.0, 7.20, r"Oracle target $y_i^t \in \{0,1\}^{18}$", ha="center", va="center", fontsize=7.8, color=PALETTE["dark_tx"], zorder=3.0)
     ax.text(35.0, 5.10, r"Weighted BCE  $\mathcal{L}_{\mathrm{bel}}(\hat{b}_i^t,\, y_i^t)$", ha="center", va="center", fontsize=7.9, fontweight="bold", color=PALETTE["red_tx"], zorder=3.0)
-    ax.text(35.0, 3.15, "Trains M3 online (no test leak)", ha="center", va="center", fontsize=7.7, color=PALETTE["muted_tx"], zorder=3.0)
+    ax.text(35.0, 3.15, "Trains belief online (no test leak)", ha="center", va="center", fontsize=7.6, color=PALETTE["muted_tx"], zorder=3.0)
 
-    # T3: Closed-Loop Region-Mondrian Recalibration
+    # T3: Closed-Loop Region-Mondrian Quantile Recalibration
     draw_box(ax, 46.7, 1.9, 20.6, 8.8, fc="white", ec=PALETTE["red_ec"], lw=1.2, ls="--", zorder=2.0)
-    ax.text(57.0, 9.25, "Closed-Loop Mondrian Calib.", ha="center", va="center", fontsize=8.1, fontweight="bold", color=PALETTE["red_tx"], zorder=3.0)
-    ax.text(57.0, 7.20, r"Residual $s_{k,r} = 1 - \max_{g\in\mathcal{G}_r}\hat{b}_{k,g}$", ha="center", va="center", fontsize=7.8, color=PALETTE["dark_tx"], zorder=3.0)
-    ax.text(57.0, 5.10, r"$\tau_r = 1 - Q_{1-\alpha_r}(\{s_{k,r}\})$", ha="center", va="center", fontsize=7.9, fontweight="bold", color=PALETTE["red_tx"], zorder=3.0)
-    ax.text(57.0, 3.15, r"Refreshes $\{\tau_r\}$ every $K$ updates", ha="center", va="center", fontsize=7.7, color=PALETTE["muted_tx"], zorder=3.0)
+    ax.text(57.0, 9.25, "Closed-Loop Mondrian Calib.", ha="center", va="center", fontsize=8.0, fontweight="bold", color=PALETTE["red_tx"], zorder=3.0)
+    ax.text(57.0, 7.20, r"Pos./Neg. scores $(s_{e,r}^+,\, s_{e,r}^-)$", ha="center", va="center", fontsize=7.6, color=PALETTE["dark_tx"], zorder=3.0)
+    ax.text(57.0, 5.10, r"Dual $(\tau_{0,r},\tau_{1,r})$ via $Q_{\ell_\pm}$ + EMA", ha="center", va="center", fontsize=7.5, fontweight="bold", color=PALETTE["red_tx"], zorder=3.0)
+    ax.text(57.0, 3.15, r"Refreshes 4 regions every $K=5$ upd.", ha="center", va="center", fontsize=7.4, color=PALETTE["muted_tx"], zorder=3.0)
 
     # =========================================================================
     # 7. BOTTOM-RIGHT: COMPACT STRUCTURAL CAUSAL CHAIN (DAG) (x = 71.0 .. 98.4)
@@ -500,7 +500,7 @@ def build_figure(out_pdf: pathlib.Path, out_png: pathlib.Path) -> None:
     dag_nodes = [
         (71.3, "Occluder", r"$\alpha_{\mathrm{attn}}$", PALETTE["amber_fc"], PALETTE["amber_ec"], PALETTE["amber_tx"]),
         (78.2, "LOS Shadow", r"$o_i^t$ mask", PALETTE["slate_fc"], PALETTE["slate_ec"], PALETTE["slate_tx"]),
-        (85.1, "Belief", r"$\hat{b}_i^t > \tau_r$", PALETTE["red_fc"], PALETTE["red_ec"], PALETTE["red_tx"]),
+        (85.1, "Belief", r"$p_r^t\!\geq\!\tau_{1,r}/\tau_{0,r}$", PALETTE["red_fc"], PALETTE["red_ec"], PALETTE["red_tx"]),
         (92.0, "Shield", r"$M_{\mathrm{eff}}\!\to\!a$", PALETTE["green_fc"], PALETTE["green_ec"], PALETTE["green_tx"]),
     ]
     for nx, title, sub, fc, ec, tc in dag_nodes:
@@ -589,10 +589,10 @@ def build_figure(out_pdf: pathlib.Path, out_png: pathlib.Path) -> None:
     ax.text(
         63.5,
         13.25,
-        r"$\{\tau_r\}$",
+        r"$\{(\tau_{0,r},\tau_{1,r})\}$",
         ha="center",
         va="center",
-        fontsize=7.8,
+        fontsize=7.4,
         fontweight="bold",
         color=PALETTE["red_tx"],
         bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none"),

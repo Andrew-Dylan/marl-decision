@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""Aggregate 3-seed Exp1208 (1206 v2) evaluation JSONs into Markdown & LaTeX tables.
+
+Reads rule-based baselines from `--baselines-dir` (default: outputs/runs/baselines_1206)
+and multi-seed RL runs from `--runs-dir` (default: outputs/runs/exp1208_3seed), computing
+exact mean ± std across available seeds plus Stage-3 8-gate pass audits.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from marl_decision.protocol import Stage3GateReport, check_stage3_gates
+
+
+def _load_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _safe_mean(summary: dict[str, Any], key: str, default: float = float("nan")) -> float:
+    val = summary.get(key)
+    if isinstance(val, dict):
+        return float(val.get("mean", default))
+    return float(val) if val is not None else default
+
+
+def _safe_stat(summary: dict[str, Any], key: str, stat: str, default: float = float("nan")) -> float:
+    val = summary.get(key)
+    if isinstance(val, dict):
+        return float(val.get(stat, default))
+    return default
+
+
+def extract_row(payload: dict[str, Any]) -> dict[str, Any]:
+    s = payload["summary"]
+    eps = payload.get("episode_records", [])
+    cpt = s.get("collision_pair_totals", {})
+    av_av = int(cpt.get("av_av", 0) or 0)
+    av_hdv = int(cpt.get("av_hdv", 0) or 0)
+    av_cyc = int(cpt.get("av_cyclist", 0) or 0)
+    hc = int(cpt.get("hdv_cyclist", 0) or 0)
+    drac20 = sum(1 for e in eps if float(e.get("av_cyclist_max_drac", 0.0) or 0.0) >= 19.999)
+    av_cyc_ep_pct = (
+        100.0 * sum(1 for e in eps if int(e.get("collision_pair_counts", {}).get("av_cyclist", 0) or 0) > 0) / len(eps)
+        if eps
+        else _safe_mean(s, "cyclist_collision_rate_pct", 0.0)
+    )
+    gate: Stage3GateReport = check_stage3_gates(s)
+    return {
+        "cycc": av_cyc_ep_pct,
+        "av_cyc_total": av_cyc,
+        "hc_total": hc,
+        "av_motor": float(av_av + av_hdv),
+        "av_av": av_av,
+        "av_hdv": av_hdv,
+        "drac_mean": _safe_mean(s, "av_cyclist_max_drac_mps2"),
+        "drac_p50": _safe_stat(s, "av_cyclist_max_drac_mps2", "p50"),
+        "drac_p95": _safe_stat(s, "av_cyclist_max_drac_mps2", "p95"),
+        "drac20": float(drac20),
+        "ttc3": _safe_mean(s, "av_cyclist_ttc_risk_rate_pct"),
+        "pet15": _safe_mean(s, "av_cyclist_pet_below_1p5s_ep_pct"),
+        "min_pet": _safe_mean(s, "av_cyclist_min_pet_s"),
+        "av_pass": _safe_mean(s, "av_passing_rate_pct"),
+        "cyc_pass": _safe_mean(s, "cyclist_passing_rate_pct"),
+        "to": _safe_mean(s, "av_timeout_rate_pct"),
+        "inj": _safe_mean(s, "av_in_junction_stop_time_s"),
+        "sl": _safe_mean(s, "av_stopline_stop_time_s"),
+        "jerk": _safe_mean(s, "av_mean_abs_jerk_mps3"),
+        "shield": _safe_mean(s, "shield_intervention_rate_pct", 0.0),
+        "gridlock": _safe_mean(s, "gridlock_rate_pct", 0.0),
+        "ret": _safe_mean(s, "mean_av_return"),
+        "gate": gate,
+    }
+
+
+def aggregate_paths(paths: list[Path]) -> dict[str, Any] | None:
+    existing = [p for p in paths if p.exists()]
+    if not existing:
+        return None
+    rows = [extract_row(_load_json(p)) for p in existing]
+    if len(rows) == 1:
+        r = dict(rows[0])
+        r["n_seeds"] = 1
+        r["gates_passed_seeds"] = 1 if r["gate"].passed else 0
+        return r
+
+    keys = (
+        "cycc",
+        "av_motor",
+        "drac_mean",
+        "drac_p50",
+        "drac_p95",
+        "drac20",
+        "ttc3",
+        "pet15",
+        "min_pet",
+        "av_pass",
+        "cyc_pass",
+        "to",
+        "inj",
+        "sl",
+        "jerk",
+        "shield",
+        "gridlock",
+        "ret",
+    )
+    agg: dict[str, Any] = {"n_seeds": len(rows), "seeds_rows": rows}
+    for k in keys:
+        vals = [float(x[k]) for x in rows if not np.isnan(float(x[k]))]
+        if vals:
+            arr = np.asarray(vals, dtype=np.float64)
+            agg[k] = float(arr.mean())
+            agg[f"{k}_std"] = float(arr.std(ddof=0))
+        else:
+            agg[k] = float("nan")
+            agg[f"{k}_std"] = float("nan")
+    agg["gates_passed_seeds"] = sum(1 for x in rows if x["gate"].passed)
+    return agg
+
+
+def _discover_seed_jsons(runs_dir: Path, prefix: str, filename: str, fallback: Path | None = None) -> list[Path]:
+    found: list[Path] = []
+    for d in sorted(runs_dir.glob(f"{prefix}_s*")):
+        cand = d / filename
+        if cand.is_file():
+            found.append(cand)
+    if not found and fallback is not None and fallback.is_file():
+        found.append(fallback)
+    return found
+
+
+def _fmt_md(row: dict[str, Any], key: str, prec: int = 2) -> str:
+    val = float(row.get(key, float("nan")))
+    if np.isnan(val):
+        return "—"
+    if row["n_seeds"] == 1:
+        return f"{val:.{prec}f}"
+    std = float(row.get(f"{key}_std", 0.0))
+    return f"{val:.{prec}f} ± {std:.{prec}f}"
+
+
+def _fmt_tex(row: dict[str, Any], key: str, prec: int = 2) -> str:
+    val = float(row.get(key, float("nan")))
+    if np.isnan(val):
+        return "--"
+    if row["n_seeds"] == 1:
+        return f"{val:.{prec}f}"
+    std = float(row.get(f"{key}_std", 0.0))
+    return f"${val:.{prec}f} \\pm {std:.{prec}f}$"
+
+
+def _gate_str(row: dict[str, Any], latex: bool = False) -> str:
+    n = int(row["n_seeds"])
+    if n == 1:
+        g: Stage3GateReport = row["gate"]
+        if g.passed:
+            return r"\textbf{8/8}" if latex else "**8/8 PASS**"
+        return f"{g.passed_count}/8"
+    k = int(row["gates_passed_seeds"])
+    if k == n:
+        return rf"\textbf{{{k}/{n} PASS}}" if latex else f"**{k}/{n} PASS**"
+    return f"{k}/{n} PASS"
+
+
+def build_specs(runs_dir: Path, baselines_dir: Path) -> dict[str, list[tuple[str, list[Path]]]]:
+    hard_fn = "eval_hard_s2000_100ep.json"
+    ood_fn = "eval_trimmed_s0_100ep.json"
+    fallback_ours_hard = REPO_ROOT / "outputs/runs/local_1206_v2_s1000" / hard_fn
+    fallback_ours_ood = REPO_ROOT / "outputs/runs/local_1206_v2_s1000" / ood_fn
+
+    ours_hard = _discover_seed_jsons(runs_dir, "ours", hard_fn, fallback=fallback_ours_hard)
+    ours_ood = _discover_seed_jsons(runs_dir, "ours", ood_fn, fallback=fallback_ours_ood)
+
+    return {
+        "table1_hard": [
+            ("Oracle-IDM", [baselines_dir / "oracle_idm_hard_s2000_100ep.json"]),
+            ("Occluded-IDM", [baselines_dir / "occluded_idm_hard_s2000_100ep.json"]),
+            ("IPPO", _discover_seed_jsons(runs_dir, "ippo", hard_fn)),
+            ("MAPPO-EntityAttn-GRU", _discover_seed_jsons(runs_dir, "mappo_entity_gru", hard_fn)),
+            ("Ours (v2, Full)", ours_hard),
+        ],
+        "table2_ablation": [
+            ("Ours (v2, Full)", ours_hard),
+            ("w/o Belief (v2)", _discover_seed_jsons(runs_dir, "wo_belief", hard_fn)),
+            ("w/o Shield (v2)", _discover_seed_jsons(runs_dir, "wo_shield", hard_fn)),
+            ("Static IDM Calib (v2)", _discover_seed_jsons(runs_dir, "static_calib", hard_fn)),
+        ],
+        "table3_ood": [
+            ("Oracle-IDM", [baselines_dir / "oracle_idm_trimmed_s0_100ep.json"]),
+            ("Occluded-IDM", [baselines_dir / "occluded_idm_trimmed_s0_100ep.json"]),
+            ("IPPO", _discover_seed_jsons(runs_dir, "ippo", ood_fn)),
+            ("MAPPO-EntityAttn-GRU", _discover_seed_jsons(runs_dir, "mappo_entity_gru", ood_fn)),
+            ("w/o Belief (v2)", _discover_seed_jsons(runs_dir, "wo_belief", ood_fn)),
+            ("w/o Shield (v2)", _discover_seed_jsons(runs_dir, "wo_shield", ood_fn)),
+            ("Static IDM Calib (v2)", _discover_seed_jsons(runs_dir, "static_calib", ood_fn)),
+            ("Ours (v2, Zero-Shot)", ours_ood),
+        ],
+    }
+
+
+def render_markdown(specs: dict[str, list[tuple[str, list[Path]]]]) -> str:
+    out: list[str] = []
+
+    out.append("### Table 1. Main Comparison (`utbm_hard_v2`, `seed=2000`, 100 ep, 1206/Exp1208 Unified)")
+    out.append("| Method (n) | CycC (%) ↓ | AVMotor (/100) ↓ | CycDRAC m / p95 ↓ | CycTTC<3s (%) ↓ | PET<1.5s (%) | AVPass (%) ↑ | TO (%) ↓ | InJ / SL (s) ↓ | Mean \\|Jerk\\| ↓ | Shield (%) | Ret ↑ |")
+    out.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for label, paths in specs["table1_hard"]:
+        row = aggregate_paths(paths)
+        if row is None:
+            out.append(f"| {label} (`n=0`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |")
+            continue
+        out.append(
+            f"| {label} (`n={row['n_seeds']}`) "
+            f"| {_fmt_md(row, 'cycc', 2)} "
+            f"| {_fmt_md(row, 'av_motor', 2 if row['n_seeds'] > 1 else 0)} "
+            f"| {_fmt_md(row, 'drac_mean', 2)} / {_fmt_md(row, 'drac_p95', 2)} "
+            f"| {_fmt_md(row, 'ttc3', 2)} "
+            f"| {_fmt_md(row, 'pet15', 1)} "
+            f"| {_fmt_md(row, 'av_pass', 2)} "
+            f"| {_fmt_md(row, 'to', 1)} "
+            f"| {_fmt_md(row, 'inj', 2)} / {_fmt_md(row, 'sl', 2)} "
+            f"| {_fmt_md(row, 'jerk', 2)} "
+            f"| {_fmt_md(row, 'shield', 2)} "
+            f"| {_fmt_md(row, 'ret', 2)} |"
+        )
+    out.append("")
+
+    out.append("### Table 2. From-Scratch Single-Variable Ablation & 8-Gate Audit (`utbm_hard_v2`, `seed=2000`, 100 ep)")
+    out.append("| Variant (n) | CycC (%) ↓ | AVMotor (/100) ↓ | CycDRAC m / p95 ↓ | CycTTC<3s (%) ↓ | AVPass (%) ↑ | TO (%) ↓ | InJ (s) ↓ | Mean \\|Jerk\\| ↓ | Shield (%) | 8-Gate |")
+    out.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    for label, paths in specs["table2_ablation"]:
+        row = aggregate_paths(paths)
+        if row is None:
+            out.append(f"| {label} (`n=0`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |")
+            continue
+        out.append(
+            f"| {label} (`n={row['n_seeds']}`) "
+            f"| {_fmt_md(row, 'cycc', 2)} "
+            f"| {_fmt_md(row, 'av_motor', 2 if row['n_seeds'] > 1 else 0)} "
+            f"| {_fmt_md(row, 'drac_mean', 2)} / {_fmt_md(row, 'drac_p95', 2)} "
+            f"| {_fmt_md(row, 'ttc3', 2)} "
+            f"| {_fmt_md(row, 'av_pass', 2)} "
+            f"| {_fmt_md(row, 'to', 1)} "
+            f"| {_fmt_md(row, 'inj', 2)} "
+            f"| {_fmt_md(row, 'jerk', 2)} "
+            f"| {_fmt_md(row, 'shield', 2)} "
+            f"| {_gate_str(row, latex=False)} |"
+        )
+    out.append("")
+
+    out.append("### Table 3. Zero-Shot Cross-Intersection OOD Transfer (`utbm_2int -> utbm_trimmed_v2`, `seed=0`, 100 ep)")
+    out.append("| Method (n) | CycC (%) ↓ | AVMotor (/100) ↓ | CycDRAC m / p95 (`≥20`) ↓ | CycTTC<3s (%) ↓ | AVPass (%) ↑ | CycPass (%) ↑ | TO (%) ↓ | InJ (s) ↓ | GL (%) ↓ | Mean \\|Jerk\\| ↓ | Shield (%) |")
+    out.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for label, paths in specs["table3_ood"]:
+        row = aggregate_paths(paths)
+        if row is None:
+            out.append(f"| {label} (`n=0`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |")
+            continue
+        out.append(
+            f"| {label} (`n={row['n_seeds']}`) "
+            f"| {_fmt_md(row, 'cycc', 2)} "
+            f"| {_fmt_md(row, 'av_motor', 2 if row['n_seeds'] > 1 else 0)} "
+            f"| {_fmt_md(row, 'drac_mean', 2)} / {_fmt_md(row, 'drac_p95', 2)} ({_fmt_md(row, 'drac20', 1 if row['n_seeds'] > 1 else 0)}) "
+            f"| {_fmt_md(row, 'ttc3', 2)} "
+            f"| {_fmt_md(row, 'av_pass', 2)} "
+            f"| {_fmt_md(row, 'cyc_pass', 2)} "
+            f"| {_fmt_md(row, 'to', 1)} "
+            f"| {_fmt_md(row, 'inj', 2)} "
+            f"| {_fmt_md(row, 'gridlock', 1)} "
+            f"| {_fmt_md(row, 'jerk', 2)} "
+            f"| {_fmt_md(row, 'shield', 2)} |"
+        )
+    out.append("")
+    return "\n".join(out)
+
+
+def render_latex(specs: dict[str, list[tuple[str, list[Path]]]]) -> str:
+    out: list[str] = ["% Auto-generated by scripts/exp1208_tables.py — do not hand-edit numbers."]
+
+    def _emit_table(
+        caption: str,
+        label_id: str,
+        colspec: str,
+        header: str,
+        rows_spec: list[tuple[str, list[Path]]],
+        row_fn,
+    ) -> None:
+        out.append(r"\begin{table*}[t]")
+        out.append(r"\centering")
+        out.append(rf"\caption{{{caption}}}")
+        out.append(rf"\label{{{label_id}}}")
+        out.append(r"\scriptsize")
+        out.append(rf"\begin{{tabular}}{{{colspec}}}")
+        out.append(r"\toprule")
+        out.append(header + r" \\")
+        out.append(r"\midrule")
+        for lbl, paths in rows_spec:
+            row = aggregate_paths(paths)
+            if row is None:
+                continue
+            out.append(row_fn(lbl, row) + r" \\")
+        out.append(r"\bottomrule")
+        out.append(r"\end{tabular}")
+        out.append(r"\end{table*}")
+        out.append("")
+
+    _emit_table(
+        r"Main comparison on \texttt{utbm\_hard\_v2} (100 held-out episodes, seed 2000; RL rows report mean $\pm$ std across seeds).",
+        "tab:main_hard",
+        "lrrrrrrrrr",
+        r"Method & CycC (\%) $\downarrow$ & AVM (/100) $\downarrow$ & CycDRAC (m/p95) $\downarrow$ & TTC$<$3s (\%) $\downarrow$ & AVPass (\%) $\uparrow$ & TO (\%) $\downarrow$ & InJ (s) $\downarrow$ & $|$Jerk$|$ $\downarrow$ & Shield (\%)",
+        specs["table1_hard"],
+        lambda lbl, r: (
+            f"{lbl} & {_fmt_tex(r, 'cycc', 2)} & {_fmt_tex(r, 'av_motor', 2 if r['n_seeds'] > 1 else 0)} "
+            f"& {_fmt_tex(r, 'drac_mean', 2)} / {_fmt_tex(r, 'drac_p95', 2)} & {_fmt_tex(r, 'ttc3', 2)} "
+            f"& {_fmt_tex(r, 'av_pass', 2)} & {_fmt_tex(r, 'to', 1)} & {_fmt_tex(r, 'inj', 2)} "
+            f"& {_fmt_tex(r, 'jerk', 2)} & {_fmt_tex(r, 'shield', 2)}"
+        ),
+    )
+
+    _emit_table(
+        r"From-scratch single-variable component ablation on \texttt{utbm\_hard\_v2} (100 episodes, seed 2000).",
+        "tab:ablation_hard",
+        "lrrrrrrrrl",
+        r"Variant & CycC (\%) $\downarrow$ & AVM (/100) $\downarrow$ & CycDRAC (m/p95) $\downarrow$ & TTC$<$3s (\%) $\downarrow$ & AVPass (\%) $\uparrow$ & TO (\%) $\downarrow$ & InJ (s) $\downarrow$ & Shield (\%) & 8-Gate",
+        specs["table2_ablation"],
+        lambda lbl, r: (
+            f"{lbl} & {_fmt_tex(r, 'cycc', 2)} & {_fmt_tex(r, 'av_motor', 2 if r['n_seeds'] > 1 else 0)} "
+            f"& {_fmt_tex(r, 'drac_mean', 2)} / {_fmt_tex(r, 'drac_p95', 2)} & {_fmt_tex(r, 'ttc3', 2)} "
+            f"& {_fmt_tex(r, 'av_pass', 2)} & {_fmt_tex(r, 'to', 1)} & {_fmt_tex(r, 'inj', 2)} "
+            f"& {_fmt_tex(r, 'shield', 2)} & {_gate_str(r, latex=True)}"
+        ),
+    )
+
+    _emit_table(
+        r"Zero-shot cross-intersection OOD transfer (\texttt{utbm\_2int} $\rightarrow$ \texttt{utbm\_trimmed\_v2}, 4 intersections, 100 episodes, seed 0).",
+        "tab:ood_trimmed",
+        "lrrrrrrrrr",
+        r"Method & CycC (\%) $\downarrow$ & AVM (/100) $\downarrow$ & CycDRAC m/p95 $\downarrow$ & TTC$<$3s (\%) $\downarrow$ & AVPass (\%) $\uparrow$ & TO (\%) $\downarrow$ & InJ (s) $\downarrow$ & GL (\%) $\downarrow$ & Shield (\%)",
+        specs["table3_ood"],
+        lambda lbl, r: (
+            f"{lbl} & {_fmt_tex(r, 'cycc', 2)} & {_fmt_tex(r, 'av_motor', 2 if r['n_seeds'] > 1 else 0)} "
+            f"& {_fmt_tex(r, 'drac_mean', 2)} / {_fmt_tex(r, 'drac_p95', 2)} & {_fmt_tex(r, 'ttc3', 2)} "
+            f"& {_fmt_tex(r, 'av_pass', 2)} & {_fmt_tex(r, 'to', 1)} & {_fmt_tex(r, 'inj', 2)} "
+            f"& {_fmt_tex(r, 'gridlock', 1)} & {_fmt_tex(r, 'shield', 2)}"
+        ),
+    )
+
+    return "\n".join(out)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Aggregate Exp1208 3-seed tables to Markdown and LaTeX.")
+    parser.add_argument("--runs-dir", type=Path, default=REPO_ROOT / "outputs/runs/exp1208_3seed")
+    parser.add_argument("--baselines-dir", type=Path, default=REPO_ROOT / "outputs/runs/baselines_1206")
+    parser.add_argument("--out-dir", type=Path, default=None, help="If set, writes exp1208_tables.md and .tex")
+    parser.add_argument("--format", choices=("markdown", "latex", "both"), default="both")
+    args = parser.parse_args()
+
+    specs = build_specs(args.runs_dir, args.baselines_dir)
+    md = render_markdown(specs)
+    tex = render_latex(specs)
+
+    if args.out_dir is not None:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        (args.out_dir / "exp1208_tables.md").write_text(md, encoding="utf-8")
+        (args.out_dir / "exp1208_tables.tex").write_text(tex, encoding="utf-8")
+        print(f"Saved tables to {args.out_dir}/exp1208_tables.md and .tex")
+
+    if args.format in ("markdown", "both"):
+        print(md)
+    if args.format == "latex":
+        print(tex)
+
+
+if __name__ == "__main__":
+    main()

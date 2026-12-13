@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# Exp1208 Local 3-Seed Full Suite Runner (MacBook Pro multi-process libsumo, resumable)
+#
+# Runs unified 1206/v2 multi-seed experiments (6 RL methods x 3 seeds):
+#   1) Ours (v2)              : configs/algo/mappo_belief_shield_v2.yaml (reuses local_1206_v2_s1000 -> 2 new runs)
+#   2) w/o Belief (exp1208)   : configs/algo/exp1208_wo_belief.yaml      (3 runs)
+#   3) w/o Shield (exp1208)   : configs/algo/exp1208_wo_shield.yaml      (3 runs, from-scratch)
+#   4) Static Calib (exp1208) : configs/algo/exp1208_static_calib.yaml   (3 runs)
+#   5) MAPPO-EntityAttn-GRU   : configs/algo/mappo_entity_gru.yaml       (3 runs)
+#   6) IPPO                   : configs/algo/ippo.yaml                   (3 runs)
+# Total: 17 new runs (~1.5 - 2.0 hours on 10-core Apple Silicon with NUM_ENVS=8)
+#
+# Usage:
+#   bash scripts/run_exp1208_3seed_local.sh                # Run full 17-run suite (with caffeinate)
+#   DRY_RUN=1 bash scripts/run_exp1208_3seed_local.sh      # Preview all commands without executing
+#   SEEDS="0 1 2" bash scripts/run_exp1208_3seed_local.sh  # Run confirmation seeds (18 runs)
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "${REPO_ROOT}"
+
+# Re-exec under caffeinate on macOS to prevent idle sleep during unattended 2-hour batch runs.
+USE_CAFFEINATE="${USE_CAFFEINATE:-1}"
+if [[ "${USE_CAFFEINATE}" == "1" && "${DRY_RUN:-0}" != "1" && -z "${IN_CAFFEINATE:-}" ]] && command -v caffeinate >/dev/null 2>&1; then
+  export IN_CAFFEINATE=1
+  exec caffeinate -i bash "$0" "$@"
+fi
+
+DEFAULT_PY="/opt/homebrew/Caskroom/miniforge/base/envs/sumo/bin/python"
+if [[ -x "${DEFAULT_PY}" ]]; then
+  PYTHON_BIN="${PYTHON_BIN:-${DEFAULT_PY}}"
+else
+  PYTHON_BIN="${PYTHON_BIN:-python}"
+fi
+
+OUT_ROOT="${OUT_ROOT:-outputs/runs/exp1208_3seed}"
+BASELINES_DIR="${BASELINES_DIR:-outputs/runs/baselines_1206}"
+REUSE_LOCAL_1206="${REUSE_LOCAL_1206:-1}"
+LOCAL_1206_S1000="${LOCAL_1206_S1000:-outputs/runs/local_1206_v2_s1000}"
+
+NUM_ENVS="${NUM_ENVS:-8}"
+EVAL_WORKERS="${EVAL_WORKERS:-8}"
+DEVICE="${DEVICE:-cpu}"
+THREADS="${THREADS:-1}"
+TOTAL_TIMESTEPS="${TOTAL_TIMESTEPS:-204800}"
+ROLLOUT_STEPS="${ROLLOUT_STEPS:-2048}"
+EVAL_EPISODES="${EVAL_EPISODES:-100}"
+SEEDS="${SEEDS:-1000 1001 1002}"
+DRY_RUN="${DRY_RUN:-0}"
+
+ENV_HARD="configs/env/utbm_hard_v2.yaml"
+ENV_OOD="configs/env/utbm_trimmed_v2.yaml"
+
+export OMP_NUM_THREADS="${THREADS}"
+export MKL_NUM_THREADS="${THREADS}"
+export OPENBLAS_NUM_THREADS="${THREADS}"
+export PYTHONPATH="${REPO_ROOT}:${REPO_ROOT}/src:${PYTHONPATH:-}"
+
+if [[ "${DRY_RUN}" != "1" ]]; then
+  mkdir -p "${OUT_ROOT}"
+fi
+
+run_cmd() {
+  echo "+ $*"
+  if [[ "${DRY_RUN}" != "1" ]]; then
+    "$@"
+  fi
+}
+
+split_for_seed() {
+  local s="$1"
+  if [[ "${s}" == "0" || "${s}" == "1" || "${s}" == "2" ]]; then
+    echo "confirm"
+  elif [[ "${s}" == "1000" || "${s}" == "1001" || "${s}" == "1002" ]]; then
+    echo "screening"
+  else
+    echo ""
+  fi
+}
+
+maybe_reuse_ours_s1000() {
+  local dst="${OUT_ROOT}/ours_s1000"
+  if [[ "${REUSE_LOCAL_1206}" != "1" ]]; then
+    return 0
+  fi
+  if [[ -f "${dst}/eval_hard_s2000_100ep.json" && -f "${dst}/eval_trimmed_s0_100ep.json" ]]; then
+    return 0
+  fi
+  if [[ -f "${LOCAL_1206_S1000}/eval_hard_s2000_100ep.json" && -f "${LOCAL_1206_S1000}/eval_trimmed_s0_100ep.json" ]]; then
+    echo "[REUSE] Linking completed ${LOCAL_1206_S1000} -> ${dst}"
+    if [[ "${DRY_RUN}" != "1" ]]; then
+      mkdir -p "${dst}"
+      cp -n "${LOCAL_1206_S1000}/eval_hard_s2000_100ep.json" "${dst}/eval_hard_s2000_100ep.json"
+      cp -n "${LOCAL_1206_S1000}/eval_trimmed_s0_100ep.json" "${dst}/eval_trimmed_s0_100ep.json"
+      [[ -f "${LOCAL_1206_S1000}/best_model.pt" ]] && ln -sf "${REPO_ROOT}/${LOCAL_1206_S1000}/best_model.pt" "${dst}/best_model.pt"
+      [[ -f "${LOCAL_1206_S1000}/resolved_config.json" ]] && cp -n "${LOCAL_1206_S1000}/resolved_config.json" "${dst}/resolved_config.json"
+    fi
+  fi
+}
+
+run_one() {
+  local prefix="$1"
+  local algo_cfg="$2"
+  local seed="$3"
+
+  local run_name="${prefix}_s${seed}"
+  local run_dir="${OUT_ROOT}/${run_name}"
+  local hard_json="${run_dir}/eval_hard_s2000_${EVAL_EPISODES}ep.json"
+  local ood_json="${run_dir}/eval_trimmed_s0_${EVAL_EPISODES}ep.json"
+  local best_ckpt="${run_dir}/best_model.pt"
+  local latest_ckpt="${run_dir}/latest.pt"
+  local train_split
+  train_split="$(split_for_seed "${seed}")"
+
+  if [[ "${DRY_RUN}" != "1" ]]; then
+    mkdir -p "${run_dir}"
+  fi
+
+  echo ""
+  echo "----------------------------------------------------------------------"
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] Task: ${run_name} | algo=${algo_cfg} | seed=${seed} | split=${train_split:-none}"
+  echo "----------------------------------------------------------------------"
+
+  if [[ -f "${hard_json}" && -f "${ood_json}" ]]; then
+    echo "[SKIP DONE] Found both Hard and OOD eval JSONs in ${run_dir}."
+    return 0
+  fi
+
+  # 1) Training (skip if Hard eval JSON already exists; auto-resume if latest.pt exists)
+  if [[ -f "${hard_json}" ]]; then
+    echo "[SKIP TRAIN] Found ${hard_json}; training already finished."
+  else
+    local extra_args=()
+    if [[ -n "${train_split}" ]]; then
+      extra_args+=(--split "${train_split}")
+    fi
+    if [[ -f "${latest_ckpt}" ]]; then
+      echo "[RESUME] Resuming from ${latest_ckpt}"
+      extra_args+=(--resume "${latest_ckpt}")
+    fi
+
+    run_cmd "${PYTHON_BIN}" -u scripts/train.py \
+      --env-config "${ENV_HARD}" \
+      --algo-config "${algo_cfg}" \
+      --seed "${seed}" \
+      --total-timesteps "${TOTAL_TIMESTEPS}" \
+      --rollout-steps "${ROLLOUT_STEPS}" \
+      --eval-episodes "${EVAL_EPISODES}" \
+      --backend libsumo \
+      --num-envs "${NUM_ENVS}" \
+      --eval-workers "${EVAL_WORKERS}" \
+      --device "${DEVICE}" \
+      --threads "${THREADS}" \
+      --run-dir "${run_dir}" \
+      --log-lines \
+      --no-progress \
+      "${extra_args[@]}"
+  fi
+
+  if [[ "${DRY_RUN}" != "1" && ! -f "${best_ckpt}" ]]; then
+    echo "[ERROR] Missing ${best_ckpt} after training ${run_name}!" >&2
+    exit 1
+  fi
+
+  # 2) Held-out Hard evaluation (utbm_hard_v2, seed=2000, 100 ep)
+  if [[ -f "${hard_json}" ]]; then
+    echo "[SKIP HARD EVAL] Found ${hard_json}."
+  else
+    run_cmd "${PYTHON_BIN}" -u scripts/run_baseline.py \
+      --env-config "${ENV_HARD}" \
+      --policy checkpoint \
+      --checkpoint "${best_ckpt}" \
+      --episodes "${EVAL_EPISODES}" \
+      --seed 2000 \
+      --split confirm \
+      --backend libsumo \
+      --num-workers "${EVAL_WORKERS}" \
+      --output-json "${hard_json}" \
+      --no-progress
+  fi
+
+  # 3) Zero-shot OOD evaluation (utbm_trimmed_v2, seed=0, 100 ep)
+  if [[ -f "${ood_json}" ]]; then
+    echo "[SKIP OOD EVAL] Found ${ood_json}."
+  else
+    run_cmd "${PYTHON_BIN}" -u scripts/run_baseline.py \
+      --env-config "${ENV_OOD}" \
+      --policy checkpoint \
+      --checkpoint "${best_ckpt}" \
+      --episodes "${EVAL_EPISODES}" \
+      --seed 0 \
+      --split confirm \
+      --backend libsumo \
+      --num-workers "${EVAL_WORKERS}" \
+      --output-json "${ood_json}" \
+      --no-progress
+  fi
+
+  echo "[DONE] ${run_name} -> ${run_dir}"
+}
+
+echo "======================================================================"
+echo "[Exp1208 3-Seed Local Suite] Start: $(date '+%Y-%m-%d %H:%M:%S')"
+echo "  Git commit   : $(git rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
+echo "  OUT_ROOT     : ${OUT_ROOT}"
+echo "  SEEDS        : ${SEEDS}"
+echo "  NUM_ENVS     : ${NUM_ENVS} | EVAL_WORKERS: ${EVAL_WORKERS} | DEVICE: ${DEVICE} | THREADS: ${THREADS}"
+echo "  TIMESTEPS    : ${TOTAL_TIMESTEPS} (rollout=${ROLLOUT_STEPS}, eval_ep=${EVAL_EPISODES})"
+echo "  DRY_RUN      : ${DRY_RUN}"
+echo "======================================================================"
+
+maybe_reuse_ours_s1000
+
+# Priority order: Ours -> 3 v2 ablations -> MAPPO-EntityAttn-GRU -> IPPO
+for s in ${SEEDS}; do
+  run_one "ours" "configs/algo/mappo_belief_shield_v2.yaml" "${s}"
+done
+for s in ${SEEDS}; do
+  run_one "wo_shield" "configs/algo/exp1208_wo_shield.yaml" "${s}"
+done
+for s in ${SEEDS}; do
+  run_one "wo_belief" "configs/algo/exp1208_wo_belief.yaml" "${s}"
+done
+for s in ${SEEDS}; do
+  run_one "static_calib" "configs/algo/exp1208_static_calib.yaml" "${s}"
+done
+for s in ${SEEDS}; do
+  run_one "mappo_entity_gru" "configs/algo/mappo_entity_gru.yaml" "${s}"
+done
+for s in ${SEEDS}; do
+  run_one "ippo" "configs/algo/ippo.yaml" "${s}"
+done
+
+echo ""
+echo "======================================================================"
+echo "[Exp1208] Aggregating 3-seed Markdown & LaTeX tables..."
+echo "======================================================================"
+run_cmd "${PYTHON_BIN}" scripts/exp1208_tables.py \
+  --runs-dir "${OUT_ROOT}" \
+  --baselines-dir "${BASELINES_DIR}" \
+  --out-dir "${OUT_ROOT}/tables" \
+  --format markdown
+
+echo ""
+echo "[ALL DONE] $(date '+%Y-%m-%d %H:%M:%S') -> ${OUT_ROOT}/tables/exp1208_tables.{md,tex}"

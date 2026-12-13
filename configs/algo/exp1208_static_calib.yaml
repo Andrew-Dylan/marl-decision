@@ -1,0 +1,5 @@
+# Exp1208 Single-Variable Ablation (aligned with mappo_belief_shield_v2.yaml):
+# Ours (v2) with Static Calibration thresholds (disables closed-loop Mondrian recalibration)
+inherits: mappo_belief_shield_v2.yaml
+
+shield_static_calib: true

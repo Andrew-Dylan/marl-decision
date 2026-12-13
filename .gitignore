@@ -12,6 +12,8 @@ build/
 # Experiments, logs, checkpoints
 runs/
 outputs/
+/output/
+/tmp/
 logs/
 checkpoints/
 wandb/
@@ -28,15 +30,61 @@ deep_research_*.pdf
 *.summary.xml
 sumo_log*.txt
 
-# Large reference OSM file (40MB); uncomment or track via Git LFS before pushing to GitHub
-Track_1/map.xml
+# Raw OSM export only. Tests and map cropping use the SUMO network.
+/Track_1/map.xml
 
 # Local caches and scratch (OSM tiles, figure drafts)
 .cache/
 .tmp/
 .tmp.driveupload/
 .tmp.drivedownload/
-Track_1/
+
+# Local tooling, writing assistants and environment overrides
+/.agents/
+/.licenses/
+/.claude/settings.local.json
+/.claudeignore
+/CLAUDE.md
+.env
+.env.*
+!.env.example
+!.env.sample
+
+# Internal research notes and unpublished manuscripts
+/1206.md
+/1211_report/
+/CALM_27_Template/
+/docs/archive/
+/docs/CALM27_PAPER_SKELETON.md
+/docs/CALM27_TODOLIST.md
+/docs/CALM27_DRAFT_*
+/docs/calm27_*.bib
+
+# Paper figures, working diagrams and demo recordings
+/calm27.drawio
+/docs/media/
+/docs/figures/*_preview.png
+/docs/figures/fig1_arch.pdf
+/docs/figures/fig1_arch.png
+/docs/figures/fig2_ood_comparison.*
+/docs/figures/fig[23]_causal_counterfactual.*
+*.drawio.bkp
+*.drawio.dtmp
+
+# LaTeX build files
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.spl
+*.synctex.gz
+*.synctex(busy)
+/docs/*.log
+
+# These scripts depend on a personal video path or the unpublished manuscript.
+/scripts/demo_sim.sh
+/scripts/calm27_ubuntu_figures.py
 
 # OS & IDE
 .DS_Store

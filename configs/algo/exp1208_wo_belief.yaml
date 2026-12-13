@@ -1,0 +1,5 @@
+# Exp1208 Single-Variable Ablation (aligned with mappo_belief_shield_v2.yaml):
+# Ours (v2) w/o M3 Polar Occlusion Belief (retains EntityAttn-GRU + visible kinematic shield + v2 Lagrangian)
+inherits: mappo_belief_shield_v2.yaml
+
+use_belief: false
