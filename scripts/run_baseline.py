@@ -35,6 +35,12 @@ from marl_decision.envs.visibility import (
     compute_polar_hidden_belief_target,
     prepare_occluders,
 )
+from marl_decision.provenance import (
+    build_eval_config_obj,
+    build_experiment_manifest,
+    compute_config_hash,
+    extract_algo_signature,
+)
 from marl_decision.utils.config import load_config
 from marl_decision.utils.progress import ProgressBar
 
@@ -127,6 +133,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=str,
         default=None,
         help="Optional path to save per-episode and aggregated metrics as JSON.",
+    )
+    parser.add_argument(
+        "--training-seed",
+        type=int,
+        default=None,
+        help="Optional training seed provenance tag recorded in output JSON manifest.",
     )
     parser.add_argument(
         "--export-xai-json",
@@ -278,6 +290,50 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
     shield_interv_rate = [
         100.0 * float(r.get("shield_intervention_rate", 0.0)) for r in episode_records
     ]
+    nominal_blocked_rate = [
+        100.0 * float(r.get("nominal_action_blocked_rate", r.get("shield_intervention_rate", 0.0)))
+        for r in episode_records
+    ]
+    det_changed_rate = [
+        100.0 * float(r.get("deterministic_action_changed_rate", 0.0))
+        for r in episode_records
+    ]
+    admissible_changed_rate = [
+        100.0 * float(r.get("admissible_action_changed_rate", 0.0))
+        for r in episode_records
+    ]
+    active_decision_count_total = int(
+        sum(int(r.get("active_decision_count", 0)) for r in episode_records)
+    )
+    nominal_blocked_count_total = int(
+        sum(int(r.get("nominal_blocked_count", 0)) for r in episode_records)
+    )
+    decision_changed_count_total = int(
+        sum(int(r.get("decision_changed_count", 0)) for r in episode_records)
+    )
+    admissible_changed_count_total = int(
+        sum(int(r.get("admissible_changed_count", 0)) for r in episode_records)
+    )
+    pooled_nom_blocked_pct = (
+        100.0 * float(nominal_blocked_count_total) / float(active_decision_count_total)
+        if active_decision_count_total > 0
+        else 0.0
+    )
+    pooled_det_changed_pct = (
+        100.0 * float(decision_changed_count_total) / float(active_decision_count_total)
+        if active_decision_count_total > 0
+        else 0.0
+    )
+    pooled_adm_changed_pct = (
+        100.0 * float(admissible_changed_count_total) / float(active_decision_count_total)
+        if active_decision_count_total > 0
+        else 0.0
+    )
+    pooled_adm_among_changed_pct = (
+        100.0 * float(admissible_changed_count_total) / float(decision_changed_count_total)
+        if decision_changed_count_total > 0
+        else 0.0
+    )
     non_timeout_records = [r for r in episode_records if not r.get("av_timeout", False)]
     non_timeout_av_pass = [
         100.0 * float(r["av_passing_rate"]) for r in non_timeout_records
@@ -369,6 +425,17 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
         "av_p95_abs_jerk_mps3": _stats(av_p95_abs_jerk),
         "av_speed_std_mps": _stats(av_speed_std),
         "shield_intervention_rate_pct": _stats(shield_interv_rate),
+        "nominal_action_blocked_rate_pct": _stats(nominal_blocked_rate),
+        "deterministic_action_changed_rate_pct": _stats(det_changed_rate),
+        "admissible_action_changed_rate_pct": _stats(admissible_changed_rate),
+        "active_decision_count": active_decision_count_total,
+        "nominal_blocked_count": nominal_blocked_count_total,
+        "decision_changed_count": decision_changed_count_total,
+        "admissible_changed_count": admissible_changed_count_total,
+        "pooled_nominal_action_blocked_rate_pct": pooled_nom_blocked_pct,
+        "pooled_deterministic_action_changed_rate_pct": pooled_det_changed_pct,
+        "pooled_admissible_action_changed_rate_pct": pooled_adm_changed_pct,
+        "pooled_admissible_among_changed_pct": pooled_adm_among_changed_pct,
         "av_passing_rate_pct": _stats(av_passing_rate),
         "av_passing_rate_non_timeout_pct": _stats(non_timeout_av_pass),
         "cyclist_passing_rate_pct": _stats(cyclist_passing_rate),
@@ -653,6 +720,19 @@ def _eval_worker_run_chunk(
             record["shield_intervention_rate"] = float(
                 sh_stats.get("shield_intervention_rate", 0.0)
             )
+            record["nominal_action_blocked_rate"] = float(
+                sh_stats.get("nominal_action_blocked_rate", record["shield_intervention_rate"])
+            )
+            record["deterministic_action_changed_rate"] = float(
+                sh_stats.get("deterministic_action_changed_rate", 0.0)
+            )
+            record["admissible_action_changed_rate"] = float(
+                sh_stats.get("admissible_action_changed_rate", 0.0)
+            )
+            record["active_decision_count"] = int(sh_stats.get("active_decision_count", 0))
+            record["nominal_blocked_count"] = int(sh_stats.get("nominal_blocked_count", 0))
+            record["decision_changed_count"] = int(sh_stats.get("decision_changed_count", 0))
+            record["admissible_changed_count"] = int(sh_stats.get("admissible_changed_count", 0))
             record["visible_shield_rate"] = float(sh_stats.get("visible_shield_rate", 0.0))
             record["belief_shield_rate"] = float(sh_stats.get("belief_shield_rate", 0.0))
             result_queue.put(("record", record))
@@ -1038,6 +1118,19 @@ def evaluate_baseline(
             record["mean_av_return"] = mean_av_ret
             record["mean_inference_ms"] = mean_infer_ms
             record["shield_intervention_rate"] = float(sh_stats.get("shield_intervention_rate", 0.0))
+            record["nominal_action_blocked_rate"] = float(
+                sh_stats.get("nominal_action_blocked_rate", record["shield_intervention_rate"])
+            )
+            record["deterministic_action_changed_rate"] = float(
+                sh_stats.get("deterministic_action_changed_rate", 0.0)
+            )
+            record["admissible_action_changed_rate"] = float(
+                sh_stats.get("admissible_action_changed_rate", 0.0)
+            )
+            record["active_decision_count"] = int(sh_stats.get("active_decision_count", 0))
+            record["nominal_blocked_count"] = int(sh_stats.get("nominal_blocked_count", 0))
+            record["decision_changed_count"] = int(sh_stats.get("decision_changed_count", 0))
+            record["admissible_changed_count"] = int(sh_stats.get("admissible_changed_count", 0))
             record["visible_shield_rate"] = float(sh_stats.get("visible_shield_rate", 0.0))
             record["belief_shield_rate"] = float(sh_stats.get("belief_shield_rate", 0.0))
             episode_records.append(record)
@@ -1435,13 +1528,89 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.output_json:
         out_path = Path(args.output_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        inferred_train_seed = args.training_seed
+        algo_signature: dict[str, Any] | None = None
+        train_config_hash: str | None = None
+        if args.checkpoint:
+            ckpt_p = Path(args.checkpoint)
+            if ckpt_p.is_file():
+                try:
+                    import torch
+
+                    ckpt_obj = torch.load(str(ckpt_p), map_location="cpu", weights_only=False)
+                    if isinstance(ckpt_obj, dict):
+                        if isinstance(ckpt_obj.get("algo_config"), dict):
+                            algo_signature = extract_algo_signature(ckpt_obj["algo_config"])
+                        ckpt_extra = ckpt_obj.get("extra")
+                        if isinstance(ckpt_extra, dict) and ckpt_extra.get("config_hash"):
+                            train_config_hash = str(ckpt_extra["config_hash"])
+                except Exception:
+                    pass
+            ckpt_dir = ckpt_p.parent
+            if inferred_train_seed is None:
+                for meta_fn, meta_key in (
+                    ("run_manifest.json", "training_seed"),
+                    ("resolved_config.json", "seed"),
+                ):
+                    meta_p = ckpt_dir / meta_fn
+                    if meta_p.is_file():
+                        try:
+                            meta_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+                            if meta_obj.get(meta_key) is not None:
+                                inferred_train_seed = int(meta_obj[meta_key])
+                                break
+                        except Exception:
+                            pass
+            if algo_signature is None:
+                rcfg_p = ckpt_dir / "resolved_config.json"
+                if rcfg_p.is_file():
+                    try:
+                        rcfg_obj = json.loads(rcfg_p.read_text(encoding="utf-8"))
+                        if isinstance(rcfg_obj.get("algo"), dict):
+                            algo_signature = extract_algo_signature(rcfg_obj["algo"])
+                        if train_config_hash is None and rcfg_obj.get("config_hash"):
+                            train_config_hash = str(rcfg_obj["config_hash"])
+                    except Exception:
+                        pass
+        scenario_name = str(env_cfg.get("scenario", {}).get("name", ""))
+        eval_cfg_obj = build_eval_config_obj(
+            env_cfg,
+            policy=args.policy,
+            drain_cyclists=bool(args.drain_cyclists),
+            stochastic=bool(args.stochastic),
+            shield_motor_vehicle_gating=sh_motor_override,
+            use_shield_override=args.use_shield_override,
+        )
+        manifest = build_experiment_manifest(
+            config_obj=eval_cfg_obj,
+            training_seed=inferred_train_seed,
+            evaluation_seed=args.seed,
+            num_episodes=args.episodes,
+            checkpoint_path=args.checkpoint,
+            repo_root=REPO_ROOT,
+            extra={
+                "scenario": scenario_name,
+                "env_config_path": str(cfg_path),
+                "env_config_hash": compute_config_hash(env_cfg),
+                "policy": str(args.policy),
+                "drain_cyclists": bool(args.drain_cyclists),
+                "stochastic": bool(args.stochastic),
+                "shield_motor_vehicle_gating": sh_motor_override,
+                "use_shield_override": args.use_shield_override,
+                "algo_signature": algo_signature,
+                "train_config_hash": train_config_hash,
+            },
+        )
         payload = {
             "env_config": str(cfg_path),
             "policy": args.policy,
+            "checkpoint": args.checkpoint,
+            "training_seed": inferred_train_seed,
             "backend": args.backend or env_cfg.get("sim", {}).get("backend", "traci"),
             "episodes": args.episodes,
             "seed": args.seed,
             "drain_cyclists": bool(args.drain_cyclists),
+            "provenance": manifest,
             "summary": summary,
             "episode_records": episode_records,
         }

@@ -89,6 +89,8 @@ class RolloutBuffer:
         self.shield_mask = np.ones((t_max, n_ag, self.num_actions), dtype=bool)
         self.effective_mask = np.ones((t_max, n_ag, self.num_actions), dtype=bool)
         self.shield_intervened = np.zeros((t_max, n_ag), dtype=bool)
+        self.det_action_changed = np.zeros((t_max, n_ag), dtype=bool)
+        self.admissible_action_changed = np.zeros((t_max, n_ag), dtype=bool)
 
         self.belief_targets = np.zeros((t_max, n_ag, self.belief_dim), dtype=np.float32)
         self.belief_preds = np.zeros((t_max, n_ag, self.belief_dim), dtype=np.float32)
@@ -142,6 +144,8 @@ class RolloutBuffer:
         belief_preds: np.ndarray | None = None,
         trunc_cost_bootstrap_values: np.ndarray | None = None,
         raw_actions: np.ndarray | None = None,
+        det_action_changed: np.ndarray | None = None,
+        admissible_action_changed: np.ndarray | None = None,
     ) -> None:
         """Write one transition directly at slot ``index`` (used by vectorized rollouts)."""
         t = int(index)
@@ -170,6 +174,14 @@ class RolloutBuffer:
         self.shield_mask[t] = shield_mask
         self.effective_mask[t] = effective_mask
         self.shield_intervened[t] = shield_intervened
+        if det_action_changed is not None:
+            self.det_action_changed[t] = det_action_changed
+        else:
+            self.det_action_changed[t] = shield_intervened
+        if admissible_action_changed is not None:
+            self.admissible_action_changed[t] = admissible_action_changed
+        else:
+            self.admissible_action_changed[t].fill(False)
         self.rnn_states[t] = rnn_states
         if belief_targets is not None:
             self.belief_targets[t] = belief_targets
@@ -210,6 +222,8 @@ class RolloutBuffer:
         belief_preds: np.ndarray | None = None,
         trunc_cost_bootstrap_values: np.ndarray | None = None,
         raw_actions: np.ndarray | None = None,
+        det_action_changed: np.ndarray | None = None,
+        admissible_action_changed: np.ndarray | None = None,
     ) -> None:
         if self.ptr >= self.rollout_steps:
             raise IndexError(f"RolloutBuffer is full ({self.rollout_steps} steps).")
@@ -240,6 +254,8 @@ class RolloutBuffer:
             belief_preds=belief_preds,
             trunc_cost_bootstrap_values=trunc_cost_bootstrap_values,
             raw_actions=raw_actions,
+            det_action_changed=det_action_changed,
+            admissible_action_changed=admissible_action_changed,
         )
         self.ptr += 1
 
@@ -339,18 +355,22 @@ class RolloutBuffer:
     def iter_flat_minibatches(
         self,
         num_minibatches: int,
-        rng: np.random.Generator,
+        rng: np.random.Generator | None,
         *,
         device: torch.device | str = "cpu",
     ) -> Iterator[RolloutBatch]:
-        """Yield shuffled flat minibatches strictly from ``pre_step_active`` transitions."""
+        """Yield flat minibatches strictly from ``pre_step_active`` transitions.
+
+        When ``rng`` is ``None``, transitions are yielded in deterministic buffer order without
+        consuming any RNG state (used by frozen-policy consistency audits).
+        """
         t_len = self.ptr
         t_idx, ag_idx = np.nonzero(self.pre_step_active[:t_len])
         n_total = len(t_idx)
         if n_total == 0:
             return
 
-        perm = rng.permutation(n_total)
+        perm = np.arange(n_total) if rng is None else rng.permutation(n_total)
         k_mb = max(1, min(int(num_minibatches), n_total))
         splits = np.array_split(perm, k_mb)
 
@@ -424,10 +444,14 @@ class RolloutBuffer:
         seq_len: int = 16,
         burn_in: int = 0,
         num_minibatches: int = 8,
-        rng: np.random.Generator,
+        rng: np.random.Generator | None = None,
         device: torch.device | str = "cpu",
     ) -> Iterator[dict[str, torch.Tensor]]:
-        """Yield shuffled ``T_chunk`` recurrent minibatches with optional masked burn-in prefixes."""
+        """Yield ``T_chunk`` recurrent minibatches with optional masked burn-in prefixes.
+
+        When ``rng`` is ``None``, chunks are yielded in deterministic order without consuming
+        any RNG state (used by frozen-policy consistency audits).
+        """
         chunks = self.extract_active_chunks(seq_len=seq_len)
         n_chunks = len(chunks)
         if n_chunks == 0:
@@ -435,7 +459,7 @@ class RolloutBuffer:
 
         s_len = max(1, int(seq_len))
         b_len = max(0, int(burn_in))
-        perm = rng.permutation(n_chunks)
+        perm = np.arange(n_chunks) if rng is None else rng.permutation(n_chunks)
         k_mb = max(1, min(int(num_minibatches), n_chunks))
         splits = np.array_split(perm, k_mb)
 
@@ -482,11 +506,10 @@ class RolloutBuffer:
 
                 b_start = max(run_start, c_start - b_len)
                 actual_b = c_start - b_start
-                init_rnn_b[bi] = (
-                    np.zeros((self.rnn_hidden_dim,), dtype=np.float32)
-                    if b_start == run_start
-                    else self.rnn_states[b_start, ag]
-                )
+                # Always restore the exact collector-recorded pre-step RNN hidden state at b_start.
+                # Fresh episodes and newly spawned agents already store zero states at run_start,
+                # whereas cross-rollout episode continuations store their carried-over hidden state.
+                init_rnn_b[bi] = self.rnn_states[b_start, ag]
                 if b_len > 0 and actual_b > 0:
                     # Right-align valid burn-in history right up to c_start
                     offset = b_len - actual_b

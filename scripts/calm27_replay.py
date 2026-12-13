@@ -11,17 +11,24 @@ from hashlib import sha256
 import json
 from multiprocessing import get_context
 from pathlib import Path
+import sys
 import time
 
 import numpy as np
 import torch
 
+BASE = Path(__file__).resolve().parents[1]
+for _p in (BASE, BASE / 'src', BASE / 'scripts'):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
 from run_baseline import _build_policy_for_env, AVCyclistParallelEnv, load_config
 from marl_decision.algos.belief import compute_batch_belief_targets
 
-BASE = Path(__file__).resolve().parents[1]
-OUT = BASE/'output/visual/data'
-CONFIG = {'Corridor':'utbm_hard_v2.yaml', 'Loop':'utbm_trimmed_v2.yaml'}
+DEFAULT_RUNS_DIR = BASE / 'outputs/runs/exp1213_confirm'
+OUT = BASE / 'output/exp1213_confirm_audit'
+CONFIG = {'Corridor': 'utbm_hard_v2.yaml', 'Loop': 'utbm_trimmed_v2.yaml'}
+DEFAULT_START = {'Corridor': 3000, 'Loop': 100}
 COLS = ('active blocked changed kept_but_changed mask_only_diff gate_off brake_switch '
         'hidden hidden_switch other other_switch hidden_brake hidden_accel_brake replay_checks').split()
 
@@ -103,10 +110,15 @@ class Replay:
         return out
 
 def run(job):
-    network, train, start, stop = job
+    if len(job) == 4:
+        network, train, start, stop = job
+        runs_dir = DEFAULT_RUNS_DIR
+    else:
+        network, train, start, stop, runs_dir = job
+        runs_dir = Path(runs_dir)
     torch.set_num_threads(1)
-    cfg = load_config(BASE/'configs/env'/CONFIG[network])
-    path = BASE/f'outputs/runs/exp1208_3seed/ours_s{train}/best_model.pt'
+    cfg = load_config(BASE / 'configs/env' / CONFIG[network])
+    path = runs_dir / f'ours_s{train}' / 'best_model.pt'
     digest = sha256(path.read_bytes()).hexdigest()
     env = AVCyclistParallelEnv(cfg, backend='libsumo', control_mode='rl')
     rows, examples = [], []
@@ -139,27 +151,48 @@ def run(job):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--workers',type=int,default=5)
-    parser.add_argument('--smoke',action='store_true')
-    args=parser.parse_args()
+    parser.add_argument('--runs-dir', type=Path, default=DEFAULT_RUNS_DIR,
+                        help='Directory containing trained ours_s<seed>/best_model.pt runs.')
+    parser.add_argument('--seeds', type=int, nargs='+', default=[0, 1, 2],
+                        help='Training seeds to audit (default: 0 1 2).')
+    parser.add_argument('--networks', nargs='+', choices=tuple(CONFIG.keys()),
+                        default=list(CONFIG.keys()))
+    parser.add_argument('--corridor-start', type=int, default=DEFAULT_START['Corridor'])
+    parser.add_argument('--loop-start', type=int, default=DEFAULT_START['Loop'])
+    parser.add_argument('--episodes', type=int, default=100)
+    parser.add_argument('--chunk-size', type=int, default=5)
+    parser.add_argument('--out-dir', type=Path, default=OUT)
+    parser.add_argument('--workers', type=int, default=5)
+    parser.add_argument('--smoke', action='store_true')
+    args = parser.parse_args()
+    starts = {'Corridor': args.corridor_start, 'Loop': args.loop_start}
     if args.smoke:
-        for network in CONFIG:
-            print(run((network,1000,3000,3001)))
+        for network in args.networks:
+            s0 = starts[network]
+            print(run((network, args.seeds[0], s0, s0 + 1, str(args.runs_dir))))
     else:
-        OUT.mkdir(exist_ok=True,parents=True)
-        jobs = [(net,t,s,s+5) for s in range(3000,3100,5) for net in CONFIG for t in (1000,1001,1002)]
-        rows,ex=[],[]
-        start=time.monotonic()
+        args.out_dir.mkdir(exist_ok=True, parents=True)
+        jobs = []
+        for net in args.networks:
+            s0 = starts[net]
+            for s in range(s0, s0 + args.episodes, args.chunk_size):
+                stop = min(s + args.chunk_size, s0 + args.episodes)
+                for t in args.seeds:
+                    jobs.append((net, t, s, stop, str(args.runs_dir)))
+        total_expected = len(args.networks) * len(args.seeds) * args.episodes
+        rows, ex = [], []
+        start_t = time.monotonic()
         with get_context('spawn').Pool(args.workers) as pool:
-            for a,b in pool.imap_unordered(run,jobs):
+            for a, b in pool.imap_unordered(run, jobs):
                 rows.extend(a)
                 ex.extend(b)
-                print(f'{len(rows)}/600 episodes after {time.monotonic()-start:.1f} s',flush=True)
-        order=lambda r:(r['network'],r['train'],r['seed'])
+                print(f'{len(rows)}/{total_expected} episodes after {time.monotonic()-start_t:.1f} s', flush=True)
+        order = lambda r: (r['network'], r['train'], r['seed'])
         rows.sort(key=order)
-        assert len(set(map(order,rows)))==len(rows)==600
-        with (OUT/'mac_replay.csv').open('w',newline='') as f:
-            w=csv.DictWriter(f,fieldnames=rows[0].keys())
+        assert len(set(map(order, rows))) == len(rows) == total_expected
+        with (args.out_dir / 'mac_replay.csv').open('w', newline='') as f:
+            w = csv.DictWriter(f, fieldnames=rows[0].keys())
             w.writeheader()
             w.writerows(rows)
-        (OUT/'mac_example.json').write_text(json.dumps(min(ex,key=order),indent=2)+'\n')
+        if ex:
+            (args.out_dir / 'mac_example.json').write_text(json.dumps(min(ex, key=order), indent=2) + '\n')

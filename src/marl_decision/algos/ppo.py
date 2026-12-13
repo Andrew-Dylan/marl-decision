@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import math
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,9 @@ from marl_decision.algos.config import (
 from marl_decision.algos.networks import ActorCriticPolicy, ensure_feasible_mask_torch
 from marl_decision.algos.shield import LagrangianMultiplier, PreSamplingShield
 from marl_decision.algos.stubs import ensure_feasible_mask_np
+from marl_decision.provenance import compute_config_hash, get_git_provenance
+
+CHECKPOINT_SCHEMA_VERSION: int = 2
 
 
 def _compute_shield_imitation_loss(
@@ -41,6 +45,70 @@ def _compute_shield_imitation_loss(
         vf = valid_mask.float()
         return (nll * vf).sum() / vf.sum().clamp_min(1.0)
     return nll.mean()
+
+
+def _summarize_ratio_deviations(
+    ratios: np.ndarray,
+    *,
+    clip_eps: float,
+    outlier_tol: float = 1e-2,
+) -> dict[str, float]:
+    """Summarize pre-update importance-ratio deviations from 1.0 (fail-closed on NaN/Inf)."""
+    arr = np.asarray(ratios, dtype=np.float64).reshape(-1)
+    if arr.size == 0:
+        return {
+            "valid_decisions": 0.0,
+            "non_finite_count": 0.0,
+            "init_ratio_max_dev": 0.0,
+            "init_ratio_mean_dev": 0.0,
+            "init_ratio_p99_dev": 0.0,
+            "init_ratio_outlier_fraction": 0.0,
+            "min_ratio": 1.0,
+            "max_ratio": 1.0,
+            "outside_clip_count": 0.0,
+        }
+    finite_mask = np.isfinite(arr)
+    non_finite = int(np.sum(~finite_mask))
+    if non_finite > 0:
+        safe_dev = np.abs(np.where(finite_mask, arr, 1.0) - 1.0)
+        outlier_mask = (~finite_mask) | (safe_dev > float(outlier_tol))
+        clip_mask = (~finite_mask) | (safe_dev > float(clip_eps))
+        return {
+            "valid_decisions": float(arr.size),
+            "non_finite_count": float(non_finite),
+            "init_ratio_max_dev": float("inf"),
+            "init_ratio_mean_dev": float("inf"),
+            "init_ratio_p99_dev": float("inf"),
+            "init_ratio_outlier_fraction": float(np.mean(outlier_mask)),
+            "min_ratio": float("nan"),
+            "max_ratio": float("nan"),
+            "outside_clip_count": float(np.sum(clip_mask)),
+        }
+    dev = np.abs(arr - 1.0)
+    return {
+        "valid_decisions": float(arr.size),
+        "non_finite_count": 0.0,
+        "init_ratio_max_dev": float(np.max(dev)),
+        "init_ratio_mean_dev": float(np.mean(dev)),
+        "init_ratio_p99_dev": float(np.quantile(dev, 0.99)),
+        "init_ratio_outlier_fraction": float(np.mean(dev > float(outlier_tol))),
+        "min_ratio": float(np.min(arr)),
+        "max_ratio": float(np.max(arr)),
+        "outside_clip_count": float(np.sum(dev > float(clip_eps))),
+    }
+
+
+def _assert_finite_policy_grads(
+    policy: nn.Module,
+    optimizer: torch.optim.Optimizer,
+) -> None:
+    """Verify all non-None policy gradients are finite before ``optimizer.step()``."""
+    for name, p in policy.named_parameters():
+        if p.grad is not None and not bool(torch.isfinite(p.grad).all().item()):
+            optimizer.zero_grad(set_to_none=True)
+            raise FloatingPointError(
+                f"Non-finite gradient detected in parameter '{name}' before optimizer.step()."
+            )
 
 
 def _validate_ckpt_schema(ckpt_schema: str, algo_cfg: AlgoConfig) -> str:
@@ -99,10 +167,12 @@ class CheckpointPolicy:
             max_vehicles=self.max_vehicles,
         )
         if shield_state is not None:
-            self.shield.load_state_dict(shield_state)
+            self.shield.load_state_dict(shield_state, restore_calibration_history=False)
         self._rnn_states: dict[str, torch.Tensor] = {}
         self._ep_active_decisions: int = 0
         self._ep_shield_interventions: int = 0
+        self._ep_det_action_changed: int = 0
+        self._ep_admissible_action_changed: int = 0
         self._ep_vis_shield_triggers: int = 0
         self._ep_bel_shield_triggers: int = 0
 
@@ -201,16 +271,26 @@ class CheckpointPolicy:
         self.shield.reset_hysteresis()
         self._ep_active_decisions = 0
         self._ep_shield_interventions = 0
+        self._ep_det_action_changed = 0
+        self._ep_admissible_action_changed = 0
         self._ep_vis_shield_triggers = 0
         self._ep_bel_shield_triggers = 0
 
-    def get_episode_shield_stats(self) -> dict[str, float]:
-        """Return per-episode shield intervention rates."""
+    def get_episode_shield_stats(self) -> dict[str, float | int]:
+        """Return per-episode shield intervention rates and exact raw decision counts."""
         denom = float(max(self._ep_active_decisions, 1))
         has_dec = self._ep_active_decisions > 0
+        nominal_blocked = (
+            float(self._ep_shield_interventions) / denom if has_dec else 0.0
+        )
         return {
-            "shield_intervention_rate": (
-                float(self._ep_shield_interventions) / denom if has_dec else 0.0
+            "shield_intervention_rate": nominal_blocked,
+            "nominal_action_blocked_rate": nominal_blocked,
+            "deterministic_action_changed_rate": (
+                float(self._ep_det_action_changed) / denom if has_dec else 0.0
+            ),
+            "admissible_action_changed_rate": (
+                float(self._ep_admissible_action_changed) / denom if has_dec else 0.0
             ),
             "visible_shield_rate": (
                 float(self._ep_vis_shield_triggers) / denom if has_dec else 0.0
@@ -218,6 +298,10 @@ class CheckpointPolicy:
             "belief_shield_rate": (
                 float(self._ep_bel_shield_triggers) / denom if has_dec else 0.0
             ),
+            "active_decision_count": int(self._ep_active_decisions),
+            "nominal_blocked_count": int(self._ep_shield_interventions),
+            "decision_changed_count": int(self._ep_det_action_changed),
+            "admissible_changed_count": int(self._ep_admissible_action_changed),
         }
 
     def _step_internal(
@@ -289,19 +373,26 @@ class CheckpointPolicy:
             )
         )
         self._rnn_states[agent_id] = next_rnn_t[0].detach()
+        det_shielded_act = int(masked_logits_t.argmax(dim=-1).item())
         if self.stochastic:
             action = int(Categorical(logits=masked_logits_t).sample().item())
         else:
-            action = int(masked_logits_t.argmax(dim=-1).item())
+            action = det_shielded_act
 
         raw_act = int(raw_argmax_t[0].item())
         intervened = bool(self.shield.enabled and (not bool(shield_mask_np[raw_act])))
+        det_changed = bool(self.shield.enabled and (det_shielded_act != raw_act))
+        admissible_changed = bool(det_changed and (not intervened))
         vis_trig = bool(self.shield.enabled and (not bool(vis_mask_np[raw_act])))
         bel_trig = bool(self.shield.enabled and (not bool(bel_mask_np[raw_act])))
 
         self._ep_active_decisions += 1
         if intervened:
             self._ep_shield_interventions += 1
+        if det_changed:
+            self._ep_det_action_changed += 1
+        if admissible_changed:
+            self._ep_admissible_action_changed += 1
         if vis_trig:
             self._ep_vis_shield_triggers += 1
         if bel_trig:
@@ -330,7 +421,11 @@ class CheckpointPolicy:
             "chosen_action_name": names[action] if 0 <= action < len(names) else str(action),
             "unshielded_argmax": raw_act,
             "unshielded_argmax_name": names[raw_act] if 0 <= raw_act < len(names) else str(raw_act),
+            "deterministic_shielded_argmax": det_shielded_act,
             "shield_intervened": intervened,
+            "nominal_action_blocked": intervened,
+            "deterministic_action_changed": det_changed,
+            "admissible_action_changed": admissible_changed,
             "trigger_reason": reason,
             "attn_weights": (
                 attn_t[0].cpu().numpy().tolist() if attn_t is not None else None
@@ -472,18 +567,22 @@ class CheckpointPolicy:
         for idx, aid in enumerate(active_aids):
             self._rnn_states[aid] = next_rnn_det[idx]
 
+        det_acts_arr = masked_logits_t.argmax(dim=-1).cpu().numpy()
         if self.stochastic:
             acts_arr = Categorical(logits=masked_logits_t).sample().cpu().numpy()
         else:
-            acts_arr = masked_logits_t.argmax(dim=-1).cpu().numpy()
+            acts_arr = det_acts_arr
         raw_acts_arr = raw_argmax_t.cpu().numpy()
 
         self._ep_active_decisions += k
         if self.shield.enabled:
             row_idx = np.arange(k)
-            self._ep_shield_interventions += int(
-                np.sum(~shield_mask_np[row_idx, raw_acts_arr])
-            )
+            nominal_blocked = ~shield_mask_np[row_idx, raw_acts_arr]
+            det_changed = det_acts_arr != raw_acts_arr
+            admissible_changed = det_changed & (~nominal_blocked)
+            self._ep_shield_interventions += int(np.sum(nominal_blocked))
+            self._ep_det_action_changed += int(np.sum(det_changed))
+            self._ep_admissible_action_changed += int(np.sum(admissible_changed))
             self._ep_vis_shield_triggers += int(
                 np.sum(~vis_mask_np[row_idx, raw_acts_arr])
             )
@@ -851,11 +950,18 @@ class MAPPOTrainer:
                     cost_val_t = self.policy.forward_cost_value(obs_t, critic_gs)
                 else:
                     cost_val_t = torch.zeros((batch_n,), dtype=torch.float32, device=self.device)
+                det_shielded_t = logits_t.argmax(dim=-1)
                 intervened_t = (
                     ~shield_mask_t.gather(-1, raw_argmax_t.unsqueeze(-1)).squeeze(-1)
                     if self.shield.enabled
                     else torch.zeros_like(acts_t, dtype=torch.bool)
                 )
+                det_changed_t = (
+                    det_shielded_t != raw_argmax_t
+                    if self.shield.enabled
+                    else torch.zeros_like(acts_t, dtype=torch.bool)
+                )
+                admissible_changed_t = det_changed_t & (~intervened_t)
 
             acts_e = acts_t.cpu().numpy().reshape(num_envs, n_ag)
             raw_acts_e = raw_argmax_t.cpu().numpy().reshape(num_envs, n_ag)
@@ -869,6 +975,12 @@ class MAPPOTrainer:
             eff_mask_e = eff_mask_t.cpu().numpy().reshape(num_envs, n_ag, self.num_actions)
             intervened_e = (
                 intervened_t.cpu().numpy().reshape(num_envs, n_ag) & was_active_e
+            )
+            det_changed_e = (
+                det_changed_t.cpu().numpy().reshape(num_envs, n_ag) & was_active_e
+            )
+            admissible_changed_e = (
+                admissible_changed_t.cpu().numpy().reshape(num_envs, n_ag) & was_active_e
             )
             belief_probs_e = belief_probs_flat.reshape(num_envs, n_ag, self.config.belief_dim)
 
@@ -941,6 +1053,8 @@ class MAPPOTrainer:
                     shield_mask=shield_mask_e[e],
                     effective_mask=eff_mask_e[e],
                     shield_intervened=intervened_e[e],
+                    det_action_changed=det_changed_e[e],
+                    admissible_action_changed=admissible_changed_e[e],
                     rnn_states=rnn_in_e[e],
                     episode_id=self._vec_episode_ids[e],
                     step_id=self._vec_step_in_ep[e],
@@ -1165,11 +1279,18 @@ class MAPPOTrainer:
                     cost_val_t = torch.zeros(
                         (self.num_agents,), dtype=torch.float32, device=self.device
                     )
+                det_shielded_t = logits_t.argmax(dim=-1)
                 intervened_t = (
                     ~shield_mask_t.gather(-1, raw_argmax_t.unsqueeze(-1)).squeeze(-1)
                     if self.shield.enabled
                     else torch.zeros_like(acts_t, dtype=torch.bool)
                 )
+                det_changed_t = (
+                    det_shielded_t != raw_argmax_t
+                    if self.shield.enabled
+                    else torch.zeros_like(acts_t, dtype=torch.bool)
+                )
+                admissible_changed_t = det_changed_t & (~intervened_t)
 
             acts_np = acts_t.cpu().numpy()
             raw_acts_np = raw_argmax_t.cpu().numpy()
@@ -1179,6 +1300,8 @@ class MAPPOTrainer:
             next_rnn_np = next_rnn_t.cpu().numpy()
             eff_mask_np = eff_mask_t.cpu().numpy()
             intervened_np = intervened_t.cpu().numpy()
+            det_changed_np = det_changed_t.cpu().numpy() & was_active_arr
+            admissible_changed_np = admissible_changed_t.cpu().numpy() & was_active_arr
 
             step_agents = list(env.agents)
             action_dict = {
@@ -1271,6 +1394,8 @@ class MAPPOTrainer:
                 shield_mask=shield_mask_arr,
                 effective_mask=eff_mask_np,
                 shield_intervened=intervened_np,
+                det_action_changed=det_changed_np,
+                admissible_action_changed=admissible_changed_np,
                 rnn_states=rnn_in_np,
                 episode_id=self._episode_id,
                 step_id=self._step_in_ep,
@@ -1349,9 +1474,139 @@ class MAPPOTrainer:
         )
         return self.buffer
 
-    def update(self, buffer: RolloutBuffer | None = None) -> dict[str, float]:
-        """Run PPO/MAPPO optimization epochs with optional belief BCE, cost critic, KL early-stop, and calibration."""
+    @torch.no_grad()
+    def audit_rollout_ratio_consistency(
+        self,
+        buffer: RolloutBuffer | None = None,
+        *,
+        outlier_tol: float = 1e-2,
+    ) -> dict[str, float]:
+        """Replay an entire rollout with frozen parameters and zero RNG side-effects.
+
+        Verifies ``pi_theta(a_t | o_t, h_t) / pi_old(a_t | o_t, h_t) == 1`` across every active
+        decision in ``buffer`` without touching ``self.rng`` or global RNG states.
+        """
         buf = self.buffer if buffer is None else buffer
+        was_training = self.policy.training
+        self.policy.eval()
+        ratios_all: list[np.ndarray] = []
+        try:
+            if self.config.use_recurrent:
+                for mb in buf.iter_sequence_minibatches(
+                    seq_len=self.config.seq_len,
+                    burn_in=self.config.burn_in,
+                    num_minibatches=self.config.num_minibatches,
+                    rng=None,
+                    device=self.device,
+                ):
+                    logits_seq, _, _, _ = self.policy.forward_actor_seq(
+                        mb["obs"],
+                        mb["init_rnn"],
+                        eff_mask_seq=mb["eff_masks"],
+                        env_mask_seq=mb.get("env_masks"),
+                        burn_in_obs=mb["burn_in_obs"],
+                        burn_in_valid=mb["burn_in_valid"],
+                        return_belief=True,
+                        return_raw_logits=True,
+                    )
+                    new_logp = Categorical(logits=logits_seq).log_prob(mb["actions"])
+                    ratio = torch.exp(new_logp - mb["old_logprobs"])
+                    valid_r_t = ratio[mb["valid_mask"]]
+                    if not bool(torch.isfinite(valid_r_t).all().item()):
+                        raise FloatingPointError("Non-finite PPO ratio in rollout consistency audit.")
+                    valid_ratios = valid_r_t.detach().cpu().numpy()
+                    if valid_ratios.size > 0:
+                        ratios_all.append(valid_ratios)
+            else:
+                for mb in buf.iter_flat_minibatches(
+                    self.config.num_minibatches,
+                    None,
+                    device=self.device,
+                ):
+                    logits, _, _, _, _ = self.policy.forward_actor_step(
+                        mb.obs,
+                        env_mask=mb.env_masks if mb.env_masks is not None else mb.eff_masks,
+                        shield_mask=mb.eff_masks,
+                        return_aux=True,
+                    )
+                    new_logp = Categorical(logits=logits).log_prob(mb.actions)
+                    ratio_t = torch.exp(new_logp - mb.old_logprobs)
+                    if not bool(torch.isfinite(ratio_t).all().item()):
+                        raise FloatingPointError("Non-finite PPO ratio in rollout consistency audit.")
+                    ratio = ratio_t.detach().cpu().numpy()
+                    if ratio.size > 0:
+                        ratios_all.append(ratio)
+        finally:
+            self.policy.train(was_training)
+
+        merged = np.concatenate(ratios_all, axis=0) if ratios_all else np.empty((0,), dtype=np.float64)
+        return _summarize_ratio_deviations(
+            merged,
+            clip_eps=self.config.clip_eps,
+            outlier_tol=outlier_tol,
+        )
+
+    def update(
+        self,
+        buffer: RolloutBuffer | None = None,
+        *,
+        completed_episode_costs: Sequence[float] | None = None,
+        completed_episode_coll_costs: Sequence[float] | None = None,
+    ) -> dict[str, Any]:
+        """Run PPO/MAPPO optimization epochs with optional belief BCE, cost critic, KL early-stop, and calibration.
+
+        Lagrangian multiplier updates use strictly complete-episode costs (either collected via
+        ``collect_rollout`` / ``collect_rollout_vec`` in ``self._rollout_ep_costs`` or explicitly
+        supplied via ``completed_episode_costs``). When no episode completed during the rollout,
+        the multiplier is left unchanged and ``lagrangian_updated == 0.0``.
+        """
+        buf = self.buffer if buffer is None else buffer
+
+        # Fail-closed atomic pre-validation of episode/step costs BEFORE touching lr,
+        # policy parameters, optimizer state, update_count, or lagrangian multiplier.
+        ep_costs = (
+            [float(c) for c in completed_episode_costs]
+            if completed_episode_costs is not None
+            else list(self._rollout_ep_costs)
+        )
+        ep_coll_costs = (
+            [float(c) for c in completed_episode_coll_costs]
+            if completed_episode_coll_costs is not None
+            else list(self._rollout_ep_coll_costs)
+        )
+        if any(not math.isfinite(c) for c in ep_costs):
+            raise FloatingPointError(
+                f"Non-finite completed_episode_costs passed to PPO update: {ep_costs!r}"
+            )
+        if any(not math.isfinite(c) for c in ep_coll_costs):
+            raise FloatingPointError(
+                f"Non-finite completed_episode_coll_costs passed to PPO update: {ep_coll_costs!r}"
+            )
+        if ep_costs:
+            pre_mean_episode_cost: float | None = float(np.mean(ep_costs))
+            pre_mean_episode_coll_cost: float | None = (
+                float(np.mean(ep_coll_costs)) if ep_coll_costs else 0.0
+            )
+            if not math.isfinite(pre_mean_episode_cost) or not math.isfinite(pre_mean_episode_coll_cost):
+                raise FloatingPointError(
+                    f"Non-finite episode cost aggregate: mean={pre_mean_episode_cost!r}, "
+                    f"coll={pre_mean_episode_coll_cost!r}"
+                )
+        else:
+            pre_mean_episode_cost = None
+            pre_mean_episode_coll_cost = None
+
+        t_len = buf.ptr
+        active_mask = buf.pre_step_active[:t_len]
+        active_count = int(np.sum(active_mask))
+        pre_mean_step_cost = (
+            float(np.mean(buf.costs[:t_len][active_mask])) if active_count > 0 else 0.0
+        )
+        if not math.isfinite(pre_mean_step_cost):
+            raise FloatingPointError(
+                f"Non-finite mean_step_cost={pre_mean_step_cost!r} during PPO update."
+            )
+
         self.policy.train()
 
         frac = 1.0
@@ -1365,9 +1620,6 @@ class MAPPOTrainer:
             pg["lr"] = base_lr * frac
         cur_lr = float(self.config.lr) * frac
 
-        t_len = buf.ptr
-        active_mask = buf.pre_step_active[:t_len]
-        active_count = int(np.sum(active_mask))
         if active_count == 0:
             return {
                 "policy_loss": 0.0,
@@ -1382,9 +1634,18 @@ class MAPPOTrainer:
                 "active_steps": 0.0,
                 "mean_step_reward": 0.0,
                 "mean_step_cost": float(np.mean(buf.costs[:t_len])) if t_len else 0.0,
-                "mean_episode_cost": 0.0,
-                "mean_episode_coll_cost": 0.0,
+                "mean_episode_cost": None,
+                "mean_episode_coll_cost": None,
+                "rollout_completed_episodes": 0.0,
+                "lagrangian_updated": 0.0,
                 "shield_intervention_rate": 0.0,
+                "nominal_action_blocked_rate": 0.0,
+                "deterministic_action_changed_rate": 0.0,
+                "admissible_action_changed_rate": 0.0,
+                "active_decision_count": 0,
+                "nominal_blocked_count": 0,
+                "decision_changed_count": 0,
+                "admissible_changed_count": 0,
                 "raw_act_dist": [0.0] * self.num_actions,
                 "raw_act_accel_frac": 0.0,
                 "raw_act_brake_frac": 0.0,
@@ -1394,13 +1655,45 @@ class MAPPOTrainer:
                 "lagrangian_lambda": float(self.lagrangian.value),
                 "shield_recalib_count": float(self.shield.recalib_count),
                 "shield_tau0_front_near": float(self.shield.tau0_by_region.get("front_near", 0.0)),
+                "init_ratio_max_dev": 0.0,
+                "init_ratio_mean_dev": 0.0,
+                "init_ratio_p99_dev": 0.0,
+                "init_ratio_outlier_fraction": 0.0,
             }
 
         pg_losses, vf_losses, cvf_losses, bel_losses, shd_imit_losses, entropies, kls, clip_fracs, g_norms = (
             [], [], [], [], [], [], [], [], []
         )
+        # Fail-fast pre-flight finiteness check across the entire active rollout buffer before any optimizer step.
+        active_rows = np.any(active_mask, axis=1)
+        buf_checks: list[tuple[str, np.ndarray]] = [
+            ("obs", buf.obs[:t_len][active_mask]),
+            ("global_states", buf.global_states[:t_len][active_rows]),
+            ("logprobs", buf.logprobs[:t_len][active_mask]),
+            ("rewards", buf.rewards[:t_len][active_mask]),
+            ("costs", buf.costs[:t_len][active_mask]),
+            ("returns", buf.returns[:t_len][active_mask]),
+            ("advantages", buf.advantages[:t_len][active_mask]),
+            ("reward_values", buf.reward_values[:t_len][active_mask]),
+        ]
+        if self.config.use_belief:
+            buf_checks.append(("belief_targets", buf.belief_targets[:t_len][active_mask]))
+        if self.config.use_lagrangian:
+            buf_checks.extend(
+                [
+                    ("cost_returns", buf.cost_returns[:t_len][active_mask]),
+                    ("cost_advantages", buf.cost_advantages[:t_len][active_mask]),
+                    ("cost_values", buf.cost_values[:t_len][active_mask]),
+                ]
+            )
+        for field_name, arr_chk in buf_checks:
+            if not bool(np.isfinite(arr_chk).all()):
+                raise FloatingPointError(
+                    f"Non-finite values detected in rollout buffer field '{field_name}' before PPO update."
+                )
         epochs_ran = 0
         actor_frozen = int(self.update_count) < max(0, int(self.config.freeze_actor_updates))
+        first_mb_ratio_stats: dict[str, float] | None = None
 
         for _ in range(self.config.update_epochs):
             epoch_kls: list[float] = []
@@ -1422,6 +1715,17 @@ class MAPPOTrainer:
                         return_belief=True,
                         return_raw_logits=True,
                     )
+                    valid_bool = mb["valid_mask"]
+                    if not (
+                        bool(torch.isfinite(mb["obs"][valid_bool]).all().item())
+                        and bool(torch.isfinite(mb["old_logprobs"][valid_bool]).all().item())
+                        and bool(torch.isfinite(mb["advantages"][valid_bool]).all().item())
+                        and bool(torch.isfinite(mb["returns"][valid_bool]).all().item())
+                    ):
+                        raise FloatingPointError("Non-finite rollout tensor in recurrent PPO minibatch.")
+                    if not bool(torch.isfinite(logits_seq[valid_bool]).all().item()):
+                        raise FloatingPointError("Non-finite actor logits in recurrent PPO minibatch.")
+
                     dist = Categorical(logits=logits_seq)
                     new_logp = dist.log_prob(mb["actions"])
                     entropy = dist.entropy()
@@ -1435,11 +1739,29 @@ class MAPPOTrainer:
                     )
                     new_val = self.policy.forward_value(obs_flat, gs_flat).reshape(bsz, slen)
 
-                    valid = mb["valid_mask"].float()
+                    valid = valid_bool.float()
                     denom = valid.sum().clamp_min(1.0)
 
                     logratio = new_logp - mb["old_logprobs"]
                     ratio = torch.exp(logratio)
+                    if not bool(torch.isfinite(ratio[valid_bool]).all().item()):
+                        raise FloatingPointError("Non-finite PPO ratio in recurrent minibatch.")
+                    if first_mb_ratio_stats is None:
+                        with torch.no_grad():
+                            first_mb_ratio_stats = _summarize_ratio_deviations(
+                                ratio[valid_bool].detach().cpu().numpy(),
+                                clip_eps=self.config.clip_eps,
+                            )
+                        if self.config.ratio_check_tol is not None and (
+                            (not math.isfinite(first_mb_ratio_stats["init_ratio_max_dev"]))
+                            or first_mb_ratio_stats["init_ratio_max_dev"]
+                            > float(self.config.ratio_check_tol)
+                        ):
+                            raise RuntimeError(
+                                "Pre-update PPO probability ratio mismatch detected on first minibatch: "
+                                f"max_dev={first_mb_ratio_stats['init_ratio_max_dev']:.6g} > "
+                                f"tol={float(self.config.ratio_check_tol):.6g}"
+                            )
                     adv = self.lagrangian.combine_advantages(
                         mb["advantages"], mb["cost_advantages"]
                     )
@@ -1505,11 +1827,14 @@ class MAPPOTrainer:
                         loss = loss + self.config.value_coef * cvf_loss
                         cvf_losses.append(float(cvf_loss.item()))
 
+                    if not bool(torch.isfinite(loss).all().item()):
+                        raise FloatingPointError("Non-finite PPO loss in recurrent minibatch.")
                     self.optimizer.zero_grad()
                     loss.backward()
                     if actor_frozen:
                         for p in self._actor_params:
                             p.grad = None
+                    _assert_finite_policy_grads(self.policy, self.optimizer)
                     gn_actor = (
                         0.0
                         if actor_frozen
@@ -1560,12 +1885,21 @@ class MAPPOTrainer:
                     self.rng,
                     device=self.device,
                 ):
+                    if not (
+                        bool(torch.isfinite(mb.obs).all().item())
+                        and bool(torch.isfinite(mb.old_logprobs).all().item())
+                        and bool(torch.isfinite(mb.advantages).all().item())
+                        and bool(torch.isfinite(mb.returns).all().item())
+                    ):
+                        raise FloatingPointError("Non-finite rollout tensor in flat PPO minibatch.")
                     logits, _, _, _, aux = self.policy.forward_actor_step(
                         mb.obs,
                         env_mask=mb.env_masks if mb.env_masks is not None else mb.eff_masks,
                         shield_mask=mb.eff_masks,
                         return_aux=True,
                     )
+                    if not bool(torch.isfinite(logits).all().item()):
+                        raise FloatingPointError("Non-finite actor logits in flat PPO minibatch.")
                     dist = Categorical(logits=logits)
                     new_logp = dist.log_prob(mb.actions)
                     entropy = dist.entropy().mean()
@@ -1574,6 +1908,24 @@ class MAPPOTrainer:
 
                     logratio = new_logp - mb.old_logprobs
                     ratio = torch.exp(logratio)
+                    if not bool(torch.isfinite(ratio).all().item()):
+                        raise FloatingPointError("Non-finite PPO ratio in flat minibatch.")
+                    if first_mb_ratio_stats is None:
+                        with torch.no_grad():
+                            first_mb_ratio_stats = _summarize_ratio_deviations(
+                                ratio.detach().cpu().numpy(),
+                                clip_eps=self.config.clip_eps,
+                            )
+                        if self.config.ratio_check_tol is not None and (
+                            (not math.isfinite(first_mb_ratio_stats["init_ratio_max_dev"]))
+                            or first_mb_ratio_stats["init_ratio_max_dev"]
+                            > float(self.config.ratio_check_tol)
+                        ):
+                            raise RuntimeError(
+                                "Pre-update PPO probability ratio mismatch detected on first minibatch: "
+                                f"max_dev={first_mb_ratio_stats['init_ratio_max_dev']:.6g} > "
+                                f"tol={float(self.config.ratio_check_tol):.6g}"
+                            )
                     adv = self.lagrangian.combine_advantages(mb.advantages, mb.cost_advantages)
                     pg1 = -adv * ratio
                     pg2 = -adv * torch.clamp(
@@ -1635,11 +1987,14 @@ class MAPPOTrainer:
                         loss = loss + self.config.value_coef * cvf_loss
                         cvf_losses.append(float(cvf_loss.item()))
 
+                    if not bool(torch.isfinite(loss).all().item()):
+                        raise FloatingPointError("Non-finite PPO loss in flat minibatch.")
                     self.optimizer.zero_grad()
                     loss.backward()
                     if actor_frozen:
                         for p in self._actor_params:
                             p.grad = None
+                    _assert_finite_policy_grads(self.policy, self.optimizer)
                     gn_actor = (
                         0.0
                         if actor_frozen
@@ -1691,30 +2046,16 @@ class MAPPOTrainer:
                 break
 
         self.update_count += 1
-        mean_step_cost = float(np.mean(buf.costs[:t_len][active_mask]))
-        if self._rollout_ep_costs:
-            mean_episode_cost = float(np.mean(self._rollout_ep_costs))
-            mean_episode_coll_cost = float(np.mean(self._rollout_ep_coll_costs))
+        mean_step_cost = pre_mean_step_cost
+        if pre_mean_episode_cost is not None:
+            mean_episode_cost: float | None = pre_mean_episode_cost
+            mean_episode_coll_cost: float | None = pre_mean_episode_coll_cost
+            self.lagrangian.update(mean_episode_cost)
+            lagrangian_updated = 1.0
         else:
-            # Fallback for short rollouts or directly populated external buffers:
-            # aggregate per-episode cost from buffer episode_ids normalized by active agents.
-            ep_ids_t = buf.episode_ids[:t_len]
-            unique_eps = np.unique(ep_ids_t)
-            buf_ep_costs: list[float] = []
-            for eid in unique_eps:
-                ep_rows = ep_ids_t == eid
-                ep_act = active_mask[ep_rows]
-                if not np.any(ep_act):
-                    continue
-                n_ag_ep = max(int(np.sum(np.any(ep_act, axis=0))), 1)
-                buf_ep_costs.append(float(np.sum(buf.costs[:t_len][ep_rows][ep_act])) / float(n_ag_ep))
-            if buf_ep_costs:
-                mean_episode_cost = float(np.mean(buf_ep_costs))
-            else:
-                n_seen_partial = max(len(self._cur_ep_seen_avs), 1)
-                mean_episode_cost = float(self._cur_ep_cost_sum) / float(n_seen_partial)
-            mean_episode_coll_cost = 0.0
-        self.lagrangian.update(mean_episode_cost)
+            mean_episode_cost = None
+            mean_episode_coll_cost = None
+            lagrangian_updated = 0.0
 
         raw_active = buf.raw_actions[:t_len][active_mask]
         raw_counts = np.bincount(
@@ -1759,9 +2100,24 @@ class MAPPOTrainer:
             "mean_step_cost": mean_step_cost,
             "mean_episode_cost": mean_episode_cost,
             "mean_episode_coll_cost": mean_episode_coll_cost,
+            "rollout_completed_episodes": float(len(ep_costs)),
+            "lagrangian_updated": lagrangian_updated,
             "shield_intervention_rate": float(
                 np.mean(buf.shield_intervened[:t_len][active_mask])
             ),
+            "nominal_action_blocked_rate": float(
+                np.mean(buf.shield_intervened[:t_len][active_mask])
+            ),
+            "deterministic_action_changed_rate": float(
+                np.mean(buf.det_action_changed[:t_len][active_mask])
+            ),
+            "admissible_action_changed_rate": float(
+                np.mean(buf.admissible_action_changed[:t_len][active_mask])
+            ),
+            "active_decision_count": int(active_count),
+            "nominal_blocked_count": int(np.sum(buf.shield_intervened[:t_len][active_mask])),
+            "decision_changed_count": int(np.sum(buf.det_action_changed[:t_len][active_mask])),
+            "admissible_changed_count": int(np.sum(buf.admissible_action_changed[:t_len][active_mask])),
             "raw_act_dist": raw_act_dist,
             "raw_act_accel_frac": raw_act_accel_frac,
             "raw_act_brake_frac": raw_act_brake_frac,
@@ -1771,13 +2127,45 @@ class MAPPOTrainer:
             "lagrangian_lambda": float(self.lagrangian.value),
             "shield_recalib_count": float(self.shield.recalib_count),
             "shield_tau0_front_near": float(self.shield.tau0_by_region.get("front_near", 0.0)),
+            "init_ratio_max_dev": (
+                first_mb_ratio_stats["init_ratio_max_dev"]
+                if first_mb_ratio_stats is not None
+                else 0.0
+            ),
+            "init_ratio_mean_dev": (
+                first_mb_ratio_stats["init_ratio_mean_dev"]
+                if first_mb_ratio_stats is not None
+                else 0.0
+            ),
+            "init_ratio_p99_dev": (
+                first_mb_ratio_stats["init_ratio_p99_dev"]
+                if first_mb_ratio_stats is not None
+                else 0.0
+            ),
+            "init_ratio_outlier_fraction": (
+                first_mb_ratio_stats["init_ratio_outlier_fraction"]
+                if first_mb_ratio_stats is not None
+                else 0.0
+            ),
         }
 
     def save_checkpoint(self, path: str | Path, *, extra: Mapping[str, Any] | None = None) -> Path:
         dest = Path(path)
         dest.parent.mkdir(parents=True, exist_ok=True)
+        shield_sd = self.shield.state_dict()
+        git_prov = get_git_provenance()
+        cuda_rng_state: list[torch.Tensor] | None = None
+        if torch.cuda.is_available():
+            try:
+                cuda_rng_state = [s.detach().cpu() for s in torch.cuda.get_rng_state_all()]
+            except Exception:
+                cuda_rng_state = None
         payload: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
+            "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION,
+            "git_commit": git_prov["git_commit"],
+            "git_dirty": git_prov["git_dirty"],
+            "config_hash": compute_config_hash(self.config.to_dict()),
             "algo_config": self.config.to_dict(),
             "env_meta": {
                 "obs_dim": self.obs_dim,
@@ -1789,8 +2177,13 @@ class MAPPOTrainer:
             },
             "model_state_dict": self.policy.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
-            "shield_state": self.shield.state_dict(),
+            "shield_state": shield_sd,
+            "calibration_history": shield_sd.get("calibration_history", []),
             "lagrangian_state": self.lagrangian.state_dict(),
+            "numpy_rng_state": self.rng.bit_generator.state,
+            "global_numpy_rng_state": np.random.get_state(),
+            "torch_rng_state": torch.get_rng_state().detach().cpu(),
+            "cuda_rng_state": cuda_rng_state,
             "total_env_steps": self.total_env_steps,
             "total_agent_steps": self.total_agent_steps,
             "update_count": self.update_count,
@@ -1801,25 +2194,58 @@ class MAPPOTrainer:
         return dest
 
     def load_checkpoint(self, path: str | Path) -> dict[str, Any]:
+        """Full resume load: restores model, optimizer (strict), shield+calibration history, Lagrangian, counters, and RNG."""
         ckpt = torch.load(str(path), map_location=self.device, weights_only=False)
         _validate_ckpt_schema(str(ckpt.get("schema_version", "")), self.config)
         self.policy.load_state_dict(ckpt["model_state_dict"])
-        if "optimizer_state_dict" in ckpt:
-            try:
-                self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-            except ValueError:
-                pass
+        if "optimizer_state_dict" not in ckpt or ckpt["optimizer_state_dict"] is None:
+            raise ValueError(
+                f"Checkpoint '{path}' is missing 'optimizer_state_dict'; cannot perform full resume. "
+                "Use load_weights_only() / --init-weights for weight-only initialization."
+            )
+        try:
+            self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        except ValueError as exc:
+            raise ValueError(
+                f"Failed to restore optimizer state from '{path}' during resume: {exc}. "
+                "Use load_weights_only() / --init-weights if parameter groups intentionally changed."
+            ) from exc
         if "shield_state" in ckpt and isinstance(ckpt["shield_state"], Mapping):
-            self.shield.load_state_dict(ckpt["shield_state"])
+            shield_state = dict(ckpt["shield_state"])
+            if "calibration_history" not in shield_state and "calibration_history" in ckpt:
+                shield_state["calibration_history"] = ckpt["calibration_history"]
+            self.shield.load_state_dict(shield_state, restore_calibration_history=True)
+        elif "calibration_history" in ckpt:
+            self.shield.load_state_dict(
+                {"calibration_history": ckpt["calibration_history"]},
+                restore_calibration_history=True,
+            )
         if "lagrangian_state" in ckpt and isinstance(ckpt["lagrangian_state"], Mapping):
             self.lagrangian.load_state_dict(ckpt["lagrangian_state"])
+        if "numpy_rng_state" in ckpt and isinstance(ckpt["numpy_rng_state"], Mapping):
+            self.rng.bit_generator.state = dict(ckpt["numpy_rng_state"])
+        if "global_numpy_rng_state" in ckpt and ckpt["global_numpy_rng_state"] is not None:
+            np.random.set_state(ckpt["global_numpy_rng_state"])
+        if "torch_rng_state" in ckpt and ckpt["torch_rng_state"] is not None:
+            t_state = ckpt["torch_rng_state"]
+            if isinstance(t_state, torch.Tensor):
+                torch.set_rng_state(t_state.detach().to(device="cpu", dtype=torch.uint8))
+        cuda_states = ckpt.get("cuda_rng_state")
+        if cuda_states is not None and torch.cuda.is_available():
+            if isinstance(cuda_states, (list, tuple)) and len(cuda_states) == torch.cuda.device_count():
+                torch.cuda.set_rng_state_all(
+                    [s.detach().to(device="cpu", dtype=torch.uint8) for s in cuda_states]
+                )
         self.total_env_steps = int(ckpt.get("total_env_steps", 0))
         self.total_agent_steps = int(ckpt.get("total_agent_steps", 0))
         self.update_count = int(ckpt.get("update_count", 0))
         return ckpt
 
     def load_weights_only(self, path: str | Path) -> dict[str, Any]:
-        """Load model (and shield/lagrangian state if enabled) for curriculum transfer with step=0."""
+        """Load model (and shield thresholds / lagrangian value if enabled) for curriculum transfer with step=0.
+
+        Intentionally does NOT restore optimizer state, RNG state, calibration history queue, or step counters.
+        """
         ckpt = torch.load(str(path), map_location=self.device, weights_only=False)
         _validate_ckpt_schema(str(ckpt.get("schema_version", "")), self.config)
         self.policy.load_state_dict(ckpt["model_state_dict"])
@@ -1828,7 +2254,7 @@ class MAPPOTrainer:
             and "shield_state" in ckpt
             and isinstance(ckpt["shield_state"], Mapping)
         ):
-            self.shield.load_state_dict(ckpt["shield_state"])
+            self.shield.load_state_dict(ckpt["shield_state"], restore_calibration_history=False)
         if (
             self.config.use_lagrangian
             and "lagrangian_state" in ckpt

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 import json
+import math
 from pathlib import Path
 import sys
 import time
@@ -23,141 +24,99 @@ if str(REPO_ROOT) not in sys.path:
 from marl_decision.algos import AlgoConfig, MAPPOTrainer
 from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
 from marl_decision.envs.vec_env import SubprocAVCyclistVecEnv
-from marl_decision.utils.config import load_config
+from marl_decision.protocol import (
+    AV_MOTOR_PER_100_GATE,
+    AV_PASS_GATE_PCT,
+    AV_TIMEOUT_GATE_PCT,
+    CYC_DRAC_GATE_MPS2,
+    CYC_TTC3_GATE_PCT,
+    IN_JUNC_STOP_GATE_S,
+    GateStatus,
+    Stage3GateReport,
+    check_stage3_gates,
+    compute_composite_selection_score,
+)
+from marl_decision.provenance import (
+    MANIFEST_FILENAME,
+    build_experiment_manifest,
+    compute_config_hash,
+    compute_file_sha256,
+    compute_resume_config_hash,
+    extract_algo_signature,
+    get_git_provenance,
+    resolve_train_experiment_configs,
+    validate_run_dir_reuse,
+)
 from marl_decision.utils.progress import ProgressBar
 from scripts.run_baseline import evaluate_baseline
 
 
-#: Stage 3 exit gate constants (frozen in Block 1b).
-#: Total MaxDRAC (median + cap share) and Total Coll / HDV-HDV are secondary diagnostics.
-CYC_DRAC_GATE_MPS2: float = 8.0
-AV_MOTOR_PER_100_GATE: float = 1.0
-AV_PASS_GATE_PCT: float = 90.0
-AV_TIMEOUT_GATE_PCT: float = 32.0
-IN_JUNC_STOP_GATE_S: float = 5.0
-CYC_TTC3_GATE_PCT: float = 7.0
+def _safe_eval_stat(
+    eval_summary: Mapping[str, Any],
+    key: str,
+    field: str = "mean",
+) -> float | None:
+    """Safely extract a finite scalar from ``eval_summary[key][field]`` without KeyError."""
+    if not isinstance(eval_summary, Mapping):
+        return None
+    sub = eval_summary.get(key)
+    if not isinstance(sub, Mapping):
+        return None
+    raw = sub.get(field)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
 
 
-def _extract_gate_metrics(eval_summary: Mapping[str, Any]) -> dict[str, float]:
-    """Extract normalized gate metrics from an ``aggregate_metrics()`` summary dict."""
-    av_pass = float(eval_summary.get("av_passing_rate_pct", {}).get("mean") or 0.0)
-    cyc_coll = float(eval_summary.get("cyclist_collision_rate_pct", {}).get("mean") or 0.0)
-    gridlock = float(eval_summary.get("gridlock_rate_pct", {}).get("mean") or 0.0)
-    timeout = float(eval_summary.get("av_timeout_rate_pct", {}).get("mean") or 0.0)
-    in_junc_stop = float(eval_summary.get("av_in_junction_stop_time_s", {}).get("mean") or 0.0)
-    cyc_ttc3 = float(eval_summary.get("av_cyclist_ttc_risk_rate_pct", {}).get("mean") or 0.0)
-    cyc_drac_dict = eval_summary.get("av_cyclist_max_drac_mps2", {})
-    cyc_drac_mean = float(cyc_drac_dict.get("mean") or 0.0)
-    raw_cyc_p95 = cyc_drac_dict.get("p95")
-    missing_cyc_drac_p95 = raw_cyc_p95 is None
-    cyc_drac_p95 = float(raw_cyc_p95) if raw_cyc_p95 is not None else cyc_drac_mean
-
-    pair_totals = eval_summary.get("collision_pair_totals")
-    n_eps = int(
-        eval_summary.get("av_passing_rate_pct", {}).get("count")
-        or eval_summary.get("collision_rate_pct", {}).get("count")
-        or 100
-    )
-    if isinstance(pair_totals, Mapping) and any(k in pair_totals for k in ("av_av", "av_hdv")):
-        missing_pair_totals = False
-        av_motor_count = int(pair_totals.get("av_av", 0)) + int(pair_totals.get("av_hdv", 0))
-        av_motor_per_100 = 100.0 * float(av_motor_count) / float(max(1, n_eps))
-    else:
-        missing_pair_totals = True
-        av_inv_rate = eval_summary.get("av_involved_collision_rate_pct", {}).get("mean")
-        if av_inv_rate is not None:
-            av_motor_per_100 = float(av_inv_rate)
-            av_motor_count = int(round(av_motor_per_100 * float(n_eps) / 100.0))
-        else:
-            av_motor_count = 0
-            av_motor_per_100 = 0.0
-
-    return {
-        "av_pass": av_pass,
-        "cyc_coll": cyc_coll,
-        "av_motor_count": float(av_motor_count),
-        "av_motor_per_100": av_motor_per_100,
-        "missing_pair_totals": 1.0 if missing_pair_totals else 0.0,
-        "missing_cyc_drac_p95": 1.0 if missing_cyc_drac_p95 else 0.0,
-        "n_eps": float(n_eps),
-        "gridlock": gridlock,
-        "timeout": timeout,
-        "in_junc_stop": in_junc_stop,
-        "cyc_ttc3": cyc_ttc3,
-        "cyc_drac_mean": cyc_drac_mean,
-        "cyc_drac_p95": cyc_drac_p95,
-    }
+def _fmt_eval_stat(
+    eval_summary: Mapping[str, Any],
+    key: str,
+    field: str = "mean",
+    fmt: str = ".2f",
+    suffix: str = "",
+) -> str:
+    val = _safe_eval_stat(eval_summary, key, field)
+    return f"{val:{fmt}}{suffix}" if val is not None else "INVALID"
 
 
-def check_eval_hard_constraints(eval_summary: Mapping[str, Any]) -> tuple[bool, list[str]]:
-    """Check Stage 3 hard exit constraints.
+def check_eval_hard_constraints(
+    eval_summary: Mapping[str, Any],
+    *,
+    expected_episodes: int | None = None,
+) -> tuple[bool, list[str]]:
+    """Check Stage 3 hard exit constraints via the unified ``protocol.check_stage3_gates``."""
+    rep = check_stage3_gates(eval_summary, expected_episodes=expected_episodes)
+    return rep.passed, list(rep.failed_reasons)
 
-    Hard gates:
-    - CycC == 0%
-    - AV motor (av_av + av_hdv) <= 1 / 100 episodes (ignores HDV-HDV background crashes;
-      never silently passes when collision_pair_totals is missing)
-    - Gridlock == 0%
-    - AVPass >= 90%
-    - Timeout <= 32%
-    - InJStop <= 5.0 s
-    - CycTTC<3s <= 7.0%
-    - CycDRAC mean < 8.0 AND CycDRAC p95 < 8.0 (never silently falls back to mean)
+
+def compute_eval_selection_key(
+    eval_summary: Mapping[str, Any],
+    *,
+    expected_episodes: int | None = None,
+) -> tuple[tuple[int, float] | None, Stage3GateReport]:
+    """Return lexicographic ``(int(feasible), composite_score)`` key or ``None`` for ``INVALID_DATA``."""
+    return compute_composite_selection_score(eval_summary, expected_episodes=expected_episodes)
+
+
+def compute_eval_selection_score(
+    eval_summary: Mapping[str, Any],
+    *,
+    expected_episodes: int | None = None,
+) -> float:
+    """Scalar compatibility wrapper around ``compute_eval_selection_key``.
+
+    Returns ``-inf`` for ``INVALID_DATA`` so corrupt evaluations can never beat valid models.
+    For strict model selection, prefer lexicographic comparison via ``compute_eval_selection_key``.
     """
-    m = _extract_gate_metrics(eval_summary)
-    reasons: list[str] = []
-    if m["cyc_coll"] > 1e-9:
-        reasons.append(f"CycC={m['cyc_coll']:.1f}%>0%")
-    if m["missing_pair_totals"] > 0.5:
-        reasons.append("missing collision_pair_totals")
-    elif m["av_motor_per_100"] > AV_MOTOR_PER_100_GATE + 1e-9:
-        reasons.append(f"AVMotor={int(m['av_motor_count'])}/{int(m['n_eps'])}>1/100")
-    if m["gridlock"] > 1e-9:
-        reasons.append(f"Gridlock={m['gridlock']:.1f}%>0%")
-    if m["av_pass"] < AV_PASS_GATE_PCT - 1e-9:
-        reasons.append(f"AVPass={m['av_pass']:.1f}%<{AV_PASS_GATE_PCT:g}%")
-    if m["timeout"] > AV_TIMEOUT_GATE_PCT + 1e-9:
-        reasons.append(f"TO={m['timeout']:.1f}%>{AV_TIMEOUT_GATE_PCT:g}%")
-    if m["in_junc_stop"] > IN_JUNC_STOP_GATE_S + 1e-9:
-        reasons.append(f"InJStop={m['in_junc_stop']:.2f}s>{IN_JUNC_STOP_GATE_S:g}s")
-    if m["cyc_ttc3"] > CYC_TTC3_GATE_PCT + 1e-9:
-        reasons.append(f"CycTTC3={m['cyc_ttc3']:.2f}%>{CYC_TTC3_GATE_PCT:g}%")
-    if m["cyc_drac_mean"] >= CYC_DRAC_GATE_MPS2:
-        reasons.append(f"CycDRAC={m['cyc_drac_mean']:.2f}>={CYC_DRAC_GATE_MPS2:g}")
-    if m["missing_cyc_drac_p95"] > 0.5:
-        reasons.append("missing CycDRACp95")
-    elif m["cyc_drac_p95"] >= CYC_DRAC_GATE_MPS2:
-        reasons.append(f"CycDRACp95={m['cyc_drac_p95']:.2f}>={CYC_DRAC_GATE_MPS2:g}")
-    return (len(reasons) == 0), reasons
-
-
-def compute_eval_selection_score(eval_summary: Mapping[str, Any]) -> float:
-    """Two-tier hard-constraint selection score (feasible checkpoints always dominate infeasible ones)."""
-    ret = float(eval_summary.get("mean_av_return", {}).get("mean") or 0.0)
-    m = _extract_gate_metrics(eval_summary)
-
-    feasible, _ = check_eval_hard_constraints(eval_summary)
-    pass_shortfall = max(0.0, AV_PASS_GATE_PCT - m["av_pass"])
-    to_excess = max(0.0, m["timeout"] - AV_TIMEOUT_GATE_PCT)
-    inj_excess = max(0.0, m["in_junc_stop"] - IN_JUNC_STOP_GATE_S)
-    cycttc_excess = max(0.0, m["cyc_ttc3"] - CYC_TTC3_GATE_PCT)
-    av_motor_excess = max(0.0, m["av_motor_per_100"] - AV_MOTOR_PER_100_GATE)
-    cyc_drac_excess = max(0.0, m["cyc_drac_mean"] - CYC_DRAC_GATE_MPS2) + max(
-        0.0, m["cyc_drac_p95"] - CYC_DRAC_GATE_MPS2
-    )
-    composite = (
-        ret
-        + 0.25 * m["av_pass"]
-        - 2.50 * m["cyc_coll"]
-        - 2.00 * av_motor_excess
-        - 2.00 * m["gridlock"]
-        - 0.30 * m["timeout"]
-        - 0.50 * pass_shortfall
-        - 0.50 * to_excess
-        - 0.80 * inj_excess
-        - 0.80 * cycttc_excess
-        - 2.00 * cyc_drac_excess
-    )
-    return (1000.0 + composite) if feasible else composite
+    key, _ = compute_eval_selection_key(eval_summary, expected_episodes=expected_episodes)
+    if key is None:
+        return -float("inf")
+    feasible_int, composite = key
+    return (1000.0 + composite) if feasible_int else composite
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -193,6 +152,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=("libsumo", "traci"),
     )
     parser.add_argument("--run-dir", type=str, default=None)
+    parser.add_argument(
+        "--overwrite-run-dir",
+        action="store_true",
+        help="Allow starting a fresh run in an existing non-empty --run-dir by removing stale weights/logs/evals first.",
+    )
+    parser.add_argument(
+        "--allow-stale-reuse",
+        action="store_true",
+        help="Override run_manifest provenance check when resuming from a legacy or mismatched directory.",
+    )
     parser.add_argument(
         "--resume",
         type=str,
@@ -254,22 +223,16 @@ def train(argv: Sequence[str] | None = None) -> Path:
     torch.manual_seed(int(args.seed))
     np.random.seed(int(args.seed))
 
-    env_cfg = load_config(args.env_config)
-    algo_raw = load_config(args.algo_config)
-    if args.total_timesteps is not None:
-        algo_raw["total_timesteps"] = int(args.total_timesteps)
-    if args.rollout_steps is not None:
-        algo_raw["rollout_steps"] = int(args.rollout_steps)
-    if args.eval_interval is not None:
-        algo_raw["eval_interval_updates"] = int(args.eval_interval)
-    if args.eval_episodes is not None:
-        algo_raw["eval_episodes"] = int(args.eval_episodes)
-    if args.freeze_actor_updates is not None:
-        algo_raw["freeze_actor_updates"] = int(args.freeze_actor_updates)
-    if args.device is not None:
-        algo_raw["device"] = str(args.device)
-
-    algo_cfg = AlgoConfig.from_dict(algo_raw)
+    env_cfg, algo_cfg, config_hash = resolve_train_experiment_configs(
+        args.env_config,
+        args.algo_config,
+        total_timesteps=args.total_timesteps,
+        rollout_steps=args.rollout_steps,
+        eval_interval=args.eval_interval,
+        eval_episodes=args.eval_episodes,
+        freeze_actor_updates=args.freeze_actor_updates,
+        device=args.device,
+    )
     num_envs = max(1, int(args.num_envs))
     eval_workers = (
         max(1, int(args.eval_workers)) if args.eval_workers is not None else num_envs
@@ -277,6 +240,114 @@ def train(argv: Sequence[str] | None = None) -> Path:
     scenario_name = str(env_cfg.get("scenario", {}).get("name", "utbm"))
     default_run_dir = Path("outputs/runs") / f"{algo_cfg.algo}_{scenario_name}_s{args.seed}"
     run_dir = Path(args.run_dir) if args.run_dir is not None else default_run_dir
+    git_prov = get_git_provenance(REPO_ROOT)
+    resume_config_hash = compute_resume_config_hash(env_cfg, algo_cfg)
+    algo_signature = extract_algo_signature(algo_cfg)
+    env_config_hash = compute_config_hash(env_cfg)
+
+    prior_output_markers = (
+        [
+            run_dir / "best_model.pt",
+            run_dir / "latest.pt",
+            run_dir / "metrics.jsonl",
+            run_dir / "resolved_config.json",
+            *sorted(run_dir.glob("eval_*.json")),
+        ]
+        if run_dir.exists()
+        else []
+    )
+    existing_outputs = [p for p in prior_output_markers if p.exists()]
+    manifest_path = run_dir / MANIFEST_FILENAME
+
+    if args.resume:
+        resume_path = Path(args.resume)
+        if not resume_path.is_file():
+            raise FileNotFoundError(f"Resume checkpoint not found: '{resume_path}'")
+        source_dir = resume_path.resolve().parent
+        target_dir = run_dir.resolve()
+        if not args.allow_stale_reuse and source_dir != target_dir:
+            raise RuntimeError(
+                f"Refusing cross-directory --resume from '{resume_path}' into different "
+                f"run_dir '{run_dir}'. Use --resume strictly to continue the same experiment "
+                "directory, or use --init-weights to initialize a new experiment from existing weights."
+            )
+        ok_src, src_reason = validate_run_dir_reuse(
+            source_dir,
+            expected_git_commit=git_prov["git_commit"],
+            expected_config_hash=config_hash,
+            expected_training_seed=int(args.seed),
+            expected_resume_config_hash=resume_config_hash,
+            allow_horizon_extension=True,
+            allow_stale_reuse=bool(args.allow_stale_reuse),
+        )
+        if not ok_src:
+            raise RuntimeError(
+                f"Refusing to resume in incompatible run_dir '{source_dir}': {src_reason}"
+            )
+        if not args.allow_stale_reuse:
+            try:
+                resume_ckpt_raw = torch.load(str(resume_path), map_location="cpu", weights_only=False)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Failed to read resume checkpoint '{resume_path}' before starting: {exc}"
+                ) from exc
+            if not isinstance(resume_ckpt_raw, Mapping):
+                raise RuntimeError(f"Invalid resume checkpoint format in '{resume_path}'.")
+            if isinstance(resume_ckpt_raw.get("algo_config"), Mapping):
+                ckpt_sig = extract_algo_signature(resume_ckpt_raw["algo_config"])
+                if ckpt_sig != algo_signature:
+                    raise RuntimeError(
+                        f"Refusing to resume '{resume_path}': checkpoint algo_signature {ckpt_sig} "
+                        f"!= current algo_signature {algo_signature}. Use --init-weights for cross-config transfer."
+                    )
+            ckpt_extra = resume_ckpt_raw.get("extra")
+            if isinstance(ckpt_extra, Mapping):
+                ckpt_git = ckpt_extra.get("git_commit")
+                if ckpt_git and str(ckpt_git) != str(git_prov["git_commit"]):
+                    raise RuntimeError(
+                        f"Refusing to resume '{resume_path}': checkpoint git_commit '{ckpt_git}' "
+                        f"!= current '{git_prov['git_commit']}'."
+                    )
+        if source_dir != target_dir:
+            ok_reuse, reuse_reason = validate_run_dir_reuse(
+                run_dir,
+                expected_git_commit=git_prov["git_commit"],
+                expected_config_hash=config_hash,
+                expected_training_seed=int(args.seed),
+                expected_resume_config_hash=resume_config_hash,
+                allow_horizon_extension=True,
+                allow_stale_reuse=bool(args.allow_stale_reuse),
+            )
+            if not ok_reuse:
+                raise RuntimeError(
+                    f"Refusing to resume in incompatible run_dir '{run_dir}': {reuse_reason}"
+                )
+    else:
+        if args.overwrite_run_dir:
+            for stale_p in [*existing_outputs, manifest_path]:
+                if stale_p.exists():
+                    stale_p.unlink()
+        elif existing_outputs:
+            found_names = ", ".join(p.name for p in existing_outputs)
+            raise RuntimeError(
+                f"Refusing to start a fresh training run in existing run_dir '{run_dir}' "
+                f"containing prior artifacts ({found_names}). Use a new --run-dir, pass "
+                "--resume <ckpt> to continue, or pass --overwrite-run-dir to clear prior artifacts."
+            )
+        elif manifest_path.exists():
+            ok_man, man_reason = validate_run_dir_reuse(
+                run_dir,
+                expected_git_commit=git_prov["git_commit"],
+                expected_config_hash=config_hash,
+                expected_training_seed=int(args.seed),
+                allow_stale_reuse=bool(args.allow_stale_reuse),
+            )
+            if not ok_man:
+                raise RuntimeError(
+                    f"Refusing to start in run_dir '{run_dir}' with incompatible '{MANIFEST_FILENAME}': "
+                    f"{man_reason}"
+                )
+
     run_dir.mkdir(parents=True, exist_ok=True)
 
     resolved_cfg = {
@@ -288,11 +359,49 @@ def train(argv: Sequence[str] | None = None) -> Path:
         "eval_workers": eval_workers,
         "resume": args.resume,
         "init_weights": args.init_weights,
+        "resumed_from": args.resume,
+        "resume_note": (
+            "Resumed weights, optimizer, lagrangian, shield calibration history and RNG states; "
+            "environment episodes restart cleanly (not bit-identical to uninterrupted run)."
+            if args.resume
+            else None
+        ),
+        "git_commit": git_prov["git_commit"],
+        "git_branch": git_prov["git_branch"],
+        "git_dirty": git_prov["git_dirty"],
+        "config_hash": config_hash,
+        "resume_config_hash": resume_config_hash,
+        "env_config_hash": env_config_hash,
+        "algo_signature": algo_signature,
         "env": env_cfg,
         "algo": algo_cfg.to_dict(),
     }
     (run_dir / "resolved_config.json").write_text(
         json.dumps(resolved_cfg, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    eval_seed_default = (
+        int(algo_cfg.eval_seed) if algo_cfg.eval_seed is not None else int(args.seed) + 10000
+    )
+    run_manifest = build_experiment_manifest(
+        config_obj={"env": env_cfg, "algo": algo_cfg.to_dict()},
+        training_seed=int(args.seed),
+        evaluation_seed=eval_seed_default,
+        num_episodes=int(algo_cfg.eval_episodes),
+        checkpoint_path=(run_dir / "best_model.pt") if (args.resume and (run_dir / "best_model.pt").is_file()) else None,
+        repo_root=REPO_ROOT,
+        extra={
+            "scenario": scenario_name,
+            "env_config_path": str(args.env_config),
+            "algo_config_path": str(args.algo_config),
+            "env_config_hash": env_config_hash,
+            "resume_config_hash": resume_config_hash,
+            "algo_signature": algo_signature,
+            "resumed_from": args.resume,
+        },
+    )
+    (run_dir / MANIFEST_FILENAME).write_text(
+        json.dumps(run_manifest, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
 
@@ -349,17 +458,64 @@ def train(argv: Sequence[str] | None = None) -> Path:
     best_ckpt = run_dir / "best_model.pt"
     metrics_path = run_dir / "metrics.jsonl"
     best_eval_score = -float("inf")
+    best_selection_key: tuple[int, float] | None = None
+    eval_attempts = 0
+    invalid_eval_attempts = 0
 
     if args.resume:
         trainer.load_checkpoint(args.resume)
         if best_ckpt.exists():
             best_raw = torch.load(str(best_ckpt), map_location="cpu", weights_only=False)
             extra_best = best_raw.get("extra", {})
-            if isinstance(extra_best, Mapping):
-                if "eval_score" in extra_best and extra_best["eval_score"] is not None:
-                    best_eval_score = float(extra_best["eval_score"])
+            if isinstance(extra_best, Mapping) and (
+                extra_best.get("eval_gate_status") != GateStatus.INVALID_DATA.value
+            ):
+                saved_key = extra_best.get("eval_selection_key")
+                raw_score = extra_best.get("eval_score")
+                finite_raw_score: float | None = None
+                if raw_score is not None and not isinstance(raw_score, bool):
+                    try:
+                        sc_f = float(raw_score)
+                        if math.isfinite(sc_f):
+                            finite_raw_score = sc_f
+                    except (TypeError, ValueError):
+                        finite_raw_score = None
+
+                if (
+                    isinstance(saved_key, (list, tuple))
+                    and len(saved_key) == 2
+                    and saved_key[0] is not None
+                    and saved_key[1] is not None
+                    and math.isfinite(float(saved_key[1]))
+                ):
+                    key_from_saved = (int(saved_key[0]), float(saved_key[1]))
+                    derived_score = (
+                        (1000.0 + key_from_saved[1]) if key_from_saved[0] else key_from_saved[1]
+                    )
+                    if finite_raw_score is not None and abs(finite_raw_score - derived_score) > 1e-3:
+                        feas_prev = bool(key_from_saved[0])
+                        comp_prev = (
+                            finite_raw_score - 1000.0 if feas_prev else finite_raw_score
+                        )
+                        best_selection_key = (1 if feas_prev else 0, comp_prev)
+                        best_eval_score = finite_raw_score
+                    else:
+                        best_selection_key = key_from_saved
+                        best_eval_score = derived_score
                 elif "eval" in extra_best and isinstance(extra_best["eval"], Mapping):
-                    best_eval_score = compute_eval_selection_score(extra_best["eval"])
+                    recomputed_key, _ = compute_eval_selection_key(extra_best["eval"])
+                    if recomputed_key is not None:
+                        best_selection_key = recomputed_key
+                        best_eval_score = (
+                            (1000.0 + recomputed_key[1])
+                            if recomputed_key[0]
+                            else recomputed_key[1]
+                        )
+                elif finite_raw_score is not None:
+                    best_eval_score = finite_raw_score
+                    feas_prev = bool(extra_best.get("eval_feasible", False))
+                    comp_prev = best_eval_score - 1000.0 if feas_prev else best_eval_score
+                    best_selection_key = (1 if feas_prev else 0, comp_prev)
     elif args.init_weights:
         trainer.load_weights_only(args.init_weights)
 
@@ -413,7 +569,12 @@ def train(argv: Sequence[str] | None = None) -> Path:
 
             if writer is not None:
                 for k, v in log_row.items():
-                    if isinstance(v, (int, float)) and k != "update":
+                    if (
+                        isinstance(v, (int, float))
+                        and not isinstance(v, bool)
+                        and k != "update"
+                        and math.isfinite(float(v))
+                    ):
                         writer.add_scalar(f"train/{k}", float(v), trainer.total_env_steps)
                 raw_dist = log_row.get("raw_act_dist")
                 if isinstance(raw_dist, list):
@@ -434,8 +595,14 @@ def train(argv: Sequence[str] | None = None) -> Path:
             if algo_cfg.use_shield:
                 extra_msg += f" shd={100.0 * stats['shield_intervention_rate']:.1f}%"
             if algo_cfg.use_lagrangian:
+                ep_c_val = stats.get("mean_episode_cost")
+                ep_c_str = (
+                    f"{float(ep_c_val):.4f}"
+                    if (ep_c_val is not None and math.isfinite(float(ep_c_val)))
+                    else "n/a"
+                )
                 extra_msg += (
-                    f" ep_cost={stats['mean_episode_cost']:.4f}"
+                    f" ep_cost={ep_c_str}"
                     f" lam={stats['lagrangian_lambda']:.2f}"
                 )
 
@@ -455,14 +622,19 @@ def train(argv: Sequence[str] | None = None) -> Path:
                     ),
                 )
 
-            if (
-                algo_cfg.eval_episodes > 0
-                and trainer.total_env_steps >= int(algo_cfg.eval_min_steps)
+            should_periodic_eval = (
+                trainer.total_env_steps >= int(algo_cfg.eval_min_steps)
                 and (
                     trainer.update_count % max(1, algo_cfg.eval_interval_updates) == 0
                     or trainer.total_env_steps >= algo_cfg.total_timesteps
                 )
-            ):
+            )
+            should_final_eval = (
+                trainer.total_env_steps >= algo_cfg.total_timesteps
+                and eval_attempts == 0
+                and not best_ckpt.exists()
+            )
+            if algo_cfg.eval_episodes > 0 and (should_periodic_eval or should_final_eval):
                 trainer.save_checkpoint(latest_ckpt, extra={"metrics": log_row})
                 # Close single-process training env before single-process libsumo eval
                 # (avoid process-level libsumo singleton collision; subprocess workers stay isolated).
@@ -487,69 +659,82 @@ def train(argv: Sequence[str] | None = None) -> Path:
                     num_workers=eval_workers,
                 )
                 log_row["eval"] = eval_summary
-                feasible, infeasible_reasons = check_eval_hard_constraints(eval_summary)
-                eval_score = compute_eval_selection_score(eval_summary)
-                log_row["eval_score"] = round(eval_score, 4)
+                eval_attempts += 1
+                selection_key, gate_report = compute_eval_selection_key(
+                    eval_summary,
+                    expected_episodes=algo_cfg.eval_episodes,
+                )
+                if gate_report.status is GateStatus.INVALID_DATA or selection_key is None:
+                    invalid_eval_attempts += 1
+                feasible = gate_report.passed
+                infeasible_reasons = list(gate_report.failed_reasons)
+                eval_score = (
+                    (1000.0 + selection_key[1])
+                    if (selection_key is not None and selection_key[0])
+                    else (selection_key[1] if selection_key is not None else -float("inf"))
+                )
+                log_row["eval_gate_status"] = gate_report.status.value
+                log_row["eval_selection_key"] = (
+                    list(selection_key) if selection_key is not None else None
+                )
+                log_row["eval_score"] = (
+                    round(eval_score, 4) if selection_key is not None else None
+                )
                 log_row["eval_feasible"] = feasible
                 log_row["eval_infeasible_reasons"] = infeasible_reasons
-                if eval_score >= best_eval_score:
+                if (
+                    gate_report.status in (GateStatus.VALID_PASS, GateStatus.VALID_FAIL)
+                    and selection_key is not None
+                    and (best_selection_key is None or selection_key >= best_selection_key)
+                ):
+                    best_selection_key = selection_key
                     best_eval_score = eval_score
                     trainer.save_checkpoint(
                         best_ckpt,
                         extra={
                             "eval": eval_summary,
+                            "eval_gate_status": gate_report.status.value,
+                            "eval_selection_key": list(selection_key),
                             "eval_score": eval_score,
                             "eval_feasible": feasible,
                             "eval_infeasible_reasons": infeasible_reasons,
                             "eval_seed": eval_seed,
+                            "config_hash": config_hash,
+                            "git_commit": git_prov["git_commit"],
                         },
                     )
+                    run_manifest["checkpoint_sha256"] = compute_file_sha256(best_ckpt)
+                    (run_dir / MANIFEST_FILENAME).write_text(
+                        json.dumps(run_manifest, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
                 if writer is not None:
-                    writer.add_scalar(
-                        "eval/mean_av_return",
-                        float(eval_summary["mean_av_return"]["mean"] or 0.0),
-                        trainer.total_env_steps,
-                    )
-                    writer.add_scalar(
-                        "eval/selection_score",
-                        eval_score,
-                        trainer.total_env_steps,
-                    )
-                    writer.add_scalar(
-                        "eval/av_passing_rate",
-                        float(eval_summary["av_passing_rate_pct"]["mean"] or 0.0),
-                        trainer.total_env_steps,
-                    )
-                    writer.add_scalar(
-                        "eval/collision_rate_pct",
-                        float(eval_summary["collision_rate_pct"]["mean"] or 0.0),
-                        trainer.total_env_steps,
-                    )
-                    writer.add_scalar(
-                        "eval/cyclist_collision_rate_pct",
-                        float(eval_summary["cyclist_collision_rate_pct"]["mean"] or 0.0),
-                        trainer.total_env_steps,
-                    )
-                    writer.add_scalar(
-                        "eval/max_drac_mps2",
-                        float(eval_summary["max_drac_mps2"]["mean"] or 0.0),
-                        trainer.total_env_steps,
-                    )
-                    writer.add_scalar(
-                        "eval/max_drac_p95_mps2",
-                        float(eval_summary["max_drac_mps2"].get("p95") or 0.0),
-                        trainer.total_env_steps,
-                    )
-                    writer.add_scalar(
-                        "eval/av_cyclist_max_drac_mps2",
-                        float(eval_summary.get("av_cyclist_max_drac_mps2", {}).get("mean") or 0.0),
-                        trainer.total_env_steps,
-                    )
-                    writer.add_scalar(
-                        "eval/shield_intervention_rate_pct",
-                        float(eval_summary["shield_intervention_rate_pct"]["mean"] or 0.0),
-                        trainer.total_env_steps,
-                    )
+                    tb_pairs = [
+                        ("eval/mean_av_return", _safe_eval_stat(eval_summary, "mean_av_return")),
+                        ("eval/selection_score", eval_score if math.isfinite(eval_score) else None),
+                        ("eval/av_passing_rate", _safe_eval_stat(eval_summary, "av_passing_rate_pct")),
+                        ("eval/collision_rate_pct", _safe_eval_stat(eval_summary, "collision_rate_pct")),
+                        (
+                            "eval/cyclist_collision_rate_pct",
+                            _safe_eval_stat(eval_summary, "cyclist_collision_rate_pct"),
+                        ),
+                        ("eval/max_drac_mps2", _safe_eval_stat(eval_summary, "max_drac_mps2")),
+                        (
+                            "eval/max_drac_p95_mps2",
+                            _safe_eval_stat(eval_summary, "max_drac_mps2", "p95"),
+                        ),
+                        (
+                            "eval/av_cyclist_max_drac_mps2",
+                            _safe_eval_stat(eval_summary, "av_cyclist_max_drac_mps2"),
+                        ),
+                        (
+                            "eval/shield_intervention_rate_pct",
+                            _safe_eval_stat(eval_summary, "shield_intervention_rate_pct"),
+                        ),
+                    ]
+                    for tag, val_tb in tb_pairs:
+                        if val_tb is not None and math.isfinite(val_tb):
+                            writer.add_scalar(tag, float(val_tb), trainer.total_env_steps)
                 if close_for_eval and trainer.total_env_steps < algo_cfg.total_timesteps:
                     env = AVCyclistParallelEnv(
                         env_cfg,
@@ -557,28 +742,39 @@ def train(argv: Sequence[str] | None = None) -> Path:
                         control_mode="rl",
                         gui=False,
                     )
-                feas_tag = (
-                    "FEASIBLE"
-                    if feasible
-                    else f"INFEASIBLE({','.join(infeasible_reasons)}; fallback)"
+                if gate_report.status is GateStatus.INVALID_DATA:
+                    feas_tag = f"INVALID_DATA({','.join(infeasible_reasons)}; skipped)"
+                elif feasible:
+                    feas_tag = "FEASIBLE"
+                else:
+                    feas_tag = f"INFEASIBLE({','.join(infeasible_reasons)}; fallback)"
+                raw_pairs = eval_summary.get("collision_pair_totals") if isinstance(eval_summary, Mapping) else None
+                pair_str = (
+                    ",".join(
+                        f"{k}:{v}"
+                        for k, v in raw_pairs.items()
+                        if isinstance(v, int) and not isinstance(v, bool) and v > 0
+                    )
+                    or "none"
+                    if isinstance(raw_pairs, Mapping)
+                    else "INVALID"
                 )
-                pair_tot = eval_summary.get("collision_pair_totals", {})
-                pair_str = ",".join(f"{k}:{v}" for k, v in pair_tot.items() if v > 0) or "none"
+                score_str = f"{eval_score:.2f}" if math.isfinite(eval_score) else "INVALID"
                 eval_msg = (
                     f"[eval @ {trainer.total_env_steps}/{algo_cfg.total_timesteps} | {algo_cfg.eval_episodes}ep s={eval_seed}] "
-                    f"AVPass={eval_summary['av_passing_rate_pct']['mean']:.1f}% "
-                    f"TO={eval_summary['av_timeout_rate_pct']['mean']:.1f}% "
-                    f"Coll={eval_summary['collision_rate_pct']['mean']:.1f}% "
-                    f"CycC={eval_summary['cyclist_collision_rate_pct']['mean']:.1f}% "
-                    f"CycDRAC(m/p95)={float(eval_summary.get('av_cyclist_max_drac_mps2', {}).get('mean') or 0.0):.2f}/"
-                    f"{float(eval_summary.get('av_cyclist_max_drac_mps2', {}).get('p95') or 0.0):.2f} "
-                    f"CycTTC3={float(eval_summary.get('av_cyclist_ttc_risk_rate_pct', {}).get('mean') or 0.0):.2f}% "
-                    f"InJ={float(eval_summary.get('av_in_junction_stop_time_s', {}).get('mean') or 0.0):.2f}s "
-                    f"DRAC(med/cap)={float(eval_summary['max_drac_mps2'].get('p50') or 0.0):.2f}/"
-                    f"{float(eval_summary['max_drac_mps2'].get('cap_share_pct') or 0.0):.0f}% "
-                    f"Shd={eval_summary['shield_intervention_rate_pct']['mean']:.1f}% "
-                    f"Pairs={pair_str} Ret={eval_summary['mean_av_return']['mean']:.2f} "
-                    f"Score={eval_score:.2f} [{feas_tag}]"
+                    f"AVPass={_fmt_eval_stat(eval_summary, 'av_passing_rate_pct', fmt='.1f', suffix='%')} "
+                    f"TO={_fmt_eval_stat(eval_summary, 'av_timeout_rate_pct', fmt='.1f', suffix='%')} "
+                    f"Coll={_fmt_eval_stat(eval_summary, 'collision_rate_pct', fmt='.1f', suffix='%')} "
+                    f"CycC={_fmt_eval_stat(eval_summary, 'cyclist_collision_rate_pct', fmt='.1f', suffix='%')} "
+                    f"CycDRAC(m/p95)={_fmt_eval_stat(eval_summary, 'av_cyclist_max_drac_mps2', 'mean', fmt='.2f')}/"
+                    f"{_fmt_eval_stat(eval_summary, 'av_cyclist_max_drac_mps2', 'p95', fmt='.2f')} "
+                    f"CycTTC3={_fmt_eval_stat(eval_summary, 'av_cyclist_ttc_risk_rate_pct', fmt='.2f', suffix='%')} "
+                    f"InJ={_fmt_eval_stat(eval_summary, 'av_in_junction_stop_time_s', fmt='.2f', suffix='s')} "
+                    f"DRAC(med/cap)={_fmt_eval_stat(eval_summary, 'max_drac_mps2', 'p50', fmt='.2f')}/"
+                    f"{_fmt_eval_stat(eval_summary, 'max_drac_mps2', 'cap_share_pct', fmt='.0f', suffix='%')} "
+                    f"Shd={_fmt_eval_stat(eval_summary, 'shield_intervention_rate_pct', fmt='.1f', suffix='%')} "
+                    f"Pairs={pair_str} Ret={_fmt_eval_stat(eval_summary, 'mean_av_return', fmt='.2f')} "
+                    f"Score={score_str} [{feas_tag}]"
                 )
                 if use_progress:
                     bar.write(eval_msg)
@@ -593,8 +789,18 @@ def train(argv: Sequence[str] | None = None) -> Path:
             latest_ckpt,
             extra={"metrics": last_log_row} if last_log_row is not None else None,
         )
-        if not best_ckpt.exists():
-            trainer.save_checkpoint(best_ckpt, extra={"eval_score": best_eval_score})
+        run_manifest["checkpoint_sha256"] = compute_file_sha256(
+            best_ckpt if best_ckpt.exists() else None
+        )
+        (run_dir / MANIFEST_FILENAME).write_text(
+            json.dumps(run_manifest, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        if eval_attempts > 0 and best_selection_key is None and not best_ckpt.exists():
+            raise RuntimeError(
+                f"All {eval_attempts} periodic evaluation(s) returned INVALID_DATA; "
+                "saved latest.pt only and refused to write an invalid best_model.pt."
+            )
     finally:
         bar.close()
         env.close()
