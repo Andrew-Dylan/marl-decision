@@ -13,6 +13,10 @@ from torch.distributions import Categorical
 
 from marl_decision.algos.belief import BeliefModule
 from marl_decision.algos.config import AlgoConfig
+from marl_decision.algos.shield.projection import (
+    apply_action_mask_and_projection,
+    ordered_shield_project_logits,
+)
 from marl_decision.algos.stubs import ensure_feasible_mask_torch
 
 
@@ -21,75 +25,6 @@ def _orthogonal_init(module: nn.Module, gain: float = math.sqrt(2.0)) -> None:
         nn.init.orthogonal_(module.weight, gain=gain)
         if module.bias is not None:
             nn.init.zeros_(module.bias)
-
-
-def ordered_shield_project_logits(
-    env_masked_logits: torch.Tensor,
-    eff_mask: torch.Tensor,
-) -> torch.Tensor:
-    """Project blocked probabilities onto the nearest safe ordered action without amplifying tail noise.
-
-    Transfers shield-blocked lateral mass ``(lane_left/lane_right -> keep/decel/yield_stop)``
-    and cascades blocked upper longitudinal mass down ``strong_accel(2) -> accel(1) -> keep(0)
-    -> decel(3) -> yield_stop(4)`` using purely functional ops safe for autograd.
-    """
-    safe = ensure_feasible_mask_torch(eff_mask)
-    n_act = int(env_masked_logits.shape[-1])
-    if n_act < 5:
-        return env_masked_logits.masked_fill(~safe, -1e9)
-
-    probs = torch.softmax(env_masked_logits, dim=-1)
-    safe_f = safe.to(probs.dtype)
-    not_safe_f = 1.0 - safe_f
-    cols = [probs[..., idx] for idx in range(n_act)]
-    sf = [safe_f[..., idx] for idx in range(n_act)]
-    nf = [not_safe_f[..., idx] for idx in range(n_act)]
-
-    if n_act >= 9:
-        # Fine-grained 9-action layout:
-        # 0:keep, 1:accel, 2:strong_accel, 3:decel, 4:yield_stop,
-        # 5:lane_left, 6:lane_right, 7:mild_accel, 8:mild_decel
-        for lc in (5, 6):
-            blk_lc = cols[lc] * nf[lc]
-            cols[lc] = cols[lc] * sf[lc]
-            to_0 = blk_lc * sf[0]
-            rem_0 = blk_lc - to_0
-            to_8 = rem_0 * sf[8]
-            rem_8 = rem_0 - to_8
-            to_3 = rem_8 * sf[3]
-            rem_3 = rem_8 - to_3
-            cols[0] = cols[0] + to_0
-            cols[8] = cols[8] + to_8
-            cols[3] = cols[3] + to_3
-            cols[4] = cols[4] + rem_3
-
-        for src, dst in ((2, 1), (1, 7), (7, 0), (0, 8), (8, 3), (3, 4)):
-            moved = cols[src] * nf[src]
-            cols[src] = cols[src] * sf[src]
-            cols[dst] = cols[dst] + moved
-    else:
-        for lc in range(5, n_act):
-            blk_lc = cols[lc] * nf[lc]
-            cols[lc] = cols[lc] * sf[lc]
-            to_0 = blk_lc * sf[0]
-            rem_0 = blk_lc - to_0
-            to_3 = rem_0 * sf[3]
-            rem_3 = rem_0 - to_3
-            cols[0] = cols[0] + to_0
-            cols[3] = cols[3] + to_3
-            cols[4] = cols[4] + rem_3
-
-        for src, dst in ((2, 1), (1, 0), (0, 3), (3, 4)):
-            moved = cols[src] * nf[src]
-            cols[src] = cols[src] * sf[src]
-            cols[dst] = cols[dst] + moved
-
-    p_stack = torch.stack(cols, dim=-1)
-    p_safe = p_stack * safe_f
-    row_sum = p_safe.sum(dim=-1, keepdim=True)
-    uniform_fallback = safe_f / safe_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
-    p_norm = torch.where(row_sum > 1e-8, p_safe / row_sum.clamp_min(1e-8), uniform_fallback)
-    return torch.log(p_norm.clamp_min(1e-12)).masked_fill(~safe, -1e9)
 
 
 class MLPEncoder(nn.Module):
@@ -378,35 +313,13 @@ class ActorCriticPolicy(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Map encoded features (+ belief) to masked action logits, unshielded argmax, and effective mask."""
         raw_logits = self.actor_head(self._actor_input(feat, belief_logits))
-        use_ord_proj = bool(self.config.use_shield and self.config.shield_ordered_projection)
-        if env_mask is not None and self.config.use_action_mask:
-            env_feasible = ensure_feasible_mask_torch(env_mask)
-            env_masked_logits = raw_logits.masked_fill(~env_feasible, -1e9)
-            raw_argmax = env_masked_logits.argmax(dim=-1)
-            combined = env_feasible if shield_mask is None else (env_feasible & shield_mask.bool())
-            eff_mask = ensure_feasible_mask_torch(combined)
-            if shield_mask is not None and use_ord_proj:
-                if torch.equal(eff_mask, env_feasible):
-                    masked_logits = torch.log_softmax(env_masked_logits, dim=-1).masked_fill(
-                        ~eff_mask, -1e9
-                    )
-                else:
-                    masked_logits = ordered_shield_project_logits(env_masked_logits, eff_mask)
-            else:
-                masked_logits = raw_logits.masked_fill(~eff_mask, -1e9)
-        else:
-            env_masked_logits = raw_logits
-            raw_argmax = raw_logits.argmax(dim=-1)
-            if shield_mask is not None:
-                eff_mask = ensure_feasible_mask_torch(shield_mask.bool())
-                if use_ord_proj:
-                    masked_logits = ordered_shield_project_logits(env_masked_logits, eff_mask)
-                else:
-                    masked_logits = raw_logits.masked_fill(~eff_mask, -1e9)
-            else:
-                eff_mask = torch.ones_like(raw_logits, dtype=torch.bool)
-                masked_logits = raw_logits
-        return masked_logits, raw_argmax, eff_mask, env_masked_logits
+        return apply_action_mask_and_projection(
+            raw_logits,
+            use_action_mask=bool(self.config.use_action_mask),
+            use_ordered_projection=bool(self.config.use_shield and self.config.shield_ordered_projection),
+            env_mask=env_mask,
+            shield_mask=shield_mask,
+        )
 
     def forward_actor_step(
         self,
@@ -481,19 +394,13 @@ class ActorCriticPolicy(nn.Module):
             self.belief_module(feat_seq) if self.belief_module is not None else None
         )
         raw_logits = self.actor_head(self._actor_input(feat_seq, belief_logits_seq))
-        if env_mask_seq is not None and self.config.use_action_mask:
-            env_safe = ensure_feasible_mask_torch(env_mask_seq)
-            env_masked_logits = raw_logits.masked_fill(~env_safe, -1e9)
-        else:
-            env_masked_logits = raw_logits
-        if eff_mask_seq is not None and self.config.use_action_mask:
-            safe_mask = ensure_feasible_mask_torch(eff_mask_seq)
-            if self.config.use_shield and self.config.shield_ordered_projection:
-                logits = ordered_shield_project_logits(env_masked_logits, safe_mask)
-            else:
-                logits = raw_logits.masked_fill(~safe_mask, -1e9)
-        else:
-            logits = raw_logits
+        logits, _, _, env_masked_logits = apply_action_mask_and_projection(
+            raw_logits,
+            use_action_mask=bool(self.config.use_action_mask),
+            use_ordered_projection=bool(self.config.use_shield and self.config.shield_ordered_projection),
+            env_mask=env_mask_seq,
+            eff_mask=eff_mask_seq,
+        )
         if return_belief and return_raw_logits:
             return logits, final_rnn, belief_logits_seq, env_masked_logits
         if return_belief:

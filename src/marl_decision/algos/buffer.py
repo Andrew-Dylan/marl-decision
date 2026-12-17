@@ -36,7 +36,7 @@ class RolloutBatch:
     advantages: torch.Tensor
     old_values: torch.Tensor
     eff_masks: torch.Tensor
-    belief_targets: torch.Tensor
+    belief_targets: torch.Tensor | None
     cost_returns: torch.Tensor
     cost_advantages: torch.Tensor
     old_cost_values: torch.Tensor
@@ -56,6 +56,7 @@ class RolloutBuffer:
         num_actions: int,
         rnn_hidden_dim: int,
         belief_dim: int = 18,
+        use_belief: bool = True,
     ) -> None:
         self.rollout_steps = int(rollout_steps)
         self.num_agents = int(num_agents)
@@ -64,6 +65,7 @@ class RolloutBuffer:
         self.num_actions = int(num_actions)
         self.rnn_hidden_dim = int(rnn_hidden_dim)
         self.belief_dim = int(belief_dim)
+        self.use_belief = bool(use_belief)
 
         t_max, n_ag = self.rollout_steps, self.num_agents
         self.obs = np.zeros((t_max, n_ag, self.obs_dim), dtype=np.float32)
@@ -92,8 +94,12 @@ class RolloutBuffer:
         self.det_action_changed = np.zeros((t_max, n_ag), dtype=bool)
         self.admissible_action_changed = np.zeros((t_max, n_ag), dtype=bool)
 
-        self.belief_targets = np.zeros((t_max, n_ag, self.belief_dim), dtype=np.float32)
-        self.belief_preds = np.zeros((t_max, n_ag, self.belief_dim), dtype=np.float32)
+        self.belief_targets: np.ndarray | None = (
+            np.zeros((t_max, n_ag, self.belief_dim), dtype=np.float32) if self.use_belief else None
+        )
+        self.belief_preds: np.ndarray | None = (
+            np.zeros((t_max, n_ag, self.belief_dim), dtype=np.float32) if self.use_belief else None
+        )
         self.rnn_states = np.zeros((t_max, n_ag, self.rnn_hidden_dim), dtype=np.float32)
 
         self.episode_ids = np.zeros((t_max,), dtype=np.int32)
@@ -183,14 +189,16 @@ class RolloutBuffer:
         else:
             self.admissible_action_changed[t].fill(False)
         self.rnn_states[t] = rnn_states
-        if belief_targets is not None:
-            self.belief_targets[t] = belief_targets
-        else:
-            self.belief_targets[t].fill(0.0)
-        if belief_preds is not None:
-            self.belief_preds[t] = belief_preds
-        else:
-            self.belief_preds[t].fill(0.0)
+        if self.belief_targets is not None:
+            if belief_targets is not None:
+                self.belief_targets[t] = belief_targets
+            else:
+                self.belief_targets[t].fill(0.0)
+        if self.belief_preds is not None:
+            if belief_preds is not None:
+                self.belief_preds[t] = belief_preds
+            else:
+                self.belief_preds[t].fill(0.0)
         self.episode_ids[t] = int(episode_id)
         self.step_ids[t] = int(step_id)
 
@@ -388,8 +396,12 @@ class RolloutBuffer:
                 advantages=torch.as_tensor(self.advantages[ts, ags], dtype=torch.float32, device=device),
                 old_values=torch.as_tensor(self.reward_values[ts, ags], dtype=torch.float32, device=device),
                 eff_masks=torch.as_tensor(self.effective_mask[ts, ags], dtype=torch.bool, device=device),
-                belief_targets=torch.as_tensor(
-                    self.belief_targets[ts, ags], dtype=torch.float32, device=device
+                belief_targets=(
+                    torch.as_tensor(
+                        self.belief_targets[ts, ags], dtype=torch.float32, device=device
+                    )
+                    if self.belief_targets is not None
+                    else None
                 ),
                 cost_returns=torch.as_tensor(
                     self.cost_returns[ts, ags], dtype=torch.float32, device=device
@@ -477,7 +489,11 @@ class RolloutBuffer:
             cost_ret_b = np.zeros((bsz, s_len), dtype=np.float32)
             cost_adv_b = np.zeros((bsz, s_len), dtype=np.float32)
             cost_val_b = np.zeros((bsz, s_len), dtype=np.float32)
-            bel_b = np.zeros((bsz, s_len, self.belief_dim), dtype=np.float32)
+            bel_b = (
+                np.zeros((bsz, s_len, self.belief_dim), dtype=np.float32)
+                if self.belief_targets is not None
+                else None
+            )
             mask_b = np.ones((bsz, s_len, self.num_actions), dtype=bool)
             env_mask_b = np.ones((bsz, s_len, self.num_actions), dtype=bool)
             valid_b = np.zeros((bsz, s_len), dtype=bool)
@@ -499,7 +515,8 @@ class RolloutBuffer:
                 cost_ret_b[bi, :chunk_k] = self.cost_returns[c_start:c_end, ag]
                 cost_adv_b[bi, :chunk_k] = self.cost_advantages[c_start:c_end, ag]
                 cost_val_b[bi, :chunk_k] = self.cost_values[c_start:c_end, ag]
-                bel_b[bi, :chunk_k] = self.belief_targets[c_start:c_end, ag]
+                if bel_b is not None and self.belief_targets is not None:
+                    bel_b[bi, :chunk_k] = self.belief_targets[c_start:c_end, ag]
                 mask_b[bi, :chunk_k] = self.effective_mask[c_start:c_end, ag]
                 env_mask_b[bi, :chunk_k] = self.env_action_mask[c_start:c_end, ag]
                 valid_b[bi, :chunk_k] = True
@@ -527,7 +544,11 @@ class RolloutBuffer:
                 "cost_returns": torch.as_tensor(cost_ret_b, dtype=torch.float32, device=device),
                 "cost_advantages": torch.as_tensor(cost_adv_b, dtype=torch.float32, device=device),
                 "old_cost_values": torch.as_tensor(cost_val_b, dtype=torch.float32, device=device),
-                "belief_targets": torch.as_tensor(bel_b, dtype=torch.float32, device=device),
+                "belief_targets": (
+                    torch.as_tensor(bel_b, dtype=torch.float32, device=device)
+                    if bel_b is not None
+                    else None
+                ),
                 "eff_masks": torch.as_tensor(mask_b, dtype=torch.bool, device=device),
                 "env_masks": torch.as_tensor(env_mask_b, dtype=torch.bool, device=device),
                 "valid_mask": torch.as_tensor(valid_b, dtype=torch.bool, device=device),

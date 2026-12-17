@@ -1,0 +1,19 @@
+# Lean candidate main preset (P7): EntityAttn-GRU + Early Smooth Ordered Shield + Shield Internalization.
+# Disables Lagrangian / Cost Critic (use_lagrangian: false) and occlusion belief (use_belief: false).
+# Retains mappo_south_av_cyc.yaml untouched for full compatibility with prior checkpoints.
+inherits: mappo_south_av_cyc.yaml
+
+use_recurrent: true
+use_entity_attn: true
+
+use_shield: true
+shield_ordered_projection: true
+shield_early_smooth_yield: true
+shield_imitation_coef: 0.008
+
+use_lagrangian: false
+use_belief: false
+belief_loss_coef: 0.0
+
+total_timesteps: 614400
+eval_interval_updates: 30

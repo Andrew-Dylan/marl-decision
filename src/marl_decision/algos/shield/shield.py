@@ -1,0 +1,372 @@
+"""Modular pre-sampling safety shield orchestrator.
+
+Delegates to dedicated submodules:
+- ``cyclist_risk.py``: Layer 1a visible cyclist kinematic/CPA/hook/junction sweeps
+- ``vehicle_risk.py``: Layer 1b visible motor-vehicle guards & junction-entry speed cap
+- ``belief_gate.py``: Layer 2 isolated legacy occlusion belief gate (lazy when ``use_belief=False``)
+- ``hysteresis.py``: Longitudinal anti-chatter hold/release state machine
+- ``recovery.py``: Layer 3 anti-mid-block-parking recovery guard
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import numpy as np
+
+from marl_decision.algos.config import AlgoConfig
+from marl_decision.algos.shield.belief_gate import BeliefConformalGate
+from marl_decision.algos.shield.cyclist_risk import evaluate_visible_cyclist_risk
+from marl_decision.algos.shield.hysteresis import (
+    apply_longitudinal_hysteresis,
+    enforce_longitudinal_tier,
+    longitudinal_tier,
+)
+from marl_decision.algos.shield.recovery import (
+    apply_midblock_stall_recovery,
+    is_midblock_stall_candidate,
+)
+from marl_decision.algos.shield.types import (
+    ACT_ACCEL,
+    ACT_DECEL,
+    ACT_KEEP,
+    ACT_LANE_LEFT,
+    ACT_LANE_RIGHT,
+    ACT_MILD_ACCEL,
+    ACT_MILD_DECEL,
+    ACT_STRONG_ACCEL,
+    ACT_YIELD_STOP,
+    RiskFlags,
+    block_actions,
+    build_action_sets,
+    parse_ego_context,
+)
+from marl_decision.algos.shield.vehicle_risk import evaluate_visible_vehicle_risk
+
+
+class PreSamplingShield:
+    """Discrete pre-sampling safety shield operating on ego-observable features (and optional belief)."""
+
+    ACT_KEEP: int = ACT_KEEP
+    ACT_ACCEL: int = ACT_ACCEL
+    ACT_STRONG_ACCEL: int = ACT_STRONG_ACCEL
+    ACT_DECEL: int = ACT_DECEL
+    ACT_YIELD_STOP: int = ACT_YIELD_STOP
+    ACT_LANE_LEFT: int = ACT_LANE_LEFT
+    ACT_LANE_RIGHT: int = ACT_LANE_RIGHT
+    ACT_MILD_ACCEL: int = ACT_MILD_ACCEL
+    ACT_MILD_DECEL: int = ACT_MILD_DECEL
+
+    ACTIONABLE_REGIONS: tuple[str, ...] = BeliefConformalGate.ACTIONABLE_REGIONS
+
+    def __init__(
+        self,
+        algo_cfg: AlgoConfig | None = None,
+        *,
+        enabled: bool | None = None,
+        belief_dim: int | None = None,
+        obs_dim: int = 92,
+        num_actions: int = 7,
+        ego_dim: int = 11,
+        max_cyclists: int = 4,
+        max_vehicles: int = 5,
+        max_speed: float = 13.89,
+        perception_range: float = 60.0,
+        ttc_horizon: float = 5.0,
+    ) -> None:
+        cfg = algo_cfg if algo_cfg is not None else AlgoConfig()
+        self.enabled = bool(cfg.use_shield if enabled is None else enabled)
+        self.use_belief = bool(cfg.use_belief)
+        self.belief_dim = int(cfg.belief_dim if belief_dim is None else belief_dim)
+        self.obs_dim = int(obs_dim)
+        self.num_actions = int(num_actions)
+        self.ego_dim = int(ego_dim)
+        self.max_cyclists = int(max_cyclists)
+        self.max_vehicles = int(max_vehicles)
+        total_slots = max(1, self.max_cyclists + self.max_vehicles)
+        rem = self.obs_dim - self.ego_dim
+        self.slot_dim = rem // total_slots if rem > 0 and rem % total_slots == 0 else 9
+        self.max_speed = float(max_speed)
+        self.perception_range = float(perception_range)
+        self.ttc_horizon = float(ttc_horizon)
+
+        self.ttc_threshold = float(cfg.shield_ttc_threshold)
+        self.hard_ttc_threshold = min(float(cfg.shield_hard_ttc_threshold), self.ttc_threshold)
+        self.min_headway_m = float(cfg.shield_min_headway_m)
+        self.alpha = float(np.clip(float(cfg.shield_conformal_alpha), 0.01, 0.50))
+        self.creep_speed_mps = float(cfg.shield_creep_speed_mps)
+        self.min_calib_episodes = max(1, int(cfg.shield_min_calib_episodes))
+        self.early_smooth_yield = bool(getattr(cfg, "shield_early_smooth_yield", False))
+        self.static_calib = bool(cfg.shield_static_calib)
+        self.motor_vehicle_gating = bool(cfg.shield_motor_vehicle_gating)
+        self.hysteresis_steps = max(0, int(cfg.shield_hysteresis_steps))
+        self._hyst_state: dict[str, tuple[int, int]] = {}
+
+        # Isolated legacy belief gate: skips polar-grid allocation when use_belief=False
+        self._belief_gate = BeliefConformalGate(
+            use_belief=self.use_belief,
+            belief_dim=self.belief_dim,
+            num_actions=self.num_actions,
+            alpha=self.alpha,
+            creep_speed_mps=self.creep_speed_mps,
+            default_tau0=float(cfg.shield_default_tau0),
+            default_tau1=float(cfg.shield_default_tau1),
+            calib_window_episodes=int(cfg.shield_calib_window_episodes),
+            min_calib_episodes=self.min_calib_episodes,
+            static_calib=self.static_calib,
+        )
+
+    @property
+    def belief_gate_initialized(self) -> bool:
+        return self._belief_gate.is_initialized
+
+    @property
+    def region_masks(self) -> dict[str, np.ndarray]:
+        return self._belief_gate.region_masks
+
+    @property
+    def tau0_by_region(self) -> dict[str, float]:
+        return self._belief_gate.tau0_by_region
+
+    @property
+    def tau1_by_region(self) -> dict[str, float]:
+        return self._belief_gate.tau1_by_region
+
+    @property
+    def recalib_count(self) -> int:
+        return self._belief_gate.recalib_count
+
+    @recalib_count.setter
+    def recalib_count(self, value: int) -> None:
+        self._belief_gate.recalib_count = int(value)
+
+    @property
+    def _calib_episodes(self):
+        return self._belief_gate._calib_episodes
+
+    def _block(self, mask_row: np.ndarray, action_indices: tuple[int, ...]) -> None:
+        block_actions(mask_row, action_indices, self.num_actions)
+
+    def reset_hysteresis(self, agent_ids: Sequence[str] | None = None) -> None:
+        """Clear per-agent longitudinal mask hysteresis state at episode boundaries."""
+        if agent_ids is None:
+            self._hyst_state.clear()
+        else:
+            for aid in agent_ids:
+                self._hyst_state.pop(str(aid), None)
+
+    def _longitudinal_tier(self, mask_row: np.ndarray) -> int:
+        return longitudinal_tier(mask_row, self.num_actions)
+
+    def _enforce_tier(self, mask_row: np.ndarray, tier: int) -> None:
+        enforce_longitudinal_tier(mask_row, tier, self.num_actions)
+
+    def evaluate_masks(
+        self,
+        obs: np.ndarray,
+        env_mask: np.ndarray,
+        *,
+        belief_probs: np.ndarray | None = None,
+        active_mask: np.ndarray | None = None,
+        agent_ids: Sequence[str] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return ``(shield_mask, visible_shield_mask, belief_shield_mask)`` boolean arrays."""
+        env_b = np.asarray(env_mask, dtype=bool)
+        if not self.enabled:
+            ones = np.ones_like(env_b, dtype=bool)
+            return ones, ones.copy(), ones.copy()
+
+        obs_arr = np.asarray(obs, dtype=np.float32)
+        is_1d = obs_arr.ndim == 1
+        obs_2d = obs_arr[None, :] if is_1d else obs_arr
+        env_2d = env_b[None, :] if (is_1d and env_b.ndim == 1) else env_b
+        bsz = obs_2d.shape[0]
+
+        bel_2d: np.ndarray | None = None
+        if belief_probs is not None:
+            b_arr = np.asarray(belief_probs, dtype=np.float32)
+            bel_2d = b_arr[None, :] if (is_1d and b_arr.ndim == 1) else b_arr
+
+        act_2d: np.ndarray | None = None
+        if active_mask is not None:
+            a_arr = np.asarray(active_mask, dtype=bool)
+            act_2d = a_arr[None] if (is_1d and a_arr.ndim == 0) else a_arr.reshape(-1)
+
+        vis_mask = np.ones((bsz, self.num_actions), dtype=bool)
+        bel_mask = np.ones((bsz, self.num_actions), dtype=bool)
+        midblock_stall_flags = [False] * bsz
+
+        cyc_start = self.ego_dim
+        veh_start = self.ego_dim + self.max_cyclists * self.slot_dim
+        acts = build_action_sets(self.num_actions)
+        obs_rows = obs_2d.tolist()
+        bel_rows = bel_2d.tolist() if bel_2d is not None else None
+
+        for i in range(bsz):
+            if act_2d is not None and not bool(act_2d[i]):
+                continue
+            row = obs_rows[i]
+            ctx = parse_ego_context(
+                row,
+                ego_dim=self.ego_dim,
+                max_speed=self.max_speed,
+                perception_range=self.perception_range,
+                ttc_threshold=self.ttc_threshold,
+                hard_ttc_threshold=self.hard_ttc_threshold,
+                ttc_horizon=self.ttc_horizon,
+            )
+            if ctx is None:
+                continue
+
+            flags = RiskFlags()
+
+            # Layer 1a: Visible cyclists
+            evaluate_visible_cyclist_risk(
+                row,
+                vis_mask[i],
+                ctx,
+                acts,
+                flags,
+                cyc_start=cyc_start,
+                max_cyclists=self.max_cyclists,
+                slot_dim=self.slot_dim,
+                obs_dim=self.obs_dim,
+                perception_range=self.perception_range,
+                num_actions=self.num_actions,
+                early_smooth_yield=self.early_smooth_yield,
+            )
+
+            # Layer 1b: Visible motorized vehicles + junction-entry speed cap
+            evaluate_visible_vehicle_risk(
+                row,
+                vis_mask[i],
+                ctx,
+                acts,
+                flags,
+                veh_start=veh_start,
+                max_vehicles=self.max_vehicles,
+                slot_dim=self.slot_dim,
+                obs_dim=self.obs_dim,
+                perception_range=self.perception_range,
+                num_actions=self.num_actions,
+                min_headway_m=self.min_headway_m,
+                motor_vehicle_gating=self.motor_vehicle_gating,
+                early_smooth_yield=self.early_smooth_yield,
+            )
+
+            # Layer 2 (isolated legacy): Occlusion belief gate (skipped when belief_probs is None)
+            if bel_rows is not None:
+                self._belief_gate.evaluate_row(
+                    bel_rows[i],
+                    vis_mask[i],
+                    bel_mask[i],
+                    ctx,
+                    acts,
+                    has_occluder_35m=flags.has_occluder_35m,
+                )
+
+            # Invariant: emergency yield_stop always permitted in vis_mask / bel_mask
+            if 0 <= self.ACT_YIELD_STOP < self.num_actions:
+                vis_mask[i, self.ACT_YIELD_STOP] = True
+                bel_mask[i, self.ACT_YIELD_STOP] = True
+
+            if is_midblock_stall_candidate(ctx, flags):
+                midblock_stall_flags[i] = True
+
+        comb_mask = vis_mask & bel_mask
+
+        # Longitudinal hysteresis anti-chatter
+        apply_longitudinal_hysteresis(
+            comb_mask,
+            obs_2d,
+            hyst_state=self._hyst_state,
+            hysteresis_steps=self.hysteresis_steps,
+            num_actions=self.num_actions,
+            max_speed=self.max_speed,
+            agent_ids=agent_ids,
+            act_2d=act_2d,
+            bel_rows=bel_rows,
+            has_front_belief_alert=(
+                self._belief_gate.has_front_alert if bel_rows is not None else None
+            ),
+        )
+
+        # Layer 3: Anti-mid-block-parking recovery guard
+        apply_midblock_stall_recovery(
+            comb_mask,
+            env_2d,
+            midblock_stall_flags,
+            self.num_actions,
+        )
+
+        if is_1d:
+            return comb_mask[0], vis_mask[0], bel_mask[0]
+        return comb_mask, vis_mask, bel_mask
+
+    def get_shield_mask(
+        self,
+        obs: np.ndarray,
+        env_mask: np.ndarray,
+        *,
+        belief_probs: np.ndarray | None = None,
+        active_mask: np.ndarray | None = None,
+        agent_ids: Sequence[str] | None = None,
+    ) -> np.ndarray:
+        """Convenience wrapper returning combined ``shield_mask`` matching ``env_mask.shape``."""
+        comb_mask, _, _ = self.evaluate_masks(
+            obs,
+            env_mask,
+            belief_probs=belief_probs,
+            active_mask=active_mask,
+            agent_ids=agent_ids,
+        )
+        return comb_mask
+
+    def region_max_probs(self, belief_probs: np.ndarray) -> dict[str, float]:
+        return self._belief_gate.region_max_probs(belief_probs)
+
+    def record_episode(
+        self,
+        belief_probs: np.ndarray,
+        belief_targets: np.ndarray,
+    ) -> None:
+        self._belief_gate.record_episode(
+            belief_probs,
+            belief_targets,
+            shield_enabled=self.enabled,
+        )
+
+    def recalibrate(
+        self,
+        rng: np.random.Generator | None = None,
+    ) -> dict[str, float]:
+        return self._belief_gate.recalibrate(shield_enabled=self.enabled, rng=rng)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "belief_dim": self.belief_dim,
+            "tau0_by_region": dict(self._belief_gate.tau0_by_region),
+            "tau1_by_region": dict(self._belief_gate.tau1_by_region),
+            "recalib_count": int(self._belief_gate.recalib_count),
+            "static_calib": bool(self.static_calib),
+            "calibration_history": [
+                (
+                    np.asarray(probs, dtype=np.float32).copy(),
+                    np.asarray(targs, dtype=np.float32).copy(),
+                )
+                for probs, targs in self._belief_gate._calib_episodes
+            ],
+        }
+
+    def load_state_dict(
+        self,
+        state: Mapping[str, Any],
+        *,
+        restore_calibration_history: bool = True,
+    ) -> None:
+        self._belief_gate.load_state(
+            state,
+            restore_calibration_history=restore_calibration_history,
+        )

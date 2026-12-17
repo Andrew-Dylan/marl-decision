@@ -701,6 +701,7 @@ class MAPPOTrainer:
             num_actions=self.num_actions,
             rnn_hidden_dim=algo_cfg.rnn_hidden_dim,
             belief_dim=algo_cfg.belief_dim,
+            use_belief=algo_cfg.use_belief,
         )
 
         # Persistent episode rollout cursor
@@ -870,6 +871,7 @@ class MAPPOTrainer:
                 num_actions=self.num_actions,
                 rnn_hidden_dim=self.config.rnn_hidden_dim,
                 belief_dim=self.config.belief_dim,
+                use_belief=self.config.use_belief,
             )
         self.buffer.reset()
         self._rollout_ep_costs = []

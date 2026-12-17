@@ -103,7 +103,7 @@ class TestSouthCoreRegressions(unittest.TestCase):
         self.assertAlmostEqual(float(cfg_9a["action"]["brake_release_jerk_mps3"]), 1.75)
 
         algo_files = sorted(glob.glob(str(REPO_ROOT / "configs/algo/**/*.yaml"), recursive=True))
-        self.assertEqual(len(algo_files), 9)
+        self.assertEqual(len(algo_files), 10)
         for path in algo_files:
             ac = AlgoConfig.from_dict(load_config(path))
             self.assertFalse(ac.use_belief)
@@ -112,6 +112,14 @@ class TestSouthCoreRegressions(unittest.TestCase):
         self.assertTrue(ours.use_entity_attn and ours.use_recurrent and ours.use_shield and ours.use_lagrangian)
         self.assertTrue(ours.shield_early_smooth_yield)
         self.assertTrue(ours.shield_ordered_projection)
+
+        nolag = AlgoConfig.from_dict(load_config(REPO_ROOT / "configs/algo/ours_south_nolag.yaml"))
+        self.assertTrue(nolag.use_entity_attn and nolag.use_recurrent and nolag.use_shield)
+        self.assertTrue(nolag.shield_early_smooth_yield and nolag.shield_ordered_projection)
+        self.assertFalse(nolag.use_lagrangian)
+        self.assertFalse(nolag.use_belief)
+        self.assertEqual(nolag.total_timesteps, 614400)
+        self.assertEqual(nolag.eval_interval_updates, 30)
 
     def test_ordered_shield_projection_7a_rank_reversal_and_9a_cascade(self) -> None:
         # 7-action rank-reversal when nominal argmax (keep=0) remains admissible
@@ -284,12 +292,123 @@ class TestSouthCoreRegressions(unittest.TestCase):
         ac = AlgoConfig.from_dict(load_config(REPO_ROOT / "configs/algo/mappo_south_av_cyc.yaml"))
         shield = PreSamplingShield(ac)
         self.assertTrue(shield.early_smooth_yield)
+        self.assertFalse(shield.belief_gate_initialized)
 
         tracker = MetricsTracker(ttc_threshold=2.0)
         tracker.reset(expected_av_ids=["av_0"], expected_cyclist_ids=["bike_0"])
         summary = tracker.compute()
         self.assertEqual(summary.cyclist_collisions, 0)
         self.assertEqual(summary.total_collisions, 0)
+
+    def test_p5_lazy_belief_isolation_and_p6_step_vs_seq_projection_parity(self) -> None:
+        from marl_decision.algos.networks import ActorCriticPolicy
+
+        # P5: RolloutBuffer skips belief arrays when use_belief=False
+        buf_nobel = RolloutBuffer(
+            rollout_steps=4,
+            num_agents=2,
+            obs_dim=29,
+            state_dim=32,
+            num_actions=9,
+            rnn_hidden_dim=32,
+            belief_dim=18,
+            use_belief=False,
+        )
+        self.assertIsNone(buf_nobel.belief_targets)
+        self.assertIsNone(buf_nobel.belief_preds)
+
+        # P5: PreSamplingShield skips polar-grid init when use_belief=False and belief_probs=None
+        nolag_cfg = AlgoConfig.from_dict(
+            {
+                **load_config(REPO_ROOT / "configs/algo/ours_south_nolag.yaml"),
+                "rollout_steps": 4,
+                "seq_len": 4,
+                "burn_in": 0,
+                "num_minibatches": 1,
+                "update_epochs": 1,
+                "device": "cpu",
+            }
+        )
+        shield = PreSamplingShield(nolag_cfg, obs_dim=29, num_actions=9, ego_dim=11, max_cyclists=1, max_vehicles=1)
+        self.assertFalse(shield.belief_gate_initialized)
+        shield.load_state_dict({"tau0_by_region": {"front_near": 0.27}, "recalib_count": 0})
+        self.assertFalse(shield.belief_gate_initialized)
+        shield.evaluate_masks(np.zeros((2, 29), dtype=np.float32), np.ones((2, 9), dtype=bool))
+        self.assertFalse(shield.belief_gate_initialized)
+
+        # P6.1: Single-step vs sequence actor projection parity under ordered shield projection
+        torch.manual_seed(42)
+        pol = ActorCriticPolicy(
+            obs_dim=29,
+            state_dim=32,
+            num_actions=9,
+            algo_cfg=nolag_cfg,
+            ego_dim=11,
+            max_cyclists=1,
+            max_vehicles=1,
+        )
+        pol.eval()
+        obs_seq = torch.randn(2, 4, 29)
+        env_mask_seq = torch.ones(2, 4, 9, dtype=torch.bool)
+        env_mask_seq[:, :, 5:7] = False
+        shield_mask_seq = torch.ones(2, 4, 9, dtype=torch.bool)
+        shield_mask_seq[0, 1, 2] = False  # triggers ordered projection on step 1
+        shield_mask_seq[1, 2, 1:3] = False  # triggers ordered projection to mild_accel on step 2
+        eff_mask_seq = env_mask_seq & shield_mask_seq
+
+        h0 = pol.init_rnn_state(2)
+        with torch.no_grad():
+            seq_logits, seq_h = pol.forward_actor_seq(
+                obs_seq, h0, eff_mask_seq=eff_mask_seq, env_mask_seq=env_mask_seq
+            )
+            step_logits_list = []
+            h_cur = h0
+            for t in range(4):
+                l_t, h_cur, _, _ = pol.forward_actor_step(
+                    obs_seq[:, t, :],
+                    h_cur,
+                    env_mask=env_mask_seq[:, t, :],
+                    shield_mask=shield_mask_seq[:, t, :],
+                )
+                step_logits_list.append(l_t)
+            step_logits = torch.stack(step_logits_list, dim=1)
+
+        seq_probs = torch.softmax(seq_logits, dim=-1)
+        step_probs = torch.softmax(step_logits, dim=-1)
+        self.assertTrue(torch.allclose(seq_probs, step_probs, atol=1e-6))
+        self.assertTrue(torch.allclose(seq_h, h_cur, atol=1e-6))
+
+        # P7: No-Lagrangian trainer runs clean update with zero belief buffers
+        trainer = MAPPOTrainer(
+            obs_dim=29,
+            state_dim=32,
+            num_actions=9,
+            agent_ids=["av_0", "av_1"],
+            algo_cfg=nolag_cfg,
+            ego_dim=11,
+            max_cyclists=1,
+            max_vehicles=1,
+            seed=7,
+        )
+        self.assertIsNone(trainer.buffer.belief_targets)
+        self.assertFalse(trainer.lagrangian.enabled)
+        buf = _make_dummy_buffer(
+            rollout_steps=4,
+            num_agents=2,
+            obs_dim=29,
+            state_dim=32,
+            num_actions=9,
+            rnn_hidden_dim=nolag_cfg.rnn_hidden_dim,
+            belief_dim=nolag_cfg.belief_dim,
+        )
+        buf.belief_targets = None
+        buf.belief_preds = None
+        buf.compute_returns_and_advantages(
+            np.zeros((2,), dtype=np.float32), gamma=nolag_cfg.gamma, gae_lambda=nolag_cfg.gae_lambda
+        )
+        stats = trainer.update(buf)
+        self.assertTrue(np.isfinite(stats["policy_loss"]))
+        self.assertEqual(float(stats["lagrangian_lambda"]), 0.0)
 
     @sumo_integration
     def test_live_south_9a_env_rollout_smoke(self) -> None:
