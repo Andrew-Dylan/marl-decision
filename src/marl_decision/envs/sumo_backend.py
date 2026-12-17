@@ -38,7 +38,7 @@ class SumoBackendConfig:
     gui_delay_ms: int = 80
     gui_start: bool = True
     gui_quit_on_end: bool = True
-    gui_settings_file: str | None = "maps/utbm/gui_settings.xml"
+    gui_settings_file: str | None = "maps/gui_settings.xml"
     seed: int = 42
     net_file: str | None = None
     route_file: str | None = None
@@ -53,7 +53,7 @@ class SumoBackendConfig:
     @classmethod
     def from_dict(cls, sim_cfg: Mapping[str, Any]) -> SumoBackendConfig:
         """Build ``SumoBackendConfig`` from a ``sim:`` YAML dictionary."""
-        raw_gui_settings = sim_cfg.get("gui_settings_file", "maps/utbm/gui_settings.xml")
+        raw_gui_settings = sim_cfg.get("gui_settings_file", "maps/gui_settings.xml")
         gui_settings_file = str(raw_gui_settings) if raw_gui_settings else None
         return cls(
             mode=sim_cfg.get("mode", "offline"),

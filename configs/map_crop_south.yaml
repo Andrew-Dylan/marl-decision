@@ -1,0 +1,43 @@
+# UTBM South Single-Intersection crop configuration
+# Isolates ONLY the SW Techn'Hom 1 / Boulevard Anatole France signalized intersection (~1058, 5035)
+# with clean approach/exit arms on all 4 sides, cutting off the north intersection (y ~ 5120).
+
+source_net: Track_1/map.net.xml
+output_dir: maps
+output_net: maps/utbm_south.net.xml
+
+# Tight single-intersection bounding box around SW Techn'Hom (~1058, 5035)
+boundary_xy: [960.0, 4930.0, 1185.0, 5095.0]
+
+disable_normalization: true
+
+keep_vclasses:
+  - passenger
+  - bicycle
+  - bus
+
+remove_types:
+  - highway.service
+  - highway.path
+
+force_keep_edges: []
+
+remove_edges:
+  # SW minor side connector west of main Techn'Hom intersection
+  - "-85334307"
+  - "85334307"
+  - "85334308#0"
+  - "85334308#1"
+  - "85334308#2"
+  - "85334308#3"
+  - "85334308#4"
+  - "-79817860#0"
+  - "79817860#0"
+  - "-79817860#1"
+  - "79817860#1"
+
+keep_components: 1
+discard_tls: false
+
+connection_files:
+  - configs/utbm_2int_con_fix.con.xml

@@ -1,0 +1,18 @@
+# UTBM South Intersection: 9-Action Smooth AV-Cyclist MARL (15 AV / 10 Cyclist / 0 HDV).
+# Adds mild_accel (+0.65 m/s^2), mild_decel (-0.65 m/s^2), and brake-release jerk limit (1.75 m/s^3).
+inherits: south_base.yaml
+
+action:
+  actions:
+    - keep
+    - accel
+    - strong_accel
+    - decel
+    - yield_stop
+    - lane_left
+    - lane_right
+    - mild_accel
+    - mild_decel
+  mild_accel_delta: 0.65
+  mild_decel_delta: -0.65
+  brake_release_jerk_mps3: 1.75

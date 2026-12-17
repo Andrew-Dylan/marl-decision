@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Coordinated 54s signal plan with 2s all-red intergreen clearance for UTBM South (maps/utbm/utbm_south.net.xml).
+     Exits remain open during clearance so zero vehicles ever get trapped inside the intersection box. -->
+<tlLogics>
+    <tlLogic id="401529235" type="static" programID="0" offset="0">
+        <phase duration="22" state="rrrGGGG"/>
+        <phase duration="3"  state="rrrGGyy"/>
+        <phase duration="2"  state="rrrGGrr"/>
+        <phase duration="22" state="GGGggrr"/>
+        <phase duration="3"  state="yyyggrr"/>
+        <phase duration="2"  state="rrrGGrr"/>
+    </tlLogic>
+    <tlLogic id="401529236" type="static" programID="0" offset="0">
+        <phase duration="22" state="GGrrrGG"/>
+        <phase duration="3"  state="yyrrrGG"/>
+        <phase duration="2"  state="rrrrrGG"/>
+        <phase duration="22" state="rrGGGgg"/>
+        <phase duration="3"  state="rryyygg"/>
+        <phase duration="2"  state="rrrrrGG"/>
+    </tlLogic>
+    <!-- E-W Entry approaches -->
+    <tlLogic id="5496253482" type="static" programID="0" offset="0">
+        <phase duration="22" state="rr"/>
+        <phase duration="3"  state="rr"/>
+        <phase duration="2"  state="rr"/>
+        <phase duration="22" state="GG"/>
+        <phase duration="3"  state="yy"/>
+        <phase duration="2"  state="rr"/>
+    </tlLogic>
+    <tlLogic id="5496253485" type="static" programID="0" offset="0">
+        <phase duration="22" state="rr"/>
+        <phase duration="3"  state="rr"/>
+        <phase duration="2"  state="rr"/>
+        <phase duration="22" state="GG"/>
+        <phase duration="3"  state="yy"/>
+        <phase duration="2"  state="rr"/>
+    </tlLogic>
+    <!-- E-W Exits: always open -->
+    <tlLogic id="5496253483" type="static" programID="0" offset="0">
+        <phase duration="54" state="GG"/>
+    </tlLogic>
+    <tlLogic id="5496253484" type="static" programID="0" offset="0">
+        <phase duration="54" state="GG"/>
+    </tlLogic>
+</tlLogics>

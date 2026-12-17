@@ -1,0 +1,8 @@
+# Ablation (1,0,1): MAPPO + EntityAttn-GRU + Lagrangian CMDP (w/o Shield)
+inherits: ../mappo_south_av_cyc.yaml
+
+use_recurrent: true
+use_entity_attn: true
+use_shield: false
+shield_imitation_coef: 0.0
+use_lagrangian: true

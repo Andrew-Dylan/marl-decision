@@ -1,0 +1,7 @@
+# Ablation (1,1,0): MAPPO + EntityAttn-GRU + Smooth Ordered Shield (w/o Lagrangian)
+inherits: ../mappo_south_av_cyc.yaml
+
+use_recurrent: true
+use_entity_attn: true
+use_shield: true
+use_lagrangian: false

@@ -1,86 +1,112 @@
 # marl-decision
 
+Multi-Agent Reinforcement Learning (MARL) framework for autonomous vehicle (AV) and cyclist interaction at an urban signalized intersection in SUMO, featuring Entity Attention, GRU recurrent policies, graduated pre-sampling safety shielding with ordered probability projection, and Lagrangian constrained optimization.
+
 ## Demo
 
 ![AV–Cyclist Urban Intersection Demo (2x speed)](docs/assets/demo.gif)
 
+## Installation
 
-<!-- ## Active Documentation
-- **[CLAUDE.md](CLAUDE.md)** — Agent contract, protocol guardrails, and CALM-27 writing red lines.
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Map-split contracts, SUMO control bitmasks, OBB/LOS physics, and evaluation hygiene.
-- **[docs/CALM27_PAPER_SKELETON.md](docs/CALM27_PAPER_SKELETON.md)** — 6-page CALM-27 paper outline, equations, and verified tables.
-- **[docs/CALM27_TODOLIST.md](docs/CALM27_TODOLIST.md)** — Sprint checklist (12-23 finish line), ADRs, and stop-loss rules.
-- *(Historical reports and thesis notes live in `docs/archive/`, excluded from agent context via `.claudeignore`.)* -->
+Python 3.10+ is required.
 
-## Setup
 ```bash
-conda activate sumo
 pip install -r requirements.txt
 pip install --no-deps --no-build-isolation -e .
 ```
 
+Optional extras for testing or visualization:
+
+```bash
+pip install -e ".[dev]"   # pytest, ruff
+pip install -e ".[viz]"   # matplotlib, Pillow, python-pptx
+```
+
 ## Quickstart
+
+### 1. Run Tests
+
 ```bash
-# 1. Run full unit test suite (97 tests, including protocol, RewardConfig immutability & vec-env guards)
-python -m unittest discover -s tests
+# Fast headless unit tests (no SUMO simulation required)
+python tests/run_tests.py --fast
 
-# 2. Evaluate a frozen checkpoint (100 ep held-out Hard or zero-shot OOD)
-python scripts/run_baseline.py \
-  --env-config configs/env/utbm_hard_v2.yaml \
-  --policy checkpoint --checkpoint outputs/runs/verify_s1000/best_model.pt \
-  --episodes 100 --seed 2000 --split confirm --backend libsumo
-
-# 3. Auto-generate CALM-27 Part IV tables & 8-gate audit directly from outputs/runs/*.json
-python scripts/calm27_tables.py --format markdown
-python scripts/calm27_tables.py --format latex --output outputs/calm27_tables.tex
-
-# 4. Run resumable Colab 3-seed confirmation batch (6 x 100 upd)
-bash scripts/run_calm27_3seed_confirm.sh
+# Full test suite (78 tests, including live multi-process libsumo integration tests)
+python tests/run_tests.py --all
 ```
 
-## Multi-Process Parallel Training & Evaluation (`SubprocAVCyclistVecEnv`)
-Each worker process runs an isolated `spawn` `libsumo` instance (`--num-envs 1` / `--num-workers 1` remains the default single-process path).
+### 2. Train a Policy
 
-**One-command runner (`scripts/run_vec_train_eval.sh`)**:
+`SubprocAVCyclistVecEnv` spawns isolated `libsumo` worker processes when `--num-envs > 1`.
+
 ```bash
-conda activate sumo
-bash scripts/run_vec_train_eval.sh test      # 全量单测
-bash scripts/run_vec_train_eval.sh baseline  # 8 进程跑 Occluded-IDM 基线
-bash scripts/run_vec_train_eval.sh train     # 8 进程训练（支持 latest.pt 自动断点续训）
-bash scripts/run_vec_train_eval.sh eval      # 8 进程评估 best_model.pt
-bash scripts/run_vec_train_eval.sh all       # 一键串联：test -> train -> eval
-# 纯 CPU 多核机示例：DEVICE=cpu THREADS=4 NUM_ENVS=12 EVAL_WORKERS=12 bash scripts/run_vec_train_eval.sh all
-```
-
-Or invoke the CLIs directly:
-```bash
-conda activate sumo
-
-# 多进程训练（推荐本机用 --num-envs 8 --eval-workers 8 --device cuda --threads 1）
+# 9-action smooth control (recommended main preset, 614,400 steps)
 python -u scripts/train.py \
-  --env-config configs/env/utbm_hard_v2.yaml \
-  --algo-config configs/algo/mappo_belief_shield.yaml \
+  --env-config configs/env/south_9a.yaml \
+  --algo-config configs/algo/mappo_south_av_cyc.yaml \
+  --total-timesteps 614400 \
+  --rollout-steps 2048 \
   --backend libsumo \
   --num-envs 8 \
   --eval-workers 8 \
-  --device cuda \
   --threads 1 \
-  --seed 0
+  --seed 0 \
+  --run-dir outputs/runs/south_9a_ours_s0
 
-# 多进程 100 局评估
+# 7-action control preset
+python -u scripts/train.py \
+  --env-config configs/env/south_7a.yaml \
+  --algo-config configs/algo/mappo_south_av_cyc.yaml \
+  --total-timesteps 614400 \
+  --rollout-steps 2048 \
+  --backend libsumo \
+  --num-envs 8 \
+  --eval-workers 8 \
+  --threads 1 \
+  --seed 0 \
+  --run-dir outputs/runs/south_7a_ours_s0
+```
+
+Baseline configs (`configs/algo/ippo.yaml`, `configs/algo/mappo.yaml`) and 2³ component ablation presets (`configs/algo/ablation_south_av_cyc/*.yaml`) use the same CLI (or batch runner `bash scripts/run_south_ablation_2x3.sh`).
+
+### 3. Evaluate a Checkpoint or Baseline
+
+```bash
+# Evaluate a trained checkpoint across 100 episodes
 python scripts/run_baseline.py \
-  --env-config configs/env/utbm_hard_v2.yaml \
+  --env-config configs/env/south_9a.yaml \
   --policy checkpoint \
-  --checkpoint outputs/runs/mappo_utbm_hard_v2_s0/best_model.pt \
+  --checkpoint outputs/runs/south_9a_ours_s0/best_model.pt \
   --backend libsumo \
   --episodes 100 \
   --seed 2000 \
   --num-workers 8
+
+# Evaluate the IDM baseline
+python scripts/run_baseline.py \
+  --env-config configs/env/south_9a.yaml \
+  --policy idm \
+  --backend libsumo \
+  --episodes 100 \
+  --seed 2000 \
+  --num-workers 8
+
+# Visual replay in SUMO-GUI (requires traci backend)
+python scripts/run_baseline.py \
+  --env-config configs/env/south_9a.yaml \
+  --policy checkpoint \
+  --checkpoint outputs/runs/south_9a_ours_s0/best_model.pt \
+  --backend traci \
+  --gui --delay 80 \
+  --episodes 1 --seed 2000
 ```
 
-<!-- ## Key Layout
-- `src/marl_decision/envs/` — `AVCyclistParallelEnv`, `vec_env.py` (`SubprocAVCyclistVecEnv`), `observation.py` (92d/228d, 2D OBB-TTC), `visibility.py` (5-ray LOS, 18d polar grid), `reward.py`, `route_generator.py` (`sidepath_aware`), `static_row.py`, `metrics.py`.
-- `src/marl_decision/algos/` — `mappo.py`, `ppo.py`, `belief.py` (M3), `shield.py` (M4 closed-loop Region-Mondrian conformal shield).
-- `src/marl_decision/protocol.py` — Typed `--split {screening,confirm}` guards & `check_stage3_gates()`.
-- `configs/env/` & `configs/algo/` — Frozen YAML presets (all routine tuning goes through YAML only).
-- `maps/utbm/` — `utbm_2int.net.xml` (2-intersection training corridor) and `utbm_trimmed.net.xml` (4-intersection zero-shot OOD loop). -->
+## Repository Structure
+
+- `src/marl_decision/envs/` — PettingZoo parallel environment (`av_cyclist_env.py`), multiprocess vectorized wrapper (`vec_env.py`), SUMO/libsumo backend (`sumo_backend.py`), relative observations (`observation.py`), reward shaping (`reward.py`), dynamic route generation (`route_generator.py`), static right-of-way rules (`static_row.py`), visibility (`visibility.py`), and safety/mobility metrics (`metrics.py`).
+- `src/marl_decision/algos/` — MAPPO/IPPO trainer (`ppo.py`), Entity-Attention + GRU policy/critic networks (`networks.py`), rollout buffer (`buffer.py`), pre-sampling safety shield (`shield.py`), auxiliary belief head (`belief.py`), and typed algorithm config (`config.py`).
+- `src/marl_decision/baselines/` — Rule-based and random baselines (`idm_policy.py`, `occluded_idm_policy.py`, `random_policy.py`).
+- `configs/env/` — 2-level environment presets (`south_base.yaml`, `south_7a.yaml`, `south_9a.yaml`).
+- `configs/algo/` — Algorithm presets (`ippo.yaml`, `mappo.yaml`, `mappo_south_av_cyc.yaml`, and `ablation_south_av_cyc/*.yaml`).
+- `maps/` — SUMO road network (`utbm_south.net.xml`) and GUI view settings (`gui_settings.xml`).
+- `scripts/` — Training (`train.py`), evaluation (`run_baseline.py`), ablation runner (`run_south_ablation_2x3.sh`), analysis (`analysis/smooth9_summary.py`), map cropping (`crop_utbm_map.py`), and visualization utilities.
+- `tests/` — Unit, regression, and live SUMO integration tests (`run_tests.py`).

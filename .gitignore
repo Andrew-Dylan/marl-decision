@@ -41,7 +41,6 @@ sumo_log*.txt
 
 # Local tooling, writing assistants and environment overrides
 /.agents/
-/.licenses/
 /.claude/settings.local.json
 /.claudeignore
 /CLAUDE.md
@@ -51,12 +50,7 @@ sumo_log*.txt
 !.env.sample
 
 # Internal research notes and unpublished manuscripts
-/1206.md
-/1211_report/
 /CALM_27_Template/
-/docs/archive/
-/docs/CALM27_PAPER_SKELETON.md
-/docs/CALM27_TODOLIST.md
 /docs/CALM27_DRAFT_*
 /docs/calm27_*.bib
 
@@ -81,10 +75,6 @@ sumo_log*.txt
 *.synctex.gz
 *.synctex(busy)
 /docs/*.log
-
-# These scripts depend on a personal video path or the unpublished manuscript.
-/scripts/demo_sim.sh
-/scripts/calm27_ubuntu_figures.py
 
 # OS & IDE
 .DS_Store

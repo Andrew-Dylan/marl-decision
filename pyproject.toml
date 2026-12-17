@@ -26,6 +26,11 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6.0",
 ]
+viz = [
+    "matplotlib>=3.8",
+    "Pillow>=10.0",
+    "python-pptx>=1.0",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

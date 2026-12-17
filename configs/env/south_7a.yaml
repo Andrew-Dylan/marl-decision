@@ -1,0 +1,12 @@
+# UTBM South Intersection: 7-Action AV-Cyclist MARL (15 AV / 10 Cyclist / 0 HDV).
+inherits: south_base.yaml
+
+action:
+  actions:
+    - keep
+    - accel
+    - strong_accel
+    - decel
+    - yield_stop
+    - lane_left
+    - lane_right

@@ -45,6 +45,12 @@ class RewardConfig:
     yield_cyclist_max_lat_m: float = 4.5
     cyclist_conflict_min_long_m: float = -1.0
     cyclist_conflict_max_lat_m: float = 6.0
+    w_hard_brake_penalty: float = 0.0
+    w_jerk_penalty: float = 0.0
+    w_in_junction_stop_penalty: float = 0.0
+    w_unnecessary_brake_penalty: float = 0.0
+    hard_brake_threshold: float = -2.2
+    jerk_threshold: float = 1.2
 
     @classmethod
     def from_dict(cls, rew_cfg: Mapping[str, Any], *, max_speed: float = 13.89, cyclist_vclass: str = "bicycle") -> RewardConfig:
@@ -70,6 +76,12 @@ class RewardConfig:
             idle_red_light_exempt_in_junction=bool(
                 rew_cfg.get("idle_red_light_exempt_in_junction", True)
             ),
+            w_hard_brake_penalty=float(rew_cfg.get("w_hard_brake_penalty", 0.0)),
+            w_jerk_penalty=float(rew_cfg.get("w_jerk_penalty", 0.0)),
+            w_in_junction_stop_penalty=float(rew_cfg.get("w_in_junction_stop_penalty", 0.0)),
+            w_unnecessary_brake_penalty=float(rew_cfg.get("w_unnecessary_brake_penalty", 0.0)),
+            hard_brake_threshold=float(rew_cfg.get("hard_brake_threshold", -2.2)),
+            jerk_threshold=float(rew_cfg.get("jerk_threshold", 1.2)),
         )
 
 
@@ -146,11 +158,13 @@ class RewardCalculator:
     def __init__(self, config: RewardConfig) -> None:
         self.config = config
         self._prev_distance: dict[str, float] = {}
+        self._prev_accel: dict[str, float] = {}
         self._collided_agents: set[str] = set()
 
     def reset(self) -> None:
         """Reset episode-local progress and collision tracking."""
         self._prev_distance.clear()
+        self._prev_accel.clear()
         self._collided_agents.clear()
 
     def ttc_penalty(self, min_ttc: float) -> float:
@@ -369,11 +383,65 @@ class RewardCalculator:
             if not stopped_for_red_light and not queued_behind_leader and not yielding_to_cyclist:
                 idle_term = float(cfg.w_idle_penalty)
 
+        # Optional smoothness & anti-junction-blocking penalties (default 0.0 -> zero impact on existing benchmarks)
+        smooth_term = 0.0
+        if ego_final is not None:
+            curr_a = float(ego_final.accel)
+            hb_thr = float(cfg.hard_brake_threshold)
+            if float(cfg.w_hard_brake_penalty) != 0.0 and curr_a < hb_thr:
+                smooth_term += float(cfg.w_hard_brake_penalty) * max(0.0, hb_thr - curr_a)
+            prev_a = self._prev_accel.get(agent_id)
+            j_thr = float(cfg.jerk_threshold)
+            if float(cfg.w_jerk_penalty) != 0.0 and prev_a is not None:
+                da = abs(curr_a - prev_a)
+                if da > j_thr:
+                    smooth_term += float(cfg.w_jerk_penalty) * (da - j_thr)
+            if (
+                float(cfg.w_in_junction_stop_penalty) != 0.0
+                and ego_final.is_in_junction
+                and float(ego_final.speed) < 0.8
+            ):
+                # Exempt only if actively yielding to an immediate close cyclist
+                cyc_blocking = False
+                for other in snapshot.vehicles.values():
+                    if other.vclass != cfg.cyclist_vclass:
+                        continue
+                    rl, rlat = _to_local_frame(ego_final, other)
+                    if -1.0 <= rl <= 8.0 and abs(rlat) <= 4.5:
+                        cyc_blocking = True
+                        break
+                if not cyc_blocking:
+                    smooth_term += float(cfg.w_in_junction_stop_penalty)
+            if (
+                float(cfg.w_unnecessary_brake_penalty) != 0.0
+                and curr_a < -0.8
+                and (not ego_final.is_in_junction)
+                and ego_final.tls_is_green_or_none
+                and float(ego_final.dist_to_junction) > 18.0
+                and float(ego_final.next_turn_intent[1]) > 0.5
+                and (ego_final.leader_gap is None or float(ego_final.leader_gap) > 25.0)
+                and float(ego_final.speed) < 0.92 * float(cfg.max_speed)
+            ):
+                # Waymo/human rule: never randomly tap brakes on an open green straightaway
+                # unless a genuinely non-parallel or close-in-lane cyclist is ahead.
+                real_cyc_ahead = False
+                for other in snapshot.vehicles.values():
+                    if other.vclass != cfg.cyclist_vclass:
+                        continue
+                    rl, rlat = _to_local_frame(ego_final, other)
+                    if 0.0 <= rl <= 24.0 and abs(rlat) <= 2.3:
+                        real_cyc_ahead = True
+                        break
+                if not real_cyc_ahead:
+                    smooth_term += float(cfg.w_unnecessary_brake_penalty) * min(2.0, abs(curr_a) / 1.5)
+
         if update_state:
             if collided_any:
                 self._collided_agents.add(agent_id)
             if curr_d is not None:
                 self._prev_distance[agent_id] = curr_d
+            if ego_final is not None:
+                self._prev_accel[agent_id] = float(ego_final.accel)
 
         raw_total = (
             collision_term
@@ -383,6 +451,7 @@ class RewardCalculator:
             + goal_term
             + idle_term
             + cyclist_comfort_term
+            + smooth_term
         )
         total = float(cfg.reward_scale) * raw_total
 

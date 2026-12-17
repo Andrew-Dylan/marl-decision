@@ -45,21 +45,44 @@ def ordered_shield_project_logits(
     sf = [safe_f[..., idx] for idx in range(n_act)]
     nf = [not_safe_f[..., idx] for idx in range(n_act)]
 
-    for lc in range(5, n_act):
-        blk_lc = cols[lc] * nf[lc]
-        cols[lc] = cols[lc] * sf[lc]
-        to_0 = blk_lc * sf[0]
-        rem_0 = blk_lc - to_0
-        to_3 = rem_0 * sf[3]
-        rem_3 = rem_0 - to_3
-        cols[0] = cols[0] + to_0
-        cols[3] = cols[3] + to_3
-        cols[4] = cols[4] + rem_3
+    if n_act >= 9:
+        # Fine-grained 9-action layout:
+        # 0:keep, 1:accel, 2:strong_accel, 3:decel, 4:yield_stop,
+        # 5:lane_left, 6:lane_right, 7:mild_accel, 8:mild_decel
+        for lc in (5, 6):
+            blk_lc = cols[lc] * nf[lc]
+            cols[lc] = cols[lc] * sf[lc]
+            to_0 = blk_lc * sf[0]
+            rem_0 = blk_lc - to_0
+            to_8 = rem_0 * sf[8]
+            rem_8 = rem_0 - to_8
+            to_3 = rem_8 * sf[3]
+            rem_3 = rem_8 - to_3
+            cols[0] = cols[0] + to_0
+            cols[8] = cols[8] + to_8
+            cols[3] = cols[3] + to_3
+            cols[4] = cols[4] + rem_3
 
-    for src, dst in ((2, 1), (1, 0), (0, 3), (3, 4)):
-        moved = cols[src] * nf[src]
-        cols[src] = cols[src] * sf[src]
-        cols[dst] = cols[dst] + moved
+        for src, dst in ((2, 1), (1, 7), (7, 0), (0, 8), (8, 3), (3, 4)):
+            moved = cols[src] * nf[src]
+            cols[src] = cols[src] * sf[src]
+            cols[dst] = cols[dst] + moved
+    else:
+        for lc in range(5, n_act):
+            blk_lc = cols[lc] * nf[lc]
+            cols[lc] = cols[lc] * sf[lc]
+            to_0 = blk_lc * sf[0]
+            rem_0 = blk_lc - to_0
+            to_3 = rem_0 * sf[3]
+            rem_3 = rem_0 - to_3
+            cols[0] = cols[0] + to_0
+            cols[3] = cols[3] + to_3
+            cols[4] = cols[4] + rem_3
+
+        for src, dst in ((2, 1), (1, 0), (0, 3), (3, 4)):
+            moved = cols[src] * nf[src]
+            cols[src] = cols[src] * sf[src]
+            cols[dst] = cols[dst] + moved
 
     p_stack = torch.stack(cols, dim=-1)
     p_safe = p_stack * safe_f

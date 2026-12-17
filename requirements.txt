@@ -1,5 +1,3 @@
-# Runtime dependencies for marl-decision (Python >=3.10, tested on Python 3.12 + SUMO 1.28.0)
-
 eclipse-sumo>=1.20.0
 libsumo>=1.20.0
 traci>=1.20.0

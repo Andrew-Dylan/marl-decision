@@ -1,0 +1,59 @@
+# Pure MARL (MAPPO + EntityAttn-GRU + Early Smooth Pre-Sampling Shield + Lagrangian CMDP)
+# for UTBM South Intersection (15 AV / 10 Cyclist).
+# Inherits directly from mappo.yaml (self-contained for the South experiment suite).
+inherits: mappo.yaml
+
+# Architecture: Entity Attention + GRU
+use_recurrent: true
+rnn_hidden_dim: 128
+burn_in: 4
+use_entity_attn: true
+entity_embed_dim: 48
+entity_num_heads: 4
+
+# Occlusion belief disabled (pure visible interaction)
+use_belief: false
+belief_loss_coef: 0.0
+belief_lr: 1.0e-3
+belief_pos_weight: 5.0
+detach_belief_to_actor: true
+
+# Early Graduated Smooth Pre-Sampling Safety Shield
+use_shield: true
+shield_ttc_threshold: 3.0
+shield_hard_ttc_threshold: 1.8
+shield_min_headway_m: 4.0
+shield_conformal_alpha: 0.10
+shield_default_tau0: 0.32
+shield_default_tau1: 0.16
+shield_creep_speed_mps: 4.5
+shield_calib_warmup_updates: 15
+shield_recalib_interval_updates: 5
+shield_calib_window_episodes: 40
+shield_min_calib_episodes: 20
+shield_static_calib: false
+shield_ordered_projection: true
+shield_early_smooth_yield: true
+shield_hysteresis_steps: 1
+shield_imitation_coef: 0.008
+shield_motor_vehicle_gating: false
+
+# Lagrangian CMDP Safety Constraint
+use_lagrangian: true
+cost_limit: 0.14
+cost_ttc_weight: 0.05
+cost_ttc_threshold: 1.5
+lagrangian_lr: 0.4
+lambda_init: 0.0
+lambda_max: 1.5
+
+# Training & Evaluation Schedule
+lr_anneal: true
+target_kl: 0.025
+total_timesteps: 163840
+rollout_steps: 2048
+eval_interval_updates: 20
+eval_episodes: 100
+eval_seed: 10000
+eval_min_steps: 40000
+save_interval_updates: 10

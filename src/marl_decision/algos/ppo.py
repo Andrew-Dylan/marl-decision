@@ -2065,10 +2065,24 @@ class MAPPOTrainer:
         raw_total = max(float(raw_counts.sum()), 1.0)
         raw_act_dist = [round(float(c / raw_total), 6) for c in raw_counts]
         raw_act_accel_frac = float(
-            (raw_counts[1] + raw_counts[2]) / raw_total if self.num_actions >= 3 else 0.0
+            (
+                raw_counts[1]
+                + raw_counts[2]
+                + (raw_counts[7] if self.num_actions >= 9 else 0)
+            )
+            / raw_total
+            if self.num_actions >= 3
+            else 0.0
         )
         raw_act_brake_frac = float(
-            (raw_counts[3] + raw_counts[4]) / raw_total if self.num_actions >= 5 else 0.0
+            (
+                raw_counts[3]
+                + raw_counts[4]
+                + (raw_counts[8] if self.num_actions >= 9 else 0)
+            )
+            / raw_total
+            if self.num_actions >= 5
+            else 0.0
         )
 
         if (

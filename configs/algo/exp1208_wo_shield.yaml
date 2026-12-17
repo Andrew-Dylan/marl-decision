@@ -1,7 +1,0 @@
-# Exp1208 Single-Variable Ablation (aligned with mappo_belief_shield_v2.yaml):
-# Ours (v2) w/o M4 Conformal Pre-Sampling Shield (from-scratch unshielded training; retains EntityAttn-GRU + 18d Polar Belief + v2 Lagrangian)
-inherits: mappo_belief_shield_v2.yaml
-
-use_shield: false
-shield_ordered_projection: false
-shield_imitation_coef: 0.0

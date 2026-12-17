@@ -163,7 +163,9 @@ class TestSmoothFlowAndPerfParity(unittest.TestCase):
             self.assertAlmostEqual(r_cached.min_ttc, r_cold.min_ttc, places=12)
 
     def test_turn_entry_smooth_46m_ramp_eliminates_16m_cliff(self) -> None:
-        cfg_v2 = load_config(REPO_ROOT / "configs/env/utbm_hard_v2.yaml")
+        cfg_v2 = load_config(REPO_ROOT / "configs/env/south_7a.yaml")
+        cfg_v2["action"]["smooth_red_light"] = False
+        cfg_v2["action"]["max_jerk_mps3"] = 0.0
         env = AVCyclistParallelEnv(cfg_v2, backend="libsumo", control_mode="rl")
         try:
             mask = {"av_0": np.array([True, True, True, True, True, False, False], dtype=bool)}
@@ -181,7 +183,7 @@ class TestSmoothFlowAndPerfParity(unittest.TestCase):
             env.close()
 
     def test_section3_inbox_foe_dist_near_zero_unlocks_when_clear_blocks_when_in_path(self) -> None:
-        cfg_v2 = load_config(REPO_ROOT / "configs/env/utbm_hard_v2.yaml")
+        cfg_v2 = load_config(REPO_ROOT / "configs/env/south_7a.yaml")
         env = AVCyclistParallelEnv(cfg_v2, backend="libsumo", control_mode="rl")
         try:
             ego = VehicleState(
@@ -265,7 +267,7 @@ class TestSmoothFlowAndPerfParity(unittest.TestCase):
 
     def test_section3_inbox_braking_to_stop_outside_foe_allows_smooth_clearance(self) -> None:
         """Seed=2055 t=24s regression guard: an in-box AV must not freeze waiting for an outside foe already braking to a full stop."""
-        cfg_v2 = load_config(REPO_ROOT / "configs/env/utbm_hard_v2.yaml")
+        cfg_v2 = load_config(REPO_ROOT / "configs/env/south_7a.yaml")
         env = AVCyclistParallelEnv(cfg_v2, backend="libsumo", control_mode="rl")
         try:
             ego = VehicleState(
@@ -302,7 +304,7 @@ class TestSmoothFlowAndPerfParity(unittest.TestCase):
 
     def test_section2b_dont_block_the_box_holds_at_stopline_when_red_leader_in_box(self) -> None:
         """Seed=2055 t=18s guard: hold behind stop line instead of blocking median when exit TLS is RED and motorized leader is stopped inside box."""
-        cfg_v2 = load_config(REPO_ROOT / "configs/env/utbm_hard_v2.yaml")
+        cfg_v2 = load_config(REPO_ROOT / "configs/env/south_7a.yaml")
         env = AVCyclistParallelEnv(cfg_v2, backend="libsumo", control_mode="rl")
         try:
             mask = {"av_0": np.array([True, True, True, True, True, False, False], dtype=bool)}
@@ -537,7 +539,9 @@ class TestSmoothFlowAndPerfParity(unittest.TestCase):
         from marl_decision.envs.observation import VehicleState
         from marl_decision.utils.config import load_config
 
-        cfg = load_config(REPO_ROOT / "configs" / "env" / "utbm_hard_v2.yaml")
+        cfg = load_config(REPO_ROOT / "configs" / "env" / "south_7a.yaml")
+        cfg["action"]["smooth_red_light"] = False
+        cfg["action"]["max_jerk_mps3"] = 0.0
         env = AVCyclistParallelEnv(cfg, backend="libsumo")
 
         class _FakeStaticCache:

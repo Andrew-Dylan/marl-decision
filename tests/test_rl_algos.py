@@ -348,18 +348,21 @@ class TestRLAlgosM1M2(unittest.TestCase):
             with self.assertRaises(ValueError):
                 CheckpointPolicy.from_path(bad_path)
 
-            # Dimension mismatch (v1 53-dim env vs v2 92-dim checkpoint) -> configure_env must raise
-            cfg_v1 = load_config(REPO_ROOT / "configs" / "env" / "utbm_easy.yaml")
-            env_v1 = AVCyclistParallelEnv(cfg_v1, backend="libsumo", control_mode="rl", gui=False, repo_root=REPO_ROOT)
+            # Dimension mismatch (mismatched obs_dim env vs checkpoint) -> configure_env must raise
+            cfg_mismatch = load_config(REPO_ROOT / "configs" / "env" / "south_7a.yaml")
+            cfg_mismatch["observation"]["max_cyclists"] = 2
+            env_mismatch = AVCyclistParallelEnv(
+                cfg_mismatch, backend="libsumo", control_mode="rl", gui=False, repo_root=REPO_ROOT
+            )
             try:
                 with self.assertRaises(ValueError):
-                    loaded.configure_env(env_v1)
+                    loaded.configure_env(env_mismatch)
             finally:
-                env_v1.close()
+                env_mismatch.close()
 
     @sumo_integration
     def test_live_sumo_smoke_ippo_mlp_and_mappo_entity_gru_plus_eval(self) -> None:
-        cfg_env = load_config(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml")
+        cfg_env = load_config(REPO_ROOT / "configs" / "env" / "south_7a.yaml")
         cfg_ippo = AlgoConfig.from_dict(
             {
                 **load_config(REPO_ROOT / "configs" / "algo" / "ippo.yaml"),
@@ -395,9 +398,9 @@ class TestRLAlgosM1M2(unittest.TestCase):
             run_dir = Path(tmp) / "mappo_entity_gru_smoke"
             train_args = [
                 "--env-config",
-                str(REPO_ROOT / "configs" / "env" / "utbm_easy_v2.yaml"),
+                str(REPO_ROOT / "configs" / "env" / "south_7a.yaml"),
                 "--algo-config",
-                str(REPO_ROOT / "configs" / "algo" / "mappo_entity_gru.yaml"),
+                str(REPO_ROOT / "configs" / "algo" / "mappo_south_av_cyc.yaml"),
                 "--total-timesteps",
                 "24",
                 "--rollout-steps",

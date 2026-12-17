@@ -1,4 +1,0 @@
-# Ablation (3.2): Static IDM / Initial Calibration thresholds (disables closed-loop Mondrian recalibration)
-inherits: mappo_belief_shield.yaml
-
-shield_static_calib: true

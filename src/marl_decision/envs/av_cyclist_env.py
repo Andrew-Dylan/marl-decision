@@ -121,8 +121,10 @@ class AVCyclistParallelEnv(ParallelEnv):
             name: idx for idx, name in enumerate(self.action_names)
         }
         self._keep_idx: int | None = self._action_to_idx.get("keep")
+        self._mild_accel_idx: int | None = self._action_to_idx.get("mild_accel")
         self._accel_idx: int | None = self._action_to_idx.get("accel")
         self._strong_accel_idx: int | None = self._action_to_idx.get("strong_accel")
+        self._mild_decel_idx: int | None = self._action_to_idx.get("mild_decel")
         self._decel_idx: int | None = self._action_to_idx.get("decel")
         self._yield_idx: int | None = self._action_to_idx.get("yield_stop")
         self._left_idx: int | None = self._action_to_idx.get("lane_left")
@@ -135,8 +137,10 @@ class AVCyclistParallelEnv(ParallelEnv):
         self.baseline_lane_change_mode: int = int(
             act_cfg.get("baseline_lane_change_mode", self.BASELINE_LANE_CHANGE_MODE)
         )
+        self.mild_accel_delta: float = float(act_cfg.get("mild_accel_delta", 0.65))
         self.accel_delta: float = float(act_cfg.get("accel_delta", 2.0))
         self.strong_accel_delta: float = float(act_cfg.get("strong_accel_delta", 2.5))
+        self.mild_decel_delta: float = float(act_cfg.get("mild_decel_delta", -0.65))
         self.decel_delta: float = float(act_cfg.get("decel_delta", -1.0))
         self.yield_decel: float = float(act_cfg.get("yield_decel", -3.5))
         self.max_speed: float = float(act_cfg.get("max_speed", 13.89))
@@ -144,6 +148,15 @@ class AVCyclistParallelEnv(ParallelEnv):
         self.smooth_accel_alpha: float = float(
             min(1.0, max(0.05, float(act_cfg.get("smooth_accel_alpha", 1.0))))
         )
+        self.smooth_yield_alpha: float = float(
+            min(1.0, max(0.10, float(act_cfg.get("smooth_yield_alpha", 1.0))))
+        )
+        self.max_jerk_mps3: float = max(0.0, float(act_cfg.get("max_jerk_mps3", 0.0)))
+        self.brake_release_jerk_mps3: float = max(
+            0.5, float(act_cfg.get("brake_release_jerk_mps3", 3.2))
+        )
+        self.strict_box_deadlock_break: bool = bool(act_cfg.get("strict_box_deadlock_break", False))
+        self.smooth_red_light: bool = bool(act_cfg.get("smooth_red_light", False))
 
         resolved_mode = (
             str(control_mode)
@@ -496,24 +509,36 @@ class AVCyclistParallelEnv(ParallelEnv):
 
         speed = max(0.0, float(veh.speed))
         tls_dist = float(veh.tls_dist)
+        red_decel = 2.0 if self.smooth_red_light else self.RED_LIGHT_BRAKE_DECEL
         stop_trigger_dist = max(
             8.0,
-            (speed * speed) / (2.0 * self.RED_LIGHT_BRAKE_DECEL) + 4.0,
+            (speed * speed) / (2.0 * red_decel) + (4.5 if self.smooth_red_light else 4.0),
         )
 
         if veh.tls_state in ("y", "Y"):
             max_brake = max(0.5, abs(float(self.yield_decel)))
-            d_min_stop = (speed * speed) / (2.0 * max_brake) + self.RED_LIGHT_STOP_MARGIN_M
+            stop_margin = 0.5 if self.smooth_red_light else self.RED_LIGHT_STOP_MARGIN_M
+            d_min_stop = (speed * speed) / (2.0 * max_brake) + stop_margin
             if tls_dist < d_min_stop:
                 return False
             return d_min_stop <= tls_dist <= stop_trigger_dist
+
+        if self.smooth_red_light:
+            # Allow AVs that slowed early to roll smoothly all the way up to the stop line
+            # (~0.5-1.0m) instead of getting trapped 4-6m short with accel masked out.
+            if tls_dist > stop_trigger_dist:
+                return False
+            safe_v = self._red_light_safe_speed(veh)
+            return tls_dist <= 1.1 or speed >= max(0.0, safe_v - 0.15)
 
         return tls_dist <= stop_trigger_dist
 
     def _red_light_safe_speed(self, veh: VehicleState) -> float:
         """Kinematic stopping speed envelope to halt before the stop line."""
-        rem_dist = max(0.0, float(veh.tls_dist) - self.RED_LIGHT_STOP_MARGIN_M)
-        return math.sqrt(2.0 * self.RED_LIGHT_BRAKE_DECEL * rem_dist)
+        stop_margin = 0.5 if self.smooth_red_light else self.RED_LIGHT_STOP_MARGIN_M
+        rem_dist = max(0.0, float(veh.tls_dist) - stop_margin)
+        red_decel = 2.0 if self.smooth_red_light else self.RED_LIGHT_BRAKE_DECEL
+        return math.sqrt(2.0 * red_decel * rem_dist)
 
     def get_action_mask(
         self,
@@ -533,8 +558,10 @@ class AVCyclistParallelEnv(ParallelEnv):
         """
         mask = np.zeros(self.num_actions, dtype=bool)
         keep_idx = self._keep_idx
+        mild_accel_idx = self._mild_accel_idx
         accel_idx = self._accel_idx
         strong_accel_idx = self._strong_accel_idx
+        mild_decel_idx = self._mild_decel_idx
         decel_idx = self._decel_idx
         yield_idx = self._yield_idx
         left_idx = self._left_idx
@@ -557,10 +584,14 @@ class AVCyclistParallelEnv(ParallelEnv):
         # Base longitudinal actions
         if keep_idx is not None:
             mask[keep_idx] = True
+        if mild_accel_idx is not None:
+            mask[mild_accel_idx] = True
         if accel_idx is not None:
             mask[accel_idx] = True
         if strong_accel_idx is not None:
             mask[strong_accel_idx] = True
+        if mild_decel_idx is not None:
+            mask[mild_decel_idx] = True
         if decel_idx is not None:
             mask[decel_idx] = True
         if yield_idx is not None:
@@ -586,14 +617,18 @@ class AVCyclistParallelEnv(ParallelEnv):
         if right_idx is not None:
             mask[right_idx] = right_ok
 
-        # Red/yellow-light guard: forbid keep/accel/strong_accel when stop is required
+        # Red/yellow-light guard: forbid keep/mild_accel/accel/strong_accel when stop is required
         if self._needs_red_light_stop(veh):
             if keep_idx is not None:
                 mask[keep_idx] = False
+            if mild_accel_idx is not None:
+                mask[mild_accel_idx] = False
             if accel_idx is not None:
                 mask[accel_idx] = False
             if strong_accel_idx is not None:
                 mask[strong_accel_idx] = False
+            if mild_decel_idx is not None:
+                mask[mild_decel_idx] = True
             if decel_idx is not None:
                 mask[decel_idx] = True
             if yield_idx is not None:
@@ -680,8 +715,13 @@ class AVCyclistParallelEnv(ParallelEnv):
         occluded cyclist safety remain 100% controlled by RL + Belief + PreSamplingShield.
         Only ever returns a speed upper bound (never actively accelerates or overrides braking).
         """
-        v_cap = self._edge_speed_limit(veh)
+        raw_edge_v = self._edge_speed_limit(veh)
         v0 = max(0.0, float(veh.speed))
+        v_cap = (
+            max(raw_edge_v, v0 - 2.2 * float(self.sim_step_length))
+            if (self.smooth_red_light and v0 > raw_edge_v)
+            else raw_edge_v
+        )
         r_range = float(self.obs_config.perception_range)
         cyc_vclass = self.obs_config.cyclist_vclass
 
@@ -718,8 +758,13 @@ class AVCyclistParallelEnv(ParallelEnv):
                     d_scan += float(e_len)
             if dist_to_turn is not None and 0.0 <= dist_to_turn <= 46.0:
                 v_turn = 5.5
+                turn_decel = 1.6 if self.smooth_red_light else 1.8
                 d_rem = max(0.0, dist_to_turn - 1.0)
-                v_cap = min(v_cap, math.sqrt(v_turn * v_turn + 2.0 * 1.8 * d_rem))
+                v_turn_env = math.sqrt(v_turn * v_turn + 2.0 * turn_decel * d_rem)
+                if self.smooth_red_light:
+                    # Never drop faster than comfortable -2.0 m/s^2 on a turn-entry lookahead
+                    v_turn_env = max(v_turn_env, v0 - 2.0 * float(self.sim_step_length))
+                v_cap = min(v_cap, v_turn_env)
 
         # 2. Motorized-only car-following via SUMO getLeader + getFollowSpeed
         leader_id: str | None = None
@@ -742,16 +787,28 @@ class AVCyclistParallelEnv(ParallelEnv):
                 if lv.vclass != cyc_vclass:
                     leader_id = str(ldr[0])
                     try:
+                        # Pass true leader max decel (4.5 m/s^2) to SUMO getFollowSpeed.
+                        # In smooth mode, layer a strictly speed-LOWERING comfortable kinematic
+                        # envelope on top of getFollowSpeed so AVs start decelerating earlier
+                        # at -1.8 m/s^2 instead of waiting until getFollowSpeed slams -4.5 m/s^2.
+                        gap_l = max(0.0, float(ldr[1]))
+                        v_l = max(0.0, float(lv.speed))
                         v_follow = get_follow(
                             agent,
                             v0,
-                            max(0.0, float(ldr[1])),
-                            max(0.0, float(lv.speed)),
+                            gap_l,
+                            v_l,
                             4.5,
                             lv.veh_id,
                         )
                         if math.isfinite(float(v_follow)):
-                            v_cap = min(v_cap, max(0.0, float(v_follow)))
+                            vf = max(0.0, float(v_follow))
+                            if self.smooth_red_light and gap_l > 4.0 and v0 > v_l + 0.5:
+                                d_eff = max(0.0, gap_l - 2.5 - 0.6 * v0)
+                                v_comf = math.sqrt(v_l * v_l + 2.0 * 1.8 * d_eff)
+                                v_cap = min(v_cap, min(vf, v_comf))
+                            else:
+                                v_cap = min(v_cap, vf)
                     except Exception:
                         pass
                     # 2b. Motorized-only "Don't Block the Box" guard: if ego is approaching
@@ -914,6 +971,38 @@ class AVCyclistParallelEnv(ParallelEnv):
                                 )
                             )
                         )
+                        if (
+                            (not in_box_foe_yielded)
+                            and self.strict_box_deadlock_break
+                            and ego_in_this_box
+                            and v0 < 0.25
+                            and foe_speed < 0.20
+                            and d_obb_f > 1.4
+                            and _obb_ttc_raw(
+                                veh.x,
+                                veh.y,
+                                3.0 * veh._ux,
+                                3.0 * veh._uy,
+                                veh._ux,
+                                veh._uy,
+                                veh._hl,
+                                veh._hw,
+                                veh._radius,
+                                fv.x,
+                                fv.y,
+                                0.0,
+                                0.0,
+                                fv._ux,
+                                fv._uy,
+                                fv._hl,
+                                fv._hw,
+                                fv._radius,
+                                0.225,
+                                1.8,
+                            )
+                            >= 1.8
+                        ):
+                            in_box_foe_yielded = True
                         in_box_foe_braking_yield = (
                             ego_in_this_box
                             and (not fv.is_in_junction)
@@ -969,7 +1058,12 @@ class AVCyclistParallelEnv(ParallelEnv):
                             fv_in_conflict_box = fv_box_jid == foe_via_jid
                         else:
                             fv_in_conflict_box = fv_box_jid is not None
-                    if fv_in_conflict_box and foe_exit > 0.5 and foe_dist <= max(2.0, foe_speed * 0.8):
+                    if (
+                        fv_in_conflict_box
+                        and foe_exit > 0.5
+                        and foe_dist <= max(2.0, foe_speed * 0.8)
+                        and not (self.strict_box_deadlock_break and foe_speed < 0.25 and foe_dist > 0.3)
+                    ):
                         d_stop = max(0.0, ego_dist - 1.5)
                         v_cap = min(v_cap, math.sqrt(2.0 * 3.0 * d_stop))
 
@@ -1208,6 +1302,14 @@ class AVCyclistParallelEnv(ParallelEnv):
 
                     d_obb = compute_obb_distance(veh, other)
                     if d_obb < 34.0:
+                        # Only skip clearly receding same-direction vehicles pulling away ahead
+                        if (
+                            self.smooth_red_light
+                            and cos_dt > 0.70
+                            and float(other.speed) >= v0 + 1.0
+                            and d_obb > 6.0
+                        ):
+                            continue
                         in_occ_corridor = (abs(rel_lat) <= 2.2) or (
                             abs(rel_lat) <= 3.6
                             and (
@@ -1225,6 +1327,37 @@ class AVCyclistParallelEnv(ParallelEnv):
                             if same_box_foe_yielded and d_obb > 3.5:
                                 # Aligned with Section 3 mutual in-box stalemate break
                                 v_cap = min(v_cap, 3.0)
+                            elif (
+                                self.strict_box_deadlock_break
+                                and same_box_foe_yielded
+                                and d_obb > 0.65
+                                and _obb_ttc_raw(
+                                    veh.x,
+                                    veh.y,
+                                    3.0 * veh._ux,
+                                    3.0 * veh._uy,
+                                    veh._ux,
+                                    veh._uy,
+                                    veh._hl,
+                                    veh._hw,
+                                    veh._radius,
+                                    other.x,
+                                    other.y,
+                                    0.0,
+                                    0.0,
+                                    other._ux,
+                                    other._uy,
+                                    other._hl,
+                                    other._hw,
+                                    other._radius,
+                                    0.15,
+                                    1.8,
+                                )
+                                >= 1.8
+                            ):
+                                # Stopped car inside the same box is clear of ego's forward path:
+                                # creep out smoothly instead of locking both vehicles for 60s.
+                                v_cap = min(v_cap, 3.2)
                             elif (
                                 same_box_foe_yielded
                                 and d_obb > 0.50
@@ -1303,13 +1436,16 @@ class AVCyclistParallelEnv(ParallelEnv):
         """Apply discrete RL speed/lane commands for one 0.1s physics sub-step."""
         keep_idx = self._keep_idx
         default_keep = keep_idx if keep_idx is not None else 0
+        mild_accel_idx = self._mild_accel_idx
         accel_idx = self._accel_idx
         strong_accel_idx = self._strong_accel_idx
+        mild_decel_idx = self._mild_decel_idx
         decel_idx = self._decel_idx
         yield_idx = self._yield_idx
         left_idx = self._left_idx
         right_idx = self._right_idx
-        braking_actions = {i for i in (decel_idx, yield_idx) if i is not None}
+        gentle_brake_actions = {i for i in (mild_decel_idx, decel_idx) if i is not None}
+        braking_actions = {i for i in (mild_decel_idx, decel_idx, yield_idx) if i is not None}
 
         active_ids = set(conn.vehicle.getIDList())
         dt = float(self.sim_step_length)
@@ -1351,20 +1487,35 @@ class AVCyclistParallelEnv(ParallelEnv):
 
             mask = pre_step_masks.get(agent)
             v0 = max(0.0, float(veh.speed))
-            max_v = self._edge_speed_limit(veh)
+            raw_max_v = self._edge_speed_limit(veh)
+            # In smooth mode, avoid instantaneous -4.5 m/s^2 step-down slams when entering
+            # a lower-speed internal junction lane; ramp smoothly down at -2.2 m/s^2.
+            max_v = (
+                max(raw_max_v, v0 - 2.2 * dt)
+                if (self.smooth_red_light and v0 > raw_max_v)
+                else raw_max_v
+            )
             stop_for_red = self._needs_red_light_stop(veh)
 
             # Determine target speed for this 0.1s substep incrementally from current state
+            taper_band = 3.0 if self.smooth_red_light else 1.5
             if strong_accel_idx is not None and raw_act == strong_accel_idx:
                 a_cmd = self.strong_accel_delta
-                if self.smooth_accel_alpha < 1.0 - 1e-9 and 0.0 < (max_v - v0) < 1.5:
-                    a_cmd *= max(0.25, (max_v - v0) / 1.5)
+                if self.smooth_accel_alpha < 1.0 - 1e-9 and 0.0 < (max_v - v0) < taper_band:
+                    a_cmd *= max(0.15, (max_v - v0) / taper_band)
                 target_speed = min(max_v, v0 + a_cmd * dt)
             elif accel_idx is not None and raw_act == accel_idx:
                 a_cmd = self.accel_delta
-                if self.smooth_accel_alpha < 1.0 - 1e-9 and 0.0 < (max_v - v0) < 1.5:
-                    a_cmd *= max(0.25, (max_v - v0) / 1.5)
+                if self.smooth_accel_alpha < 1.0 - 1e-9 and 0.0 < (max_v - v0) < taper_band:
+                    a_cmd *= max(0.15, (max_v - v0) / taper_band)
                 target_speed = min(max_v, v0 + a_cmd * dt)
+            elif mild_accel_idx is not None and raw_act == mild_accel_idx:
+                a_cmd = self.mild_accel_delta
+                if self.smooth_accel_alpha < 1.0 - 1e-9 and 0.0 < (max_v - v0) < taper_band:
+                    a_cmd *= max(0.15, (max_v - v0) / taper_band)
+                target_speed = min(max_v, v0 + a_cmd * dt)
+            elif mild_decel_idx is not None and raw_act == mild_decel_idx:
+                target_speed = max(0.0, v0 + self.mild_decel_delta * dt)
             elif decel_idx is not None and raw_act == decel_idx:
                 target_speed = max(0.0, v0 + self.decel_delta * dt)
             elif yield_idx is not None and raw_act == yield_idx:
@@ -1390,27 +1541,45 @@ class AVCyclistParallelEnv(ParallelEnv):
 
             raw_target_speed = float(target_speed)
 
-            # Optional smooth accel filtering (strictly non-increasing vs RL target:
-            # never accelerates above raw_target_speed and never weakens yield_stop/decel).
+            # Optional smooth accel / yield filtering (strictly non-increasing vs RL target:
+            # never accelerates above raw_target_speed).
             if (
-                self.smooth_accel_alpha < 1.0 - 1e-9
-                and raw_act != yield_idx
-                and not stop_for_red
+                not stop_for_red
                 and dt > 1e-6
+                and (
+                    (self.smooth_accel_alpha < 1.0 - 1e-9 and raw_act != yield_idx)
+                    or (self.smooth_yield_alpha < 1.0 - 1e-9 and raw_act == yield_idx)
+                    or self.max_jerk_mps3 > 0.0
+                )
             ):
                 a_raw = (raw_target_speed - v0) / dt
                 prev_a = float(self._prev_cmd_accel.get(agent, a_raw))
-                # Eliminate dead-time launch lag when transitioning from braking/stop to accel
-                if a_raw > 0.0 and prev_a < 0.0:
-                    prev_a = 0.0
-                a_smooth = self.smooth_accel_alpha * a_raw + (1.0 - self.smooth_accel_alpha) * prev_a
-                if raw_act in braking_actions:
-                    a_eff = min(a_raw, a_smooth)
-                elif a_raw > 0.0:
-                    a_eff = min(a_raw, max(0.0, a_smooth))
+                if raw_act == yield_idx:
+                    # Smooth yield ramp: eliminate positive-accel lag, ramp braking smoothly
+                    prev_brake = min(0.0, prev_a)
+                    alpha_y = self.smooth_yield_alpha
+                    a_eff = alpha_y * a_raw + (1.0 - alpha_y) * prev_brake
+                    a_eff = min(a_eff, prev_brake)
                 else:
-                    a_eff = min(0.0, a_smooth)
-                target_speed = min(raw_target_speed, max(0.0, v0 + a_eff * dt))
+                    # Eliminate dead-time launch lag when transitioning from braking/stop to accel
+                    if a_raw > 0.0 and prev_a < 0.0:
+                        prev_a = 0.0
+                    a_smooth = self.smooth_accel_alpha * a_raw + (1.0 - self.smooth_accel_alpha) * prev_a
+                    if raw_act in braking_actions:
+                        if self.smooth_red_light and raw_act in gentle_brake_actions:
+                            # Smoothly ramp into gentle decel (no 30 m/s^3 cliff from accel -> decel)
+                            a_eff = max(a_raw, a_smooth) if a_smooth < a_raw else a_smooth
+                        else:
+                            a_eff = min(a_raw, a_smooth)
+                    elif a_raw > 0.0:
+                        a_eff = min(a_raw, max(0.0, a_smooth))
+                    else:
+                        a_eff = min(0.0, a_smooth)
+                target_speed = (
+                    max(0.0, min(max_v, v0 + a_eff * dt))
+                    if (self.smooth_red_light and raw_act in gentle_brake_actions)
+                    else min(raw_target_speed, max(0.0, v0 + a_eff * dt))
+                )
 
             # Optional motorized-only low-level safety/RoW cap (strictly speed-lowering,
             # zero cyclist inspection, enabled on v2 presets only).
@@ -1431,10 +1600,51 @@ class AVCyclistParallelEnv(ParallelEnv):
                 safe_stop_v = self._red_light_safe_speed(veh)
                 if raw_act in braking_actions:
                     target_speed = min(target_speed, safe_stop_v)
+                elif self.smooth_red_light:
+                    # Smooth kinematic glide to red stop line without unprovoked -3.5 slam
+                    gentle_v = max(0.0, v0 + min(self.decel_delta, -1.2) * dt)
+                    target_speed = min(gentle_v, safe_stop_v)
                 else:
                     # Masked action (keep/accel/strong_accel/lane) overridden to safe stopping speed
                     braked_v = max(0.0, v0 + self.yield_decel * dt)
                     target_speed = min(braked_v, safe_stop_v)
+            elif (
+                self.smooth_red_light
+                and self.enforce_red_light_stop
+                and (not veh.is_in_junction)
+                and veh.tls_state in ("r", "R")
+                and 0.0 <= float(veh.tls_dist) <= 45.0
+            ):
+                # Continuous kinematic envelope while creeping up to the red stop line
+                target_speed = min(target_speed, self._red_light_safe_speed(veh))
+
+            if self.max_jerk_mps3 > 0.0 and dt > 1e-6:
+                a_post = (float(target_speed) - v0) / dt
+                prev_a_post = float(self._prev_cmd_accel.get(agent, a_post))
+                # Unified Waymo-style smooth actuator:
+                # 1) Releasing brake (prev_a < 0 and rising): fast clean release (8.0 m/s^3 -> ~0.3s)
+                #    so brake lights turn off immediately when pressing gas (never drags red lights).
+                # 2) Normal acceleration ramp (prev_a >= 0): silky ISO comfort (max_jerk_mps3 ~ 1.4-1.6).
+                # 3) Non-emergency braking onset: silky comfort ramp; emergency yield_stop is instant.
+                if prev_a_post < 0.0 and a_post > prev_a_post:
+                    max_up_da = self.brake_release_jerk_mps3 * dt
+                    a_lim_up = min(a_post, prev_a_post + max_up_da)
+                    # Once brake release crosses 0 into positive accel, smoothly cap positive onset
+                    if prev_a_post < 0.0 < a_lim_up:
+                        a_lim_up = min(a_lim_up, self.max_jerk_mps3 * dt)
+                    target_speed = min(float(target_speed), max(0.0, v0 + a_lim_up * dt))
+                    a_post = (float(target_speed) - v0) / dt
+                elif a_post > prev_a_post:
+                    up_jerk = 1.6 if (v0 < 3.5 and a_post > 0.0) else self.max_jerk_mps3
+                    max_up_da = up_jerk * dt
+                    if a_post > prev_a_post + max_up_da:
+                        a_lim_up = prev_a_post + max_up_da
+                        target_speed = min(float(target_speed), max(0.0, v0 + a_lim_up * dt))
+                        a_post = (float(target_speed) - v0) / dt
+                max_post_da = (1.15 * self.max_jerk_mps3) * dt
+                if raw_act != yield_idx and a_post < prev_a_post - max_post_da and a_post > -3.4:
+                    a_lim = max(-2.8, prev_a_post - max_post_da)
+                    target_speed = max(float(target_speed), max(0.0, v0 + a_lim * dt))
 
             final_speed = max(0.0, float(target_speed))
             if dt > 1e-6:

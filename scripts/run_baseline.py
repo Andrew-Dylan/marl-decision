@@ -52,7 +52,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--env-config",
         type=str,
-        default="configs/env/utbm_easy.yaml",
+        default="configs/env/south_9a.yaml",
         help="Path to environment YAML configuration file.",
     )
     parser.add_argument(

@@ -126,13 +126,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--env-config",
         type=str,
-        default="configs/env/utbm_easy_v2.yaml",
+        default="configs/env/south_9a.yaml",
         help="Path to environment YAML configuration.",
     )
     parser.add_argument(
         "--algo-config",
         type=str,
-        default="configs/algo/mappo.yaml",
+        default="configs/algo/mappo_south_av_cyc.yaml",
         help="Path to algorithm YAML configuration.",
     )
     parser.add_argument("--seed", type=int, default=42)

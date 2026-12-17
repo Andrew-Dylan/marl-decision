@@ -37,7 +37,7 @@ _VEH_HW: float = 0.95
 _VEH_R: float = math.hypot(_VEH_HL, _VEH_HW)
 _SHIELD_ANG_SC: dict[float, tuple[float, float]] = {
     deg: (math.sin(math.radians(deg)), math.cos(math.radians(deg)))
-    for deg in (-60.0, -48.0, -28.0, -22.0, -20.0, 20.0, 22.0, 28.0, 48.0)
+    for deg in (-68.0, -60.0, -48.0, -28.0, -22.0, -20.0, 20.0, 22.0, 28.0, 48.0, 68.0)
 }
 
 
@@ -124,6 +124,8 @@ class PreSamplingShield:
     ACT_YIELD_STOP: int = 4
     ACT_LANE_LEFT: int = 5
     ACT_LANE_RIGHT: int = 6
+    ACT_MILD_ACCEL: int = 7
+    ACT_MILD_DECEL: int = 8
 
     ACTIONABLE_REGIONS: tuple[str, ...] = ("front_near", "front_mid", "right_hook_lateral")
 
@@ -163,6 +165,7 @@ class PreSamplingShield:
         self.alpha = float(np.clip(float(cfg.shield_conformal_alpha), 0.01, 0.50))
         self.creep_speed_mps = float(cfg.shield_creep_speed_mps)
         self.min_calib_episodes = max(1, int(cfg.shield_min_calib_episodes))
+        self.early_smooth_yield = bool(getattr(cfg, "shield_early_smooth_yield", False))
         self.static_calib = bool(cfg.shield_static_calib)
         self.motor_vehicle_gating = bool(cfg.shield_motor_vehicle_gating)
         self.hysteresis_steps = max(0, int(cfg.shield_hysteresis_steps))
@@ -242,11 +245,15 @@ class PreSamplingShield:
             return 0
         if bool(mask_row[self.ACT_STRONG_ACCEL]):
             return 0
-        if bool(mask_row[self.ACT_ACCEL]):
+        if bool(mask_row[self.ACT_ACCEL]) or (
+            self.num_actions >= 9 and bool(mask_row[self.ACT_MILD_ACCEL])
+        ):
             return 1
         if bool(mask_row[self.ACT_KEEP]):
             return 2
-        if bool(mask_row[self.ACT_DECEL]):
+        if bool(mask_row[self.ACT_DECEL]) or (
+            self.num_actions >= 9 and bool(mask_row[self.ACT_MILD_DECEL])
+        ):
             return 3
         return 4
 
@@ -254,11 +261,17 @@ class PreSamplingShield:
         if tier >= 1:
             self._block(mask_row, (self.ACT_STRONG_ACCEL,))
         if tier >= 2:
-            self._block(mask_row, (self.ACT_ACCEL,))
+            if self.num_actions >= 9:
+                self._block(mask_row, (self.ACT_ACCEL, self.ACT_MILD_ACCEL))
+            else:
+                self._block(mask_row, (self.ACT_ACCEL,))
         if tier >= 3:
             self._block(mask_row, (self.ACT_KEEP,))
         if tier >= 4:
-            self._block(mask_row, (self.ACT_DECEL,))
+            if self.num_actions >= 9:
+                self._block(mask_row, (self.ACT_DECEL, self.ACT_MILD_DECEL))
+            else:
+                self._block(mask_row, (self.ACT_DECEL,))
 
     def _apply_belief_speed_gate(
         self,
@@ -286,11 +299,21 @@ class PreSamplingShield:
                 ),
             )
             if ego_speed >= (c_spd - 0.6):
-                self._block(mask_row, (self.ACT_ACCEL,))
+                self._block(
+                    mask_row,
+                    (self.ACT_ACCEL, self.ACT_MILD_ACCEL)
+                    if self.num_actions >= 9
+                    else (self.ACT_ACCEL,),
+                )
             if ego_speed > c_spd:
                 self._block(mask_row, (self.ACT_KEEP,))
             if ego_speed > (c_spd + 3.0):
-                self._block(mask_row, (self.ACT_DECEL,))
+                self._block(
+                    mask_row,
+                    (self.ACT_DECEL, self.ACT_MILD_DECEL)
+                    if self.num_actions >= 9
+                    else (self.ACT_DECEL,),
+                )
         elif p_reg >= tau1 and ego_speed > (c_spd + 1.5):
             self._block(
                 mask_row,
@@ -394,22 +417,57 @@ class PreSamplingShield:
             t_hard = min(self.ttc_threshold, max(self.hard_ttc_threshold, (ego_speed - 3.0) / 3.2))
             t_mod = min(self.ttc_threshold, max(self.hard_ttc_threshold + 0.5, t_hard + 0.4))
 
-            act_accel = (self.ACT_ACCEL, self.ACT_STRONG_ACCEL)
-            act_mod = (
-                self.ACT_KEEP,
-                self.ACT_ACCEL,
-                self.ACT_STRONG_ACCEL,
-                self.ACT_LANE_LEFT,
-                self.ACT_LANE_RIGHT,
-            )
-            act_hard = (
-                self.ACT_KEEP,
-                self.ACT_ACCEL,
-                self.ACT_STRONG_ACCEL,
-                self.ACT_DECEL,
-                self.ACT_LANE_LEFT,
-                self.ACT_LANE_RIGHT,
-            )
+            if self.num_actions >= 9:
+                act_accel: tuple[int, ...] = (
+                    self.ACT_MILD_ACCEL,
+                    self.ACT_ACCEL,
+                    self.ACT_STRONG_ACCEL,
+                )
+                act_gentle_mod: tuple[int, ...] = (
+                    self.ACT_KEEP,
+                    self.ACT_MILD_ACCEL,
+                    self.ACT_ACCEL,
+                    self.ACT_STRONG_ACCEL,
+                    self.ACT_LANE_LEFT,
+                    self.ACT_LANE_RIGHT,
+                )
+                act_mod: tuple[int, ...] = (
+                    self.ACT_KEEP,
+                    self.ACT_MILD_ACCEL,
+                    self.ACT_ACCEL,
+                    self.ACT_STRONG_ACCEL,
+                    self.ACT_MILD_DECEL,
+                    self.ACT_LANE_LEFT,
+                    self.ACT_LANE_RIGHT,
+                )
+                act_hard: tuple[int, ...] = (
+                    self.ACT_KEEP,
+                    self.ACT_MILD_ACCEL,
+                    self.ACT_ACCEL,
+                    self.ACT_STRONG_ACCEL,
+                    self.ACT_MILD_DECEL,
+                    self.ACT_DECEL,
+                    self.ACT_LANE_LEFT,
+                    self.ACT_LANE_RIGHT,
+                )
+            else:
+                act_accel = (self.ACT_ACCEL, self.ACT_STRONG_ACCEL)
+                act_gentle_mod = (
+                    self.ACT_KEEP,
+                    self.ACT_ACCEL,
+                    self.ACT_STRONG_ACCEL,
+                    self.ACT_LANE_LEFT,
+                    self.ACT_LANE_RIGHT,
+                )
+                act_mod = act_gentle_mod
+                act_hard = (
+                    self.ACT_KEEP,
+                    self.ACT_ACCEL,
+                    self.ACT_STRONG_ACCEL,
+                    self.ACT_DECEL,
+                    self.ACT_LANE_LEFT,
+                    self.ACT_LANE_RIGHT,
+                )
 
             # Layer 1a: Visible cyclists in ego observation slots
             for k in range(self.max_cyclists):
@@ -480,6 +538,12 @@ class PreSamplingShield:
                     and abs(c_lat) >= 1.6
                     and ttc_s >= 3.5
                     and ttc_c >= 3.5
+                ) or bool(
+                    self.early_smooth_yield
+                    and in_junc
+                    and ego_speed < 0.15
+                    and c_spd < 0.15
+                    and d_obb >= 1.1
                 )
                 cyc_stopped_far_side = bool(
                     c_spd < 0.30
@@ -499,10 +563,27 @@ class PreSamplingShield:
                 cyc_parallel_lane_clear = bool(
                     cyc_heading_parallel
                     and abs(c_lat) >= 2.35
-                    and abs(c_dvlat) <= 0.65
-                    and ttc_c >= 3.5
-                    and ttc_s >= 3.2
-                    and d_obb >= 0.90
+                    and (
+                        (
+                            abs(c_dvlat) <= 0.65
+                            and ttc_c >= 3.5
+                            and ttc_s >= 3.2
+                            and d_obb >= 0.90
+                        )
+                        or (
+                            # Waymo separated sidepath rule: on an open straight road segment
+                            # away from the junction, a cyclist riding strictly parallel on the
+                            # separated bike path (>=2.4m lateral, >=1.0m OBB gap) is NOT a conflict
+                            # even if a gentle 4-5 deg boulevard curve induces slight apparent c_dvlat.
+                            self.early_smooth_yield
+                            and (not in_junc)
+                            and dist_junc > 12.0
+                            and abs(cos_dt) > 0.92
+                            and abs(c_lat) >= 2.45
+                            and abs(c_dvlat) <= 1.5
+                            and d_obb >= 1.0
+                        )
+                    )
                 )
                 cyc_parallel_adjacent = bool(
                     cyc_parallel_lane_clear and not ego_turning_toward_cyc
@@ -550,8 +631,27 @@ class PreSamplingShield:
                 standstill_blocked = (in_front_cone and d_obb < 2.8) or (
                     c_long > -0.8 and d_obb < 1.4 and (not cyc_stopped_side_clear) and (not cyc_parallel_adjacent)
                 )
+                if (
+                    self.early_smooth_yield
+                    and (in_junc or (dist_junc <= 12.0 and tls_green))
+                    and ego_speed < 0.25
+                    and c_spd < 0.20
+                    and d_obb >= 0.30
+                    and _obb_ttc_raw(
+                        0.0, 0.0, 0.0, 2.5, 0.0, 1.0, _EGO_HL, _EGO_HW, _EGO_R,
+                        cx_rel, cy_rel, 0.0, 0.0, cu_x, cu_y, _CYC_HL, _CYC_HW, _CYC_R,
+                        0.12, 1.5,
+                    )
+                    >= 1.5
+                ):
+                    # Mutual dead-stop on or right past a bike crossing where the stopped cyclist
+                    # is clear of ego's forward path: allow gentle exit so both clear instead of locking.
+                    standstill_blocked = False
+                    ttc_s = max(ttc_s, 3.5)
+                    ttc_c = max(ttc_c, 3.5)
+                    ttc_sa = max(ttc_sa, 3.8)
 
-                if c_long > -0.8:
+                if c_long > -0.8 and not (self.early_smooth_yield and cyc_parallel_adjacent):
                     if (
                         standstill_blocked
                         or ttc_c < max(t_warn, 3.3)
@@ -577,6 +677,19 @@ class PreSamplingShield:
                         )
                     ):
                         self._block(vis_mask[i], act_mod)
+                    elif (
+                        self.early_smooth_yield
+                        and ego_speed > 3.0
+                        and cyc_conflict_relevant
+                        and (not cyc_parallel_adjacent)
+                        and (not cyc_stopped_side_clear)
+                        and not (c_spd < 1.5 and c_dist > 8.0)
+                        and (
+                            (ego_turning_toward_cyc and c_dist <= 18.0 and c_spd > 0.5)
+                            or (c_dist <= 22.0 and (ttc_c < 3.8 or ttc_s < 3.4))
+                        )
+                    ):
+                        self._block(vis_mask[i], act_gentle_mod)
                     if ego_speed > 0.35 and (
                         (
                             d_obb < 1.8
@@ -593,12 +706,14 @@ class PreSamplingShield:
                 # detects fast perpendicular approaching cyclists (5-8 m/s, 15-38m out) BEFORE
                 # they enter a curved crossing so high-speed AVs glide down smoothly (~-1.8 m/s^2)
                 # instead of emergency slamming (-4.5 m/s^2) with high CycDRAC / low CycTTC.
+                # Strictly exclude parallel cyclists on separated sidepaths (never slam on open straightaways).
                 if (
                     ego_speed > 5.5
                     and c_long > 2.0
                     and c_dist <= 38.0
                     and 1.2 <= abs(c_lat) <= 24.0
                     and (c_lat * c_dvlat) < -0.5
+                    and not (self.early_smooth_yield and (cyc_parallel_adjacent or (cyc_heading_parallel and abs(c_lat) >= 2.35 and not ego_turning_toward_cyc)))
                 ):
                     rvx = vx_c
                     rvy = vy_c - ego_speed
@@ -607,12 +722,13 @@ class PreSamplingShield:
                         t_cpa = -(cx_rel * rvx + cy_rel * rvy) / rv2
                         if 0.3 <= t_cpa <= 3.8:
                             d_cpa = math.hypot(cx_rel + rvx * t_cpa, cy_rel + rvy * t_cpa)
-                            if d_cpa <= 5.5:
+                            cpa_lat_lim = 3.2 if self.early_smooth_yield else 5.5
+                            if d_cpa <= cpa_lat_lim:
                                 v_cpa = math.sqrt(5.5 * 5.5 + 2.0 * 1.8 * max(0.0, c_long - 8.0))
                                 if ego_speed > v_cpa + 2.5:
                                     self._block(vis_mask[i], act_hard)
                                 elif ego_speed > v_cpa + 0.8:
-                                    self._block(vis_mask[i], act_mod)
+                                    self._block(vis_mask[i], act_gentle_mod)
                                 elif ego_speed > v_cpa - 0.2:
                                     self._block(vis_mask[i], act_accel)
 
@@ -678,6 +794,13 @@ class PreSamplingShield:
                         and (not in_junc or c_long >= -2.5)
                     )
                     or (
+                        self.early_smooth_yield
+                        and in_junc
+                        and -7.5 <= c_long < -0.5
+                        and -7.0 <= c_lat <= -0.8
+                        and c_spd > 2.2
+                    )
+                    or (
                         not in_junc
                         and -7.5 <= c_long < -5.5
                         and -5.5 <= c_lat <= -0.8
@@ -705,7 +828,8 @@ class PreSamplingShield:
                 ):
                     min_tc_rh = ttc_h
                     min_ts_rh = ttc_h
-                    for ang in (28.0, 48.0):
+                    rh_angles = (28.0, 48.0, 68.0) if (self.early_smooth_yield and in_junc) else (28.0, 48.0)
+                    for ang in rh_angles:
                         au_x, au_y = _SHIELD_ANG_SC[ang]
                         tc_rh = _obb_ttc_raw(
                             0.0, 0.0, ego_speed * au_x, ego_speed * au_y, au_x, au_y, _EGO_HL, _EGO_HW, _EGO_R,
@@ -775,15 +899,20 @@ class PreSamplingShield:
                     if (
                         in_junc
                         and (not cyc_side_stationary_clear)
-                        and (-2.5 <= c_long <= 8.0)
-                        and (-6.0 <= c_lat <= -0.8)
-                        and (min_tc_rh < 3.0 or min_ts_rh < 2.8 or (c_long > -0.5 and abs(c_lat) < 3.6 and vy_c > 0.8))
+                        and ((-7.5 if self.early_smooth_yield else -2.5) <= c_long <= 8.0)
+                        and ((-7.0 if self.early_smooth_yield else -6.0) <= c_lat <= -0.8)
+                        and (
+                            min_tc_rh < 3.0
+                            or min_ts_rh < 2.8
+                            or (c_long > -0.5 and abs(c_lat) < 3.6 and vy_c > 0.8)
+                            or (self.early_smooth_yield and c_long >= -7.0 and c_spd > 2.5 and ego_speed > 3.5)
+                        )
                     ):
                         if ego_speed > 2.2:
                             self._block(vis_mask[i], act_accel)
                         if ego_speed > 3.2:
                             self._block(vis_mask[i], act_mod)
-                        if ego_speed > 4.6:
+                        if ego_speed > 4.6 and (c_long > -3.5 or min_tc_rh < 1.8):
                             self._block(vis_mask[i], act_hard)
 
                 lh_oncoming = vy_c < -1.0
@@ -884,6 +1013,18 @@ class PreSamplingShield:
                             self._block(vis_mask[i], act_hard)
                         elif tc < t_mod:
                             self._block(vis_mask[i], act_mod)
+                    if self.early_smooth_yield and c_spd > 0.8 and ego_speed > 2.2:
+                        for ang in (-48.0, -28.0, 28.0, 48.0):
+                            au_x, au_y = _SHIELD_ANG_SC[ang]
+                            tc_w = _obb_ttc_raw(
+                                0.0, 0.0, ego_speed * au_x, ego_speed * au_y, au_x, au_y, _EGO_HL, _EGO_HW, _EGO_R,
+                                cx_rel, cy_rel, vx_c, vy_c, cu_x, cu_y, _CYC_HL, _CYC_HW, _CYC_R,
+                                0.25, ttc_h,
+                            )
+                            if tc_w < 1.35 and ego_speed > 3.2:
+                                self._block(vis_mask[i], act_hard)
+                            elif tc_w < 2.6:
+                                self._block(vis_mask[i], act_mod)
 
             # Layer 1b: Visible motorized vehicles (exact OBB distance/TTC + occluder proxy)
             has_occluder_35m = False
@@ -916,9 +1057,39 @@ class PreSamplingShield:
                     self._block(vis_mask[i], (self.ACT_LANE_LEFT, self.ACT_LANE_RIGHT))
 
                 # When Stage 2A motorized low-level controller handles motor-vehicle
-                # following and priority RoW, skip all motor OBB/TTC checks (keep only
-                # occluder proxy & lane-change guards above).
+                # following and priority RoW, skip normal motor OBB/TTC checks (keep only
+                # occluder proxy, lane-change guards above, and cross-junction OBB guard
+                # under early_smooth_yield for high-speed vehicles approaching an occupied
+                # adjacent sub-junction).
                 if not self.motor_vehicle_gating:
+                    if (
+                        self.early_smooth_yield
+                        and near_junc
+                        and ego_speed > 5.0
+                        and 0.0 < v_long <= 24.0
+                        and abs(v_lat) <= 4.0
+                        and self.slot_dim >= 9
+                        and base + 9 <= self.obs_dim
+                    ):
+                        cos_dt_x = float(row[base + 6])
+                        sin_dt_x = float(row[base + 7])
+                        is_opp_x = (cos_dt_x < -0.94) and (abs(sin_dt_x) < 0.12) and (abs(v_lat) > 2.5)
+                        if abs(sin_dt_x) > 0.30 and not is_opp_x:
+                            norm_vx = math.hypot(cos_dt_x, sin_dt_x)
+                            if norm_vx > 1e-4:
+                                vux_x = -sin_dt_x / norm_vx
+                                vuy_x = cos_dt_x / norm_vx
+                                ttc_xm = _obb_ttc_raw(
+                                    0.0, 0.0, 0.0, ego_speed, 0.0, 1.0, _EGO_HL, _EGO_HW, _EGO_R,
+                                    -v_lat, v_long, -v_dvlat, ego_speed + v_dvlong, vux_x, vuy_x,
+                                    _VEH_HL, _VEH_HW, _VEH_R, 0.175, ttc_h,
+                                )
+                                if ttc_xm < t_hard:
+                                    self._block(vis_mask[i], act_hard)
+                                elif ttc_xm < t_mod:
+                                    self._block(vis_mask[i], act_mod)
+                                elif ttc_xm < t_warn:
+                                    self._block(vis_mask[i], act_accel)
                     continue
 
                 if self.slot_dim >= 9 and base + 9 <= self.obs_dim:
@@ -1124,7 +1295,7 @@ class PreSamplingShield:
                 if ego_speed > v_cap - 0.3:
                     self._block(vis_mask[i], act_accel)
                 if ego_speed > v_cap + 1.2:
-                    self._block(vis_mask[i], act_mod)
+                    self._block(vis_mask[i], act_gentle_mod)
                 if ego_speed > v_cap + 2.6:
                     self._block(vis_mask[i], act_hard)
 
@@ -1288,7 +1459,12 @@ class PreSamplingShield:
                 and bool(comb_mask[i, self.ACT_ACCEL])
                 and bool(env_2d[i, self.ACT_ACCEL])
             ):
-                for a_blk in (self.ACT_KEEP, self.ACT_DECEL, self.ACT_YIELD_STOP):
+                blk_stall = (
+                    (self.ACT_KEEP, self.ACT_MILD_DECEL, self.ACT_DECEL, self.ACT_YIELD_STOP)
+                    if self.num_actions >= 9
+                    else (self.ACT_KEEP, self.ACT_DECEL, self.ACT_YIELD_STOP)
+                )
+                for a_blk in blk_stall:
                     if 0 <= a_blk < self.num_actions:
                         comb_mask[i, a_blk] = False
 

@@ -202,7 +202,7 @@ def main() -> None:
     parser.add_argument(
         "--config",
         type=str,
-        default="configs/map_crop.yaml",
+        default="configs/map_crop_south.yaml",
         help="Path to map crop YAML config",
     )
     parser.add_argument(

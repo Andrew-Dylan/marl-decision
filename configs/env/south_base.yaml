@@ -1,0 +1,88 @@
+# Shared base environment configuration for UTBM South Single-Intersection AV-Cyclist MARL.
+# Inherited by south_7a.yaml (7-action) and south_9a.yaml (9-action smooth control).
+
+sim:
+  mode: offline
+  backend: traci
+  net_file: maps/utbm_south.net.xml
+  route_file: null
+  sumocfg_file: null
+  sim_step_length: 0.1
+  action_repeat: 2
+  gui: false
+  seed: 42
+  randomize_tls_phase: true
+  time_to_teleport: -1
+  collision_action: warn
+  collision_check_junctions: true
+  collision_mingap_factor: 0.0
+
+episode:
+  mode: single_zone
+  active_zones:
+    - sw_technhom
+
+scenario:
+  name: utbm_south_av_cyc
+  num_avs: 15
+  num_cyclists: 10
+  num_hdvs: 0
+  depart_window_s: 24.0
+  max_steps: 600
+  cyclist_behavior: mixed
+  cyclist_route_policy: sidepath_aware
+
+observation:
+  perception_range: 60.0
+  max_cyclists: 6
+  max_vehicles: 5
+  max_global_avs: 16
+  max_global_cyclists: 12
+  max_global_hdvs: 20
+  max_global_tls: 10
+  max_remaining_dist_m: 200.0
+  cyclist_vclass: bicycle
+  cyclist_los_occlusion: false
+  los_num_rays: 5
+  los_min_vis_ratio: 0.3
+  include_neighbor_heading_accel: true
+  include_tls_features: true
+  include_turn_intent: true
+
+action:
+  type: discrete
+  use_action_mask: true
+  av_speed_mode: 6
+  baseline_speed_mode: 31
+  av_lane_change_mode: 1621
+  enforce_red_light_stop: true
+  motorized_row_guard: true
+  strict_box_deadlock_break: true
+  smooth_red_light: true
+  max_speed: 13.89
+  accel_delta: 1.5
+  strong_accel_delta: 2.3
+  decel_delta: -1.4
+  yield_decel: -3.5
+  smooth_accel_alpha: 0.45
+  smooth_yield_alpha: 1.0
+  max_jerk_mps3: 1.3
+
+reward:
+  reward_scale: 0.1
+  w_collision: -200.0
+  w_cyclist_collision: -350.0
+  w_ttc: -3.0
+  ttc_threshold: 2.0
+  safe_clearance_m: 2.5
+  w_efficiency: 2.2
+  w_progress: 1.3
+  w_goal_bonus: 50.0
+  w_idle_penalty: -0.8
+  w_cyclist_comfort: -6.0
+  w_in_junction_stop_penalty: -4.0
+  w_unnecessary_brake_penalty: -3.0
+  w_hard_brake_penalty: -1.5
+  hard_brake_threshold: -2.4
+  w_jerk_penalty: -0.4
+  jerk_threshold: 0.9

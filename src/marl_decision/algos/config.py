@@ -44,6 +44,7 @@ class AlgoConfig:
     shield_imitation_coef: float = 0.0
     shield_motor_vehicle_gating: bool = True
     shield_hysteresis_steps: int = 2
+    shield_early_smooth_yield: bool = False
     freeze_actor_updates: int = 0
     use_lagrangian: bool = False
 
@@ -151,6 +152,7 @@ class AlgoConfig:
             shield_imitation_coef=float(cfg.get("shield_imitation_coef", 0.0)),
             shield_motor_vehicle_gating=bool(cfg.get("shield_motor_vehicle_gating", True)),
             shield_hysteresis_steps=int(cfg.get("shield_hysteresis_steps", 2)),
+            shield_early_smooth_yield=bool(cfg.get("shield_early_smooth_yield", False)),
             freeze_actor_updates=int(cfg.get("freeze_actor_updates", 0)),
             use_lagrangian=bool(cfg.get("use_lagrangian", False)),
             cost_limit=float(cfg.get("cost_limit", 0.05)),
