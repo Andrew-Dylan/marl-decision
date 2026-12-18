@@ -10,6 +10,8 @@ from marl_decision.algos.stubs import ensure_feasible_mask_torch
 def ordered_shield_project_logits(
     env_masked_logits: torch.Tensor,
     eff_mask: torch.Tensor,
+    *,
+    env_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Project blocked probabilities onto the nearest safe ordered action without amplifying tail noise.
 
@@ -19,7 +21,9 @@ def ordered_shield_project_logits(
     - 9-action: ``strong_accel(2) -> accel(1) -> mild_accel(7) -> keep(0) -> mild_decel(8) -> decel(3) -> yield_stop(4)``
     using purely functional ops safe for autograd.
     """
-    safe = ensure_feasible_mask_torch(eff_mask)
+    env_feasible = ensure_feasible_mask_torch(env_mask) if env_mask is not None else None
+    combined_eff = eff_mask.bool() if env_feasible is None else (env_feasible & eff_mask.bool())
+    safe = ensure_feasible_mask_torch(combined_eff, env_mask=env_feasible)
     n_act = int(env_masked_logits.shape[-1])
     if n_act < 5:
         return env_masked_logits.masked_fill(~safe, -1e9)
@@ -97,10 +101,14 @@ def apply_action_mask_and_projection(
         env_masked_logits = raw_logits.masked_fill(~env_feasible, -1e9)
         raw_argmax = env_masked_logits.argmax(dim=-1)
         if eff_mask is not None:
-            resolved_eff = ensure_feasible_mask_torch(eff_mask)
+            resolved_eff = ensure_feasible_mask_torch(
+                env_feasible & eff_mask.bool(), env_mask=env_feasible
+            )
             has_shield_constraint = True
         elif shield_mask is not None:
-            resolved_eff = ensure_feasible_mask_torch(env_feasible & shield_mask.bool())
+            resolved_eff = ensure_feasible_mask_torch(
+                env_feasible & shield_mask.bool(), env_mask=env_feasible
+            )
             has_shield_constraint = True
         else:
             resolved_eff = env_feasible
@@ -112,7 +120,9 @@ def apply_action_mask_and_projection(
                     ~resolved_eff, -1e9
                 )
             else:
-                masked_logits = ordered_shield_project_logits(env_masked_logits, resolved_eff)
+                masked_logits = ordered_shield_project_logits(
+                    env_masked_logits, resolved_eff, env_mask=env_feasible
+                )
         else:
             masked_logits = raw_logits.masked_fill(~resolved_eff, -1e9)
         return masked_logits, raw_argmax, resolved_eff, env_masked_logits

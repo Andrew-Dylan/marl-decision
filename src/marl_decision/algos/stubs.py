@@ -45,21 +45,46 @@ def ensure_feasible_mask_np(
 def ensure_feasible_mask_torch(
     mask: torch.Tensor,
     fallback_order: tuple[int, ...] = (4, 3, 0),
+    *,
+    env_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Guarantee at least one True entry along the last axis so Categorical never yields NaN."""
+    """Guarantee at least one True entry along the last axis so Categorical never yields NaN.
+
+    When ``env_mask`` is provided, empty rows match :func:`ensure_feasible_mask_np` priority:
+    1. First valid index in ``fallback_order`` that is True in ``env_mask``.
+    2. First index that is True in ``env_mask``.
+    3. First valid index in ``fallback_order`` (or ``0``) only if ``env_mask`` is all False.
+    """
     mask_b = mask.bool()
     empty = ~mask_b.any(dim=-1)
-    if not empty.any():
-        return mask_b
-    out = mask_b.clone()
-    n_actions = out.shape[-1]
+    n_actions = mask_b.shape[-1]
     fb_idx = 0
     for idx in fallback_order:
         if 0 <= idx < n_actions:
             fb_idx = idx
             break
-    out[..., fb_idx] = torch.where(empty, torch.ones_like(out[..., fb_idx]), out[..., fb_idx])
-    return out
+    if env_mask is None:
+        if not empty.any():
+            return mask_b
+        out = mask_b.clone()
+        out[..., fb_idx] = torch.where(empty, torch.ones_like(out[..., fb_idx]), out[..., fb_idx])
+        return out
+
+    env_b = env_mask.to(device=mask_b.device, dtype=torch.bool).expand_as(mask_b)
+    env_any = env_b.any(dim=-1)
+    action_idx = torch.arange(n_actions, device=mask_b.device, dtype=torch.long)
+    first_env_idx = torch.where(env_b, action_idx, n_actions).argmin(dim=-1)
+    default_idx = torch.full(empty.shape, fb_idx, device=mask_b.device, dtype=torch.long)
+    chosen_idx = torch.where(env_any, first_env_idx, default_idx)
+    for idx in reversed(fallback_order):
+        if 0 <= idx < n_actions:
+            chosen_idx = torch.where(
+                env_b[..., idx],
+                torch.full_like(chosen_idx, idx),
+                chosen_idx,
+            )
+    fallback_oh = torch.zeros_like(mask_b).scatter(-1, chosen_idx.unsqueeze(-1), True)
+    return mask_b | (fallback_oh & empty.unsqueeze(-1))
 
 
 class BeliefModuleStub:
