@@ -171,7 +171,11 @@ class CheckpointPolicy:
         self._rnn_states: dict[str, torch.Tensor] = {}
         self._ep_active_decisions: int = 0
         self._ep_shield_interventions: int = 0
+        self._ep_safety_blocked: int = 0
+        self._ep_recovery_blocked: int = 0
         self._ep_det_action_changed: int = 0
+        self._ep_safety_changed: int = 0
+        self._ep_recovery_changed: int = 0
         self._ep_admissible_action_changed: int = 0
         self._ep_vis_shield_triggers: int = 0
         self._ep_bel_shield_triggers: int = 0
@@ -271,7 +275,11 @@ class CheckpointPolicy:
         self.shield.reset_hysteresis()
         self._ep_active_decisions = 0
         self._ep_shield_interventions = 0
+        self._ep_safety_blocked = 0
+        self._ep_recovery_blocked = 0
         self._ep_det_action_changed = 0
+        self._ep_safety_changed = 0
+        self._ep_recovery_changed = 0
         self._ep_admissible_action_changed = 0
         self._ep_vis_shield_triggers = 0
         self._ep_bel_shield_triggers = 0
@@ -286,8 +294,20 @@ class CheckpointPolicy:
         return {
             "shield_intervention_rate": nominal_blocked,
             "nominal_action_blocked_rate": nominal_blocked,
+            "safety_intervention_rate": (
+                float(self._ep_safety_blocked) / denom if has_dec else 0.0
+            ),
+            "recovery_override_rate": (
+                float(self._ep_recovery_blocked) / denom if has_dec else 0.0
+            ),
             "deterministic_action_changed_rate": (
                 float(self._ep_det_action_changed) / denom if has_dec else 0.0
+            ),
+            "safety_action_changed_rate": (
+                float(self._ep_safety_changed) / denom if has_dec else 0.0
+            ),
+            "recovery_action_changed_rate": (
+                float(self._ep_recovery_changed) / denom if has_dec else 0.0
             ),
             "admissible_action_changed_rate": (
                 float(self._ep_admissible_action_changed) / denom if has_dec else 0.0
@@ -300,7 +320,11 @@ class CheckpointPolicy:
             ),
             "active_decision_count": int(self._ep_active_decisions),
             "nominal_blocked_count": int(self._ep_shield_interventions),
+            "safety_blocked_count": int(self._ep_safety_blocked),
+            "recovery_blocked_count": int(self._ep_recovery_blocked),
             "decision_changed_count": int(self._ep_det_action_changed),
+            "safety_changed_count": int(self._ep_safety_changed),
+            "recovery_changed_count": int(self._ep_recovery_changed),
             "admissible_changed_count": int(self._ep_admissible_action_changed),
         }
 
@@ -352,12 +376,17 @@ class CheckpointPolicy:
         belief_probs_np = (
             torch.sigmoid(b_logits_t[0]).cpu().numpy() if b_logits_t is not None else None
         )
-        shield_mask_np, vis_mask_np, bel_mask_np = self.shield.evaluate_masks(
+        mask_info = self.shield.evaluate_masks_detailed(
             obs_np,
             env_mask_np,
             belief_probs=belief_probs_np,
             agent_ids=(agent_id,),
         )
+        shield_mask_np = mask_info["shield_mask"]
+        vis_mask_np = mask_info["visible_shield_mask"]
+        bel_mask_np = mask_info["belief_shield_mask"]
+        safety_mask_np = mask_info["safety_mask"]
+        recovery_blocked_np = mask_info["recovery_blocked_mask"]
         env_mask_t = torch.as_tensor(env_mask_np, dtype=torch.bool, device=self.device).unsqueeze(0)
         shield_mask_t = (
             torch.as_tensor(shield_mask_np, dtype=torch.bool, device=self.device).unsqueeze(0)
@@ -381,7 +410,11 @@ class CheckpointPolicy:
 
         raw_act = int(raw_argmax_t[0].item())
         intervened = bool(self.shield.enabled and (not bool(shield_mask_np[raw_act])))
+        safety_blocked = bool(self.shield.enabled and (not bool(safety_mask_np[raw_act])))
+        recovery_blocked = bool(self.shield.enabled and bool(recovery_blocked_np[raw_act]))
         det_changed = bool(self.shield.enabled and (det_shielded_act != raw_act))
+        safety_changed = bool(det_changed and safety_blocked)
+        recovery_changed = bool(det_changed and recovery_blocked)
         admissible_changed = bool(det_changed and (not intervened))
         vis_trig = bool(self.shield.enabled and (not bool(vis_mask_np[raw_act])))
         bel_trig = bool(self.shield.enabled and (not bool(bel_mask_np[raw_act])))
@@ -389,8 +422,16 @@ class CheckpointPolicy:
         self._ep_active_decisions += 1
         if intervened:
             self._ep_shield_interventions += 1
+        if safety_blocked:
+            self._ep_safety_blocked += 1
+        if recovery_blocked:
+            self._ep_recovery_blocked += 1
         if det_changed:
             self._ep_det_action_changed += 1
+        if safety_changed:
+            self._ep_safety_changed += 1
+        if recovery_changed:
+            self._ep_recovery_changed += 1
         if admissible_changed:
             self._ep_admissible_action_changed += 1
         if vis_trig:
@@ -408,6 +449,8 @@ class CheckpointPolicy:
             reason = "visible_kinematic"
         elif bel_trig:
             reason = "conformal_belief"
+        elif recovery_blocked:
+            reason = "midblock_recovery"
         elif intervened:
             reason = "shield_other"
         else:
@@ -424,7 +467,11 @@ class CheckpointPolicy:
             "deterministic_shielded_argmax": det_shielded_act,
             "shield_intervened": intervened,
             "nominal_action_blocked": intervened,
+            "safety_blocked": safety_blocked,
+            "recovery_blocked": recovery_blocked,
             "deterministic_action_changed": det_changed,
+            "safety_action_changed": safety_changed,
+            "recovery_action_changed": recovery_changed,
             "admissible_action_changed": admissible_changed,
             "trigger_reason": reason,
             "attn_weights": (
@@ -544,12 +591,17 @@ class CheckpointPolicy:
         belief_probs_np = (
             torch.sigmoid(b_logits_t).cpu().numpy() if b_logits_t is not None else None
         )
-        shield_mask_np, vis_mask_np, bel_mask_np = self.shield.evaluate_masks(
+        mask_info = self.shield.evaluate_masks_detailed(
             obs_batch_np,
             env_mask_batch_np,
             belief_probs=belief_probs_np,
             agent_ids=active_aids,
         )
+        shield_mask_np = mask_info["shield_mask"]
+        vis_mask_np = mask_info["visible_shield_mask"]
+        bel_mask_np = mask_info["belief_shield_mask"]
+        safety_mask_np = mask_info["safety_mask"]
+        recovery_blocked_np = mask_info["recovery_blocked_mask"]
         env_mask_t = torch.as_tensor(env_mask_batch_np, dtype=torch.bool, device=self.device)
         shield_mask_t = (
             torch.as_tensor(shield_mask_np, dtype=torch.bool, device=self.device)
@@ -578,10 +630,18 @@ class CheckpointPolicy:
         if self.shield.enabled:
             row_idx = np.arange(k)
             nominal_blocked = ~shield_mask_np[row_idx, raw_acts_arr]
+            safety_blocked = ~safety_mask_np[row_idx, raw_acts_arr]
+            recovery_blocked = recovery_blocked_np[row_idx, raw_acts_arr]
             det_changed = det_acts_arr != raw_acts_arr
+            safety_changed = det_changed & safety_blocked
+            recovery_changed = det_changed & recovery_blocked
             admissible_changed = det_changed & (~nominal_blocked)
             self._ep_shield_interventions += int(np.sum(nominal_blocked))
+            self._ep_safety_blocked += int(np.sum(safety_blocked))
+            self._ep_recovery_blocked += int(np.sum(recovery_blocked))
             self._ep_det_action_changed += int(np.sum(det_changed))
+            self._ep_safety_changed += int(np.sum(safety_changed))
+            self._ep_recovery_changed += int(np.sum(recovery_changed))
             self._ep_admissible_action_changed += int(np.sum(admissible_changed))
             self._ep_vis_shield_triggers += int(
                 np.sum(~vis_mask_np[row_idx, raw_acts_arr])

@@ -102,6 +102,9 @@ class PreSamplingShield:
         self.motor_vehicle_gating = bool(cfg.shield_motor_vehicle_gating)
         self.hysteresis_steps = max(0, int(cfg.shield_hysteresis_steps))
         self._hyst_state: dict[str, tuple[int, int]] = {}
+        self.last_safety_mask: np.ndarray | None = None
+        self.last_recovery_mask: np.ndarray | None = None
+        self.last_recovery_blocked_mask: np.ndarray | None = None
 
         # Isolated legacy belief gate: skips polar-grid allocation when use_belief=False
         self._belief_gate = BeliefConformalGate(
@@ -175,6 +178,9 @@ class PreSamplingShield:
         env_b = np.asarray(env_mask, dtype=bool)
         if not self.enabled:
             ones = np.ones_like(env_b, dtype=bool)
+            self.last_safety_mask = ones.copy()
+            self.last_recovery_mask = ones.copy()
+            self.last_recovery_blocked_mask = np.zeros_like(env_b, dtype=bool)
             return ones, ones.copy(), ones.copy()
 
         obs_arr = np.asarray(obs, dtype=np.float32)
@@ -292,17 +298,55 @@ class PreSamplingShield:
             ),
         )
 
-        # Layer 3: Anti-mid-block-parking recovery guard
-        apply_midblock_stall_recovery(
-            comb_mask,
+        # Layer 3: Anti-mid-block-parking recovery guard (kept separate from safety_mask)
+        safety_mask = comb_mask
+        recovery_blocked_mask = apply_midblock_stall_recovery(
+            safety_mask,
             env_2d,
             midblock_stall_flags,
             self.num_actions,
         )
+        recovery_mask = ~recovery_blocked_mask
+        comb_mask = safety_mask & recovery_mask
 
         if is_1d:
+            self.last_safety_mask = safety_mask[0]
+            self.last_recovery_mask = recovery_mask[0]
+            self.last_recovery_blocked_mask = recovery_blocked_mask[0]
             return comb_mask[0], vis_mask[0], bel_mask[0]
+        self.last_safety_mask = safety_mask
+        self.last_recovery_mask = recovery_mask
+        self.last_recovery_blocked_mask = recovery_blocked_mask
         return comb_mask, vis_mask, bel_mask
+
+    def evaluate_masks_detailed(
+        self,
+        obs: np.ndarray,
+        env_mask: np.ndarray,
+        *,
+        belief_probs: np.ndarray | None = None,
+        active_mask: np.ndarray | None = None,
+        agent_ids: Sequence[str] | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Return combined, layer-specific safety, and Layer 3 recovery masks."""
+        comb_mask, vis_mask, bel_mask = self.evaluate_masks(
+            obs,
+            env_mask,
+            belief_probs=belief_probs,
+            active_mask=active_mask,
+            agent_ids=agent_ids,
+        )
+        assert self.last_safety_mask is not None
+        assert self.last_recovery_mask is not None
+        assert self.last_recovery_blocked_mask is not None
+        return {
+            "shield_mask": comb_mask,
+            "visible_shield_mask": vis_mask,
+            "belief_shield_mask": bel_mask,
+            "safety_mask": self.last_safety_mask,
+            "recovery_mask": self.last_recovery_mask,
+            "recovery_blocked_mask": self.last_recovery_blocked_mask,
+        }
 
     def get_shield_mask(
         self,

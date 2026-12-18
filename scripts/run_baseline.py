@@ -314,11 +314,166 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
     admissible_changed_count_total = int(
         sum(int(r.get("admissible_changed_count", 0)) for r in episode_records)
     )
+    split_rate_keys = (
+        "safety_intervention_rate",
+        "recovery_override_rate",
+        "safety_action_changed_rate",
+        "recovery_action_changed_rate",
+    )
+    split_count_keys = (
+        "safety_blocked_count",
+        "recovery_blocked_count",
+        "safety_changed_count",
+        "recovery_changed_count",
+    )
+    parent_count_keys = (
+        "nominal_blocked_count",
+        "decision_changed_count",
+        "admissible_changed_count",
+    )
+
+    def _ep_tag(idx: int, rec: dict[str, Any]) -> str:
+        return f"index={idx}, episode={rec.get('episode')}, seed={rec.get('seed')}"
+
+    def _check_schema_group(keys: tuple[str, ...], group_name: str) -> bool:
+        full_count = 0
+        none_count = 0
+        partial_eps: list[str] = []
+        for idx, rec in enumerate(episode_records):
+            present = [k for k in keys if rec.get(k) is not None]
+            if len(present) == len(keys):
+                full_count += 1
+            elif len(present) == 0:
+                none_count += 1
+            else:
+                missing = [k for k in keys if rec.get(k) is None]
+                partial_eps.append(f"{_ep_tag(idx, rec)} missing={missing}")
+        if partial_eps:
+            raise ValueError(
+                f"Incomplete {group_name} schema in episode_records: " + "; ".join(partial_eps)
+            )
+        if full_count == len(episode_records):
+            return True
+        if none_count == len(episode_records):
+            return False
+        raise ValueError(
+            f"Mixed {group_name} schema in episode_records: "
+            f"{full_count}/{len(episode_records)} episodes have split keys and "
+            f"{none_count}/{len(episode_records)} do not."
+        )
+
+    has_split_rates = _check_schema_group(split_rate_keys, "safety/recovery split rate")
+    has_split_counts = _check_schema_group(split_count_keys, "safety/recovery split count")
+
+    if has_split_rates:
+        safety_interv_rate = [
+            100.0 * float(r["safety_intervention_rate"]) for r in episode_records
+        ]
+        recovery_override_rate = [
+            100.0 * float(r["recovery_override_rate"]) for r in episode_records
+        ]
+        safety_changed_rate = [
+            100.0 * float(r["safety_action_changed_rate"]) for r in episode_records
+        ]
+        recovery_changed_rate = [
+            100.0 * float(r["recovery_action_changed_rate"]) for r in episode_records
+        ]
+    else:
+        safety_interv_rate = []
+        recovery_override_rate = []
+        safety_changed_rate = []
+        recovery_changed_rate = []
+
+    safety_blocked_count_total: int | None
+    recovery_blocked_count_total: int | None
+    safety_changed_count_total: int | None
+    recovery_changed_count_total: int | None
+    if has_split_counts:
+        for idx, rec in enumerate(episode_records):
+            missing_parent = [k for k in parent_count_keys if rec.get(k) is None]
+            if missing_parent:
+                raise ValueError(
+                    f"Missing parent count keys for split consistency check in episode "
+                    f"{_ep_tag(idx, rec)}: {missing_parent}"
+                )
+            nom_blk = int(rec["nominal_blocked_count"])
+            saf_blk = int(rec["safety_blocked_count"])
+            rec_blk = int(rec["recovery_blocked_count"])
+            if nom_blk != saf_blk + rec_blk:
+                raise ValueError(
+                    f"Inconsistent blocked counts in episode {_ep_tag(idx, rec)}: "
+                    f"nominal_blocked_count={nom_blk} != "
+                    f"safety_blocked_count={saf_blk} + recovery_blocked_count={rec_blk}"
+                )
+            dec_chg = int(rec["decision_changed_count"])
+            saf_chg = int(rec["safety_changed_count"])
+            rec_chg = int(rec["recovery_changed_count"])
+            adm_chg = int(rec["admissible_changed_count"])
+            if dec_chg != saf_chg + rec_chg + adm_chg:
+                raise ValueError(
+                    f"Inconsistent changed counts in episode {_ep_tag(idx, rec)}: "
+                    f"decision_changed_count={dec_chg} != "
+                    f"safety_changed_count={saf_chg} + recovery_changed_count={rec_chg} "
+                    f"+ admissible_changed_count={adm_chg}"
+                )
+        safety_blocked_count_total = int(
+            sum(int(r["safety_blocked_count"]) for r in episode_records)
+        )
+        recovery_blocked_count_total = int(
+            sum(int(r["recovery_blocked_count"]) for r in episode_records)
+        )
+        safety_changed_count_total = int(
+            sum(int(r["safety_changed_count"]) for r in episode_records)
+        )
+        recovery_changed_count_total = int(
+            sum(int(r["recovery_changed_count"]) for r in episode_records)
+        )
+        if nominal_blocked_count_total != safety_blocked_count_total + recovery_blocked_count_total:
+            raise ValueError(
+                f"Inconsistent aggregated blocked counts: "
+                f"nominal_blocked_count={nominal_blocked_count_total} != "
+                f"safety_blocked_count={safety_blocked_count_total} + "
+                f"recovery_blocked_count={recovery_blocked_count_total}"
+            )
+        if (
+            decision_changed_count_total
+            != safety_changed_count_total + recovery_changed_count_total + admissible_changed_count_total
+        ):
+            raise ValueError(
+                f"Inconsistent aggregated changed counts: "
+                f"decision_changed_count={decision_changed_count_total} != "
+                f"safety_changed_count={safety_changed_count_total} + "
+                f"recovery_changed_count={recovery_changed_count_total} + "
+                f"admissible_changed_count={admissible_changed_count_total}"
+            )
+    else:
+        safety_blocked_count_total = None
+        recovery_blocked_count_total = None
+        safety_changed_count_total = None
+        recovery_changed_count_total = None
+
     pooled_nom_blocked_pct = (
         100.0 * float(nominal_blocked_count_total) / float(active_decision_count_total)
         if active_decision_count_total > 0
         else 0.0
     )
+    pooled_safety_blocked_pct: float | None
+    pooled_recovery_override_pct: float | None
+    if has_split_counts:
+        assert safety_blocked_count_total is not None and recovery_blocked_count_total is not None
+        pooled_safety_blocked_pct = (
+            100.0 * float(safety_blocked_count_total) / float(active_decision_count_total)
+            if active_decision_count_total > 0
+            else 0.0
+        )
+        pooled_recovery_override_pct = (
+            100.0 * float(recovery_blocked_count_total) / float(active_decision_count_total)
+            if active_decision_count_total > 0
+            else 0.0
+        )
+    else:
+        pooled_safety_blocked_pct = None
+        pooled_recovery_override_pct = None
     pooled_det_changed_pct = (
         100.0 * float(decision_changed_count_total) / float(active_decision_count_total)
         if active_decision_count_total > 0
@@ -425,14 +580,24 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
         "av_p95_abs_jerk_mps3": _stats(av_p95_abs_jerk),
         "av_speed_std_mps": _stats(av_speed_std),
         "shield_intervention_rate_pct": _stats(shield_interv_rate),
+        "safety_intervention_rate_pct": _stats(safety_interv_rate),
+        "recovery_override_rate_pct": _stats(recovery_override_rate),
         "nominal_action_blocked_rate_pct": _stats(nominal_blocked_rate),
         "deterministic_action_changed_rate_pct": _stats(det_changed_rate),
+        "safety_action_changed_rate_pct": _stats(safety_changed_rate),
+        "recovery_action_changed_rate_pct": _stats(recovery_changed_rate),
         "admissible_action_changed_rate_pct": _stats(admissible_changed_rate),
         "active_decision_count": active_decision_count_total,
         "nominal_blocked_count": nominal_blocked_count_total,
+        "safety_blocked_count": safety_blocked_count_total,
+        "recovery_blocked_count": recovery_blocked_count_total,
         "decision_changed_count": decision_changed_count_total,
+        "safety_changed_count": safety_changed_count_total,
+        "recovery_changed_count": recovery_changed_count_total,
         "admissible_changed_count": admissible_changed_count_total,
         "pooled_nominal_action_blocked_rate_pct": pooled_nom_blocked_pct,
+        "pooled_safety_intervention_rate_pct": pooled_safety_blocked_pct,
+        "pooled_recovery_override_rate_pct": pooled_recovery_override_pct,
         "pooled_deterministic_action_changed_rate_pct": pooled_det_changed_pct,
         "pooled_admissible_action_changed_rate_pct": pooled_adm_changed_pct,
         "pooled_admissible_among_changed_pct": pooled_adm_among_changed_pct,
@@ -720,18 +885,34 @@ def _eval_worker_run_chunk(
             record["shield_intervention_rate"] = float(
                 sh_stats.get("shield_intervention_rate", 0.0)
             )
+            record["safety_intervention_rate"] = float(
+                sh_stats.get("safety_intervention_rate", 0.0)
+            )
+            record["recovery_override_rate"] = float(
+                sh_stats.get("recovery_override_rate", 0.0)
+            )
             record["nominal_action_blocked_rate"] = float(
                 sh_stats.get("nominal_action_blocked_rate", record["shield_intervention_rate"])
             )
             record["deterministic_action_changed_rate"] = float(
                 sh_stats.get("deterministic_action_changed_rate", 0.0)
             )
+            record["safety_action_changed_rate"] = float(
+                sh_stats.get("safety_action_changed_rate", 0.0)
+            )
+            record["recovery_action_changed_rate"] = float(
+                sh_stats.get("recovery_action_changed_rate", 0.0)
+            )
             record["admissible_action_changed_rate"] = float(
                 sh_stats.get("admissible_action_changed_rate", 0.0)
             )
             record["active_decision_count"] = int(sh_stats.get("active_decision_count", 0))
             record["nominal_blocked_count"] = int(sh_stats.get("nominal_blocked_count", 0))
+            record["safety_blocked_count"] = int(sh_stats.get("safety_blocked_count", 0))
+            record["recovery_blocked_count"] = int(sh_stats.get("recovery_blocked_count", 0))
             record["decision_changed_count"] = int(sh_stats.get("decision_changed_count", 0))
+            record["safety_changed_count"] = int(sh_stats.get("safety_changed_count", 0))
+            record["recovery_changed_count"] = int(sh_stats.get("recovery_changed_count", 0))
             record["admissible_changed_count"] = int(sh_stats.get("admissible_changed_count", 0))
             record["visible_shield_rate"] = float(sh_stats.get("visible_shield_rate", 0.0))
             record["belief_shield_rate"] = float(sh_stats.get("belief_shield_rate", 0.0))
@@ -1118,18 +1299,30 @@ def evaluate_baseline(
             record["mean_av_return"] = mean_av_ret
             record["mean_inference_ms"] = mean_infer_ms
             record["shield_intervention_rate"] = float(sh_stats.get("shield_intervention_rate", 0.0))
+            record["safety_intervention_rate"] = float(sh_stats.get("safety_intervention_rate", 0.0))
+            record["recovery_override_rate"] = float(sh_stats.get("recovery_override_rate", 0.0))
             record["nominal_action_blocked_rate"] = float(
                 sh_stats.get("nominal_action_blocked_rate", record["shield_intervention_rate"])
             )
             record["deterministic_action_changed_rate"] = float(
                 sh_stats.get("deterministic_action_changed_rate", 0.0)
             )
+            record["safety_action_changed_rate"] = float(
+                sh_stats.get("safety_action_changed_rate", 0.0)
+            )
+            record["recovery_action_changed_rate"] = float(
+                sh_stats.get("recovery_action_changed_rate", 0.0)
+            )
             record["admissible_action_changed_rate"] = float(
                 sh_stats.get("admissible_action_changed_rate", 0.0)
             )
             record["active_decision_count"] = int(sh_stats.get("active_decision_count", 0))
             record["nominal_blocked_count"] = int(sh_stats.get("nominal_blocked_count", 0))
+            record["safety_blocked_count"] = int(sh_stats.get("safety_blocked_count", 0))
+            record["recovery_blocked_count"] = int(sh_stats.get("recovery_blocked_count", 0))
             record["decision_changed_count"] = int(sh_stats.get("decision_changed_count", 0))
+            record["safety_changed_count"] = int(sh_stats.get("safety_changed_count", 0))
+            record["recovery_changed_count"] = int(sh_stats.get("recovery_changed_count", 0))
             record["admissible_changed_count"] = int(sh_stats.get("admissible_changed_count", 0))
             record["visible_shield_rate"] = float(sh_stats.get("visible_shield_rate", 0.0))
             record["belief_shield_rate"] = float(sh_stats.get("belief_shield_rate", 0.0))
