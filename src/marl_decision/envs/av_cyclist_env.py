@@ -273,6 +273,9 @@ class AVCyclistParallelEnv(ParallelEnv):
         self._gridlock: bool = False
         self._occluded_idm_blind_substeps: int = 0
         self._prev_cmd_accel: dict[str, float] = {}
+        self._speed_cmd_failures: int = 0
+        self._speed_cmd_failure_reasons: dict[str, int] = {}
+        self._last_speed_cmd_error: str | None = None
         self._metrics_tracker = MetricsTracker(
             ttc_threshold=self.reward_config.ttc_threshold,
             cyclist_vclass=self.obs_config.cyclist_vclass,
@@ -1581,6 +1584,8 @@ class AVCyclistParallelEnv(ParallelEnv):
                     else min(raw_target_speed, max(0.0, v0 + a_eff * dt))
                 )
 
+            hard_cap: float | None = float(max_v) if self.smooth_red_light else None
+
             # Optional motorized-only low-level safety/RoW cap (strictly speed-lowering,
             # zero cyclist inspection, enabled on v2 presets only).
             if self.motorized_row_guard:
@@ -1594,20 +1599,22 @@ class AVCyclistParallelEnv(ParallelEnv):
                     occupied_motor_vehicles=occupied_motor_vehicles,
                 )
                 target_speed = min(target_speed, motor_cap)
+                hard_cap = motor_cap if hard_cap is None else min(hard_cap, motor_cap)
 
             # Enforce red/yellow-light stop guard regardless of whether policy respected mask
             if stop_for_red:
                 safe_stop_v = self._red_light_safe_speed(veh)
+                hard_cap = safe_stop_v if hard_cap is None else min(hard_cap, safe_stop_v)
                 if raw_act in braking_actions:
                     target_speed = min(target_speed, safe_stop_v)
                 elif self.smooth_red_light:
                     # Smooth kinematic glide to red stop line without unprovoked -3.5 slam
                     gentle_v = max(0.0, v0 + min(self.decel_delta, -1.2) * dt)
-                    target_speed = min(gentle_v, safe_stop_v)
+                    target_speed = min(target_speed, gentle_v, safe_stop_v)
                 else:
                     # Masked action (keep/accel/strong_accel/lane) overridden to safe stopping speed
                     braked_v = max(0.0, v0 + self.yield_decel * dt)
-                    target_speed = min(braked_v, safe_stop_v)
+                    target_speed = min(target_speed, braked_v, safe_stop_v)
             elif (
                 self.smooth_red_light
                 and self.enforce_red_light_stop
@@ -1616,7 +1623,9 @@ class AVCyclistParallelEnv(ParallelEnv):
                 and 0.0 <= float(veh.tls_dist) <= 45.0
             ):
                 # Continuous kinematic envelope while creeping up to the red stop line
-                target_speed = min(target_speed, self._red_light_safe_speed(veh))
+                safe_stop_v = self._red_light_safe_speed(veh)
+                target_speed = min(target_speed, safe_stop_v)
+                hard_cap = safe_stop_v if hard_cap is None else min(hard_cap, safe_stop_v)
 
             if self.max_jerk_mps3 > 0.0 and dt > 1e-6:
                 a_post = (float(target_speed) - v0) / dt
@@ -1644,16 +1653,27 @@ class AVCyclistParallelEnv(ParallelEnv):
                 max_post_da = (1.15 * self.max_jerk_mps3) * dt
                 if raw_act != yield_idx and a_post < prev_a_post - max_post_da and a_post > -3.4:
                     a_lim = max(-2.8, prev_a_post - max_post_da)
-                    target_speed = max(float(target_speed), max(0.0, v0 + a_lim * dt))
+                    smoothed_v = max(float(target_speed), max(0.0, v0 + a_lim * dt))
+                    cap_up = hard_cap if hard_cap is not None else max(max_v, float(target_speed))
+                    target_speed = min(cap_up, smoothed_v)
 
+            if hard_cap is not None:
+                target_speed = min(target_speed, hard_cap)
             final_speed = max(0.0, float(target_speed))
-            if dt > 1e-6:
-                self._prev_cmd_accel[agent] = (final_speed - v0) / dt
-
             try:
                 conn.vehicle.setSpeed(agent, final_speed)
-            except Exception:
+            except Exception as exc:
+                self._speed_cmd_failures += 1
+                msg = str(exc).strip()
+                reason = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+                self._speed_cmd_failure_reasons[reason] = (
+                    self._speed_cmd_failure_reasons.get(reason, 0) + 1
+                )
+                self._last_speed_cmd_error = reason
                 continue
+
+            if dt > 1e-6:
+                self._prev_cmd_accel[agent] = (final_speed - v0) / dt
 
     def _apply_occluded_idm_substep(
         self,
@@ -2041,6 +2061,9 @@ class AVCyclistParallelEnv(ParallelEnv):
         self._gridlock = False
         self._occluded_idm_blind_substeps = 0
         self._prev_cmd_accel = {}
+        self._speed_cmd_failures = 0
+        self._speed_cmd_failure_reasons = {}
+        self._last_speed_cmd_error = None
         self.reward_calculator.reset()
 
         route_file_arg: str | None = None
