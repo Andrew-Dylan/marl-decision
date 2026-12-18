@@ -96,6 +96,7 @@ class RewardBreakdown:
     goal: float = 0.0
     idle: float = 0.0
     cyclist_comfort: float = 0.0
+    smooth: float = 0.0
     min_ttc: float = 5.0
     total: float = 0.0
 
@@ -108,6 +109,7 @@ class RewardBreakdown:
             "goal": self.goal,
             "idle": self.idle,
             "cyclist_comfort": self.cyclist_comfort,
+            "smooth": self.smooth,
             "min_ttc": self.min_ttc,
             "total": self.total,
         }
@@ -152,7 +154,7 @@ class RewardCalculator:
     """Computes per-AV shaped RL step rewards across one or more 0.1s sub-steps.
 
     Formula:
-        ``reward_scale * (collision + ttc + efficiency + progress + goal + idle + cyclist_comfort)``
+        ``reward_scale * (collision + ttc + efficiency + progress + goal + idle + cyclist_comfort + smooth)``
     """
 
     def __init__(self, config: RewardConfig) -> None:
@@ -463,6 +465,7 @@ class RewardCalculator:
             goal=goal_term,
             idle=idle_term,
             cyclist_comfort=cyclist_comfort_term,
+            smooth=smooth_term,
             min_ttc=min_ttc,
             total=total,
         )
