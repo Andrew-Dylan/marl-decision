@@ -157,6 +157,9 @@ class AVCyclistParallelEnv(ParallelEnv):
         )
         self.strict_box_deadlock_break: bool = bool(act_cfg.get("strict_box_deadlock_break", False))
         self.smooth_red_light: bool = bool(act_cfg.get("smooth_red_light", False))
+        self.occ_stationary_ttc_speed_mps: float = max(
+            0.0, float(act_cfg.get("occ_stationary_ttc_speed_mps", 2.5))
+        )
 
         resolved_mode = (
             str(control_mode)
@@ -1313,13 +1316,46 @@ class AVCyclistParallelEnv(ParallelEnv):
                             and d_obb > 6.0
                         ):
                             continue
-                        in_occ_corridor = (abs(rel_lat) <= 2.2) or (
-                            abs(rel_lat) <= 3.6
-                            and (
-                                d_obb < 2.2
-                                or compute_obb_ttc(veh, other, margin=0.35, horizon=3.2) < 3.0
-                            )
-                        )
+                        # For slow foes in the outer occupancy corridor (2.2 < |rel_lat| <= 3.6 m),
+                        # constant-velocity TTC can miss a corner overhanging ego's swept path if
+                        # the foe stops abruptly; also test against a stationary foe hypothesis.
+                        in_occ_corridor = abs(rel_lat) <= 2.2
+                        if not in_occ_corridor and abs(rel_lat) <= 3.6:
+                            if d_obb < 2.2:
+                                in_occ_corridor = True
+                            else:
+                                ttc_occ = compute_obb_ttc(veh, other, margin=0.35, horizon=3.2)
+                                if (
+                                    self.occ_stationary_ttc_speed_mps > 0.0
+                                    and float(other.speed) < self.occ_stationary_ttc_speed_mps
+                                    and ttc_occ >= 3.0
+                                ):
+                                    ttc_occ = min(
+                                        ttc_occ,
+                                        _obb_ttc_raw(
+                                            veh.x,
+                                            veh.y,
+                                            veh.vx if veh.vx is not None else veh.speed * veh._ux,
+                                            veh.vy if veh.vy is not None else veh.speed * veh._uy,
+                                            veh._ux,
+                                            veh._uy,
+                                            veh._hl,
+                                            veh._hw,
+                                            veh._radius,
+                                            other.x,
+                                            other.y,
+                                            0.0,
+                                            0.0,
+                                            other._ux,
+                                            other._uy,
+                                            other._hl,
+                                            other._hw,
+                                            other._radius,
+                                            0.175,
+                                            3.2,
+                                        ),
+                                    )
+                                in_occ_corridor = ttc_occ < 3.0
                         if in_occ_corridor:
                             same_box_foe_yielded = (
                                 ego_box_jid is not None
