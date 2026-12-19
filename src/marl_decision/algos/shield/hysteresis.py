@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -63,9 +64,25 @@ def apply_longitudinal_hysteresis(
     act_2d: np.ndarray | None,
     bel_rows: list[list[float]] | None = None,
     has_front_belief_alert: Callable[[list[float]], bool] | None = None,
+    audit_hyst: list[dict[str, Any] | None] | None = None,
 ) -> None:
     """Escalate immediately on new danger; hold release for ``hysteresis_steps`` while moving."""
     if agent_ids is None or hysteresis_steps <= 0:
+        if audit_hyst is not None:
+            bsz_a = comb_mask.shape[0]
+            for i in range(bsz_a):
+                if act_2d is not None and not bool(act_2d[i]):
+                    continue
+                t = longitudinal_tier(comb_mask[i], num_actions)
+                audit_hyst[i] = {
+                    "pre_tier": t,
+                    "post_tier": t,
+                    "prev_tier": 0,
+                    "hold_rem_before": 0,
+                    "hold_rem_after": 0,
+                    "held_reason": None,
+                    "actions_blocked": (),
+                }
         return
 
     bsz = comb_mask.shape[0]
@@ -79,6 +96,8 @@ def apply_longitudinal_hysteresis(
         ego_in_junc = float(obs_2d[i, 5]) > 0.5
         new_tier = longitudinal_tier(comb_mask[i], num_actions)
         prev_tier, hold_rem = hyst_state.get(aid, (0, 0))
+        before_row = comb_mask[i].copy() if audit_hyst is not None else None
+        held_reason: str | None = None
         if new_tier >= prev_tier:
             if new_tier > 0:
                 hyst_state[aid] = (new_tier, hysteresis_steps)
@@ -90,6 +109,7 @@ def apply_longitudinal_hysteresis(
             if prev_tier >= 4 and new_tier == 0 and ego_spd > 0.05:
                 enforce_longitudinal_tier(comb_mask[i], 2, num_actions)
                 hyst_state[aid] = (2, 0)
+                held_reason = "roll_release_step2"
             else:
                 hyst_state[aid] = (new_tier, hysteresis_steps if new_tier > 0 else 0)
         elif hold_rem <= 0:
@@ -105,12 +125,28 @@ def apply_longitudinal_hysteresis(
             if front_bel_alert:
                 enforce_longitudinal_tier(comb_mask[i], 2, num_actions)
                 hyst_state[aid] = (2, 0)
+                held_reason = "front_belief_alert"
             else:
                 hyst_state[aid] = (new_tier, hysteresis_steps if new_tier > 0 else 0)
         else:
             held_tier = min(prev_tier, 2) if new_tier == 0 else min(prev_tier, max(new_tier, 2))
             if held_tier > new_tier:
                 enforce_longitudinal_tier(comb_mask[i], held_tier, num_actions)
+                held_reason = "hysteresis_hold"
             hyst_state[aid] = (held_tier, hold_rem - 1)
         if 0 <= ACT_YIELD_STOP < num_actions:
             comb_mask[i, ACT_YIELD_STOP] = True
+        if audit_hyst is not None and before_row is not None:
+            post_tier = longitudinal_tier(comb_mask[i], num_actions)
+            blocked_by_hyst = tuple(
+                int(a) for a in range(num_actions) if bool(before_row[a]) and not bool(comb_mask[i, a])
+            )
+            audit_hyst[i] = {
+                "pre_tier": int(new_tier),
+                "post_tier": int(post_tier),
+                "prev_tier": int(prev_tier),
+                "hold_rem_before": int(hold_rem),
+                "hold_rem_after": int(hyst_state[aid][1]),
+                "held_reason": held_reason,
+                "actions_blocked": blocked_by_hyst,
+            }

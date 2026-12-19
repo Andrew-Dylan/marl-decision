@@ -1,0 +1,17 @@
+# Opt-in M2 diagnostic configuration. Same actor layout as Smooth9.
+inherits: south_9a.yaml
+
+action:
+  occ_stationary_ttc_speed_mps: 2.5
+  m2:
+    mode: shadow  # "off", shadow or enforce. All three use the same bounded actuator.
+    max_accel_mps2: 2.5
+    max_decel_mps2: 4.5
+    preview_s: 5.0
+    reaction_s: 0.1
+    timing_error_s: 0.3
+    clearance_s: 0.5
+    cyclist_start_accel_mps2: 2.0
+    cyclist_brake_mps2: 3.5  # maximum nominal bike decel across South vTypes
+    following_gap_m: 1.0
+    lane_gap_m: 2.0

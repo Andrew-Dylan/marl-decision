@@ -188,6 +188,7 @@ def _vec_worker_main(
             "obs_version": str(env.obs_version),
             "obs_layout": env.obs_builder.obs_layout,
             "shield_obs_dim": shield_obs_dim,
+            "m2_mode": env.m2_mode,
             "shield_ego_dim": int(env.shield_ego_dim),
             "shield_max_cyclists": int(env.shield_max_cyclists),
             "actor_and_shield_share_obs": share_obs,
@@ -220,7 +221,8 @@ def _vec_worker_main(
                     shield_obs_dim=shield_obs_dim,
                     share_obs=share_obs,
                 )
-                remote.send(("ok", (*packed, r_sh_obs)))
+                candidates = [infos_d.get(a, {}).get("m2") for a in agent_ids] if env.m2 else []
+                remote.send(("ok", (*packed, r_sh_obs, candidates)))
             elif cmd == "step":
                 action_vec, next_reset_seed = payload
                 step_agents = list(env.agents)
@@ -331,6 +333,8 @@ def _vec_worker_main(
                             cur_active if ep_done else None,
                             cur_belief,
                             cur_shield_obs,
+                            [(r_infos_d if ep_done else next_infos_d).get(a, {}).get("m2")
+                             for a in agent_ids] if env.m2 else [],
                         ),
                     )
                 )
@@ -443,6 +447,8 @@ class SubprocAVCyclistVecEnv:
             meta0.get("actor_and_shield_share_obs", True)
         )
         self.last_shield_obs: np.ndarray | None = None
+        self.m2_mode = meta0.get("m2_mode")
+        self.last_m2 = []
 
     def _recv_checked(self, remote: Connection) -> Any:
         try:
@@ -474,6 +480,7 @@ class SubprocAVCyclistVecEnv:
             self.last_shield_obs = obs
         else:
             self.last_shield_obs = np.stack([res[5] for res in results], axis=0)
+        self.last_m2 = [row for res in results for row in res[6]]
         return obs, g_states, env_masks, actives, belief_targets
 
     def step_async(
@@ -514,6 +521,7 @@ class SubprocAVCyclistVecEnv:
         else:
             cur_shield_obs = np.stack([res[15] for res in results], axis=0)
         self.last_shield_obs = cur_shield_obs
+        self.last_m2 = [row for res in results for row in res[16]]
         return {
             "next_obs": next_obs,
             "next_global_states": next_gs,

@@ -177,6 +177,7 @@ class ActorCriticPolicy(nn.Module):
         self.state_dim = int(state_dim)
         self.num_actions = int(num_actions)
         self.config = algo_cfg
+        self.m2_mode: str | None = None
         self.ego_dim = int(ego_dim)
         self.max_cyclists = int(max_cyclists)
         self.max_vehicles = int(max_vehicles)
@@ -316,6 +317,7 @@ class ActorCriticPolicy(nn.Module):
         return apply_action_mask_and_projection(
             raw_logits,
             use_action_mask=bool(self.config.use_action_mask),
+            m2_mode=self.m2_mode,
             use_ordered_projection=bool(self.config.use_shield and self.config.shield_ordered_projection),
             env_mask=env_mask,
             shield_mask=shield_mask,
@@ -397,6 +399,7 @@ class ActorCriticPolicy(nn.Module):
         logits, _, _, env_masked_logits = apply_action_mask_and_projection(
             raw_logits,
             use_action_mask=bool(self.config.use_action_mask),
+            m2_mode=self.m2_mode,
             use_ordered_projection=bool(self.config.use_shield and self.config.shield_ordered_projection),
             env_mask=env_mask_seq,
             eff_mask=eff_mask_seq,

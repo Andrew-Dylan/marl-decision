@@ -298,6 +298,7 @@ class CheckpointPolicy:
         layout = env.obs_builder.obs_layout
         self.obs_layout.check_compatible(layout, allow_slot_order_change=allow_slot_order_change)
         self._runtime_layout = layout
+        self.shield.m2.configure(getattr(env, "m2_mode", None), self.policy, self.shield.enabled)
         self.shield.max_speed = float(getattr(env, "max_speed", self.shield.max_speed))
         self.shield.perception_range = float(env.obs_config.perception_range)
         self.shield.ttc_horizon = float(env.obs_config.ttc_horizon)
@@ -308,6 +309,7 @@ class CheckpointPolicy:
             torch.manual_seed(int(seed))
         self._rnn_states.clear()
         self.shield.reset_hysteresis()
+        self.shield.m2.reset_stats()
         self._ep_active_decisions = 0
         self._ep_shield_interventions = 0
         self._ep_safety_blocked = 0
@@ -370,6 +372,7 @@ class CheckpointPolicy:
         *,
         agent_id: str = "default",
         shield_obs: np.ndarray | None = None,
+        m2: tuple | None = None,
         active: bool = True,
         return_xai: bool = False,
         action_names: Sequence[str] | None = None,
@@ -417,6 +420,7 @@ class CheckpointPolicy:
             env_mask_np,
             belief_probs=belief_probs_np,
             agent_ids=(agent_id,),
+            candidates=[m2],
         )
         shield_mask_np = mask_info["shield_mask"]
         vis_mask_np = mask_info["visible_shield_mask"]
@@ -444,6 +448,7 @@ class CheckpointPolicy:
         else:
             action = det_shielded_act
 
+        self.shield.m2.record(env_masked_logits_t, [action], stochastic=self.stochastic)
         raw_act = int(raw_argmax_t[0].item())
         intervened = bool(self.shield.enabled and (not bool(shield_mask_np[raw_act])))
         safety_blocked = bool(self.shield.enabled and (not bool(safety_mask_np[raw_act])))
@@ -531,6 +536,9 @@ class CheckpointPolicy:
             "raw_policy_probs": torch.softmax(env_masked_logits_t[0], dim=-1).cpu().numpy().tolist(),
             "shielded_policy_probs": torch.softmax(masked_logits_t[0], dim=-1).cpu().numpy().tolist(),
         }
+        if self.shield.m2.mode:
+            xai["m2_mode"] = self.shield.m2.mode
+            xai["m2_trace"] = next(self.shield.m2.trace(), None)
         return action, xai
 
     @torch.no_grad()
@@ -541,6 +549,7 @@ class CheckpointPolicy:
         *,
         agent_id: str = "default",
         shield_obs: np.ndarray | None = None,
+        m2: tuple | None = None,
         active: bool = True,
     ) -> int:
         action, _ = self._step_internal(
@@ -548,6 +557,7 @@ class CheckpointPolicy:
             action_mask,
             agent_id=agent_id,
             shield_obs=shield_obs,
+            m2=m2,
             active=active,
             return_xai=False,
         )
@@ -561,6 +571,7 @@ class CheckpointPolicy:
         *,
         agent_id: str = "default",
         shield_obs: np.ndarray | None = None,
+        m2: tuple | None = None,
         active: bool = True,
         action_names: Sequence[str] | None = None,
     ) -> dict[str, Any]:
@@ -570,6 +581,7 @@ class CheckpointPolicy:
             action_mask,
             agent_id=agent_id,
             shield_obs=shield_obs,
+            m2=m2,
             active=active,
             return_xai=True,
             action_names=action_names,
@@ -621,6 +633,7 @@ class CheckpointPolicy:
 
         k = len(active_aids)
         if k == 0:
+            self.shield.m2.last = []
             return actions
 
         obs_batch_np = np.stack(active_obs_list, axis=0)
@@ -641,6 +654,7 @@ class CheckpointPolicy:
             env_mask_batch_np,
             belief_probs=belief_probs_np,
             agent_ids=active_aids,
+            candidates=[(infos or {}).get(a, {}).get("m2") for a in active_aids] if self.shield.m2.mode else None,
         )
         shield_mask_np = mask_info["shield_mask"]
         vis_mask_np = mask_info["visible_shield_mask"]
@@ -653,7 +667,7 @@ class CheckpointPolicy:
             if self.shield.enabled
             else None
         )
-        masked_logits_t, raw_argmax_t, _, _ = self.policy.logits_from_features(
+        masked_logits_t, raw_argmax_t, _, env_logits_t = self.policy.logits_from_features(
             feat_t,
             b_logits_t,
             env_mask=env_mask_t,
@@ -669,6 +683,7 @@ class CheckpointPolicy:
             acts_arr = Categorical(logits=masked_logits_t).sample().cpu().numpy()
         else:
             acts_arr = det_acts_arr
+        self.shield.m2.record(env_logits_t, acts_arr, stochastic=self.stochastic)
         raw_acts_arr = raw_argmax_t.cpu().numpy()
 
         self._ep_active_decisions += k
@@ -991,6 +1006,7 @@ class MAPPOTrainer:
         self._rollout_ep_coll_costs = []
 
         self.obs_layout.check_compatible(vec_env.obs_layout)
+        self.shield.m2.configure(getattr(vec_env, "m2_mode", None), self.policy, self.shield.enabled)
         self.shield.max_speed = float(getattr(vec_env, "max_speed", self.shield.max_speed))
         self.shield.perception_range = float(
             getattr(vec_env, "perception_range", self.shield.perception_range)
@@ -1050,11 +1066,12 @@ class MAPPOTrainer:
                     belief_probs=belief_probs_flat if b_logits_t is not None else None,
                     active_mask=was_active_flat,
                     agent_ids=flat_agent_ids,
+                    candidates=getattr(vec_env, "last_m2", None),
                 )
                 shield_mask_t = torch.as_tensor(
                     shield_mask_flat, dtype=torch.bool, device=self.device
                 )
-                logits_t, raw_argmax_t, eff_mask_t, _ = self.policy.logits_from_features(
+                logits_t, raw_argmax_t, eff_mask_t, env_logits_t = self.policy.logits_from_features(
                     feat_t,
                     b_logits_t,
                     env_mask=env_mask_t,
@@ -1062,6 +1079,7 @@ class MAPPOTrainer:
                 )
                 dist = Categorical(logits=logits_t)
                 acts_t = dist.sample()
+                self.shield.m2.record(env_logits_t, acts_t, stochastic=True)
                 logp_t = dist.log_prob(acts_t)
                 critic_gs = gs_t if self.config.centralized_critic else None
                 val_t = self.policy.forward_value(obs_t, critic_gs)
@@ -1325,6 +1343,7 @@ class MAPPOTrainer:
         self.shield.ttc_horizon = float(env.obs_config.ttc_horizon)
 
         self.obs_layout.check_compatible(env.obs_builder.obs_layout)
+        self.shield.m2.configure(getattr(env, "m2_mode", None), self.policy, self.shield.enabled)
         if self._cur_obs is None or not env.agents:
             self._start_episode(env)
 
@@ -1390,9 +1409,10 @@ class MAPPOTrainer:
                     belief_probs=belief_probs_np if b_logits_t is not None else None,
                     active_mask=was_active_arr,
                     agent_ids=self.agent_ids,
+                    candidates=[self._cur_infos.get(a, {}).get("m2") for a in self.agent_ids] if self.shield.m2.mode else None,
                 )
                 shield_mask_t = torch.as_tensor(shield_mask_arr, dtype=torch.bool, device=self.device)
-                logits_t, raw_argmax_t, eff_mask_t, _ = self.policy.logits_from_features(
+                logits_t, raw_argmax_t, eff_mask_t, env_logits_t = self.policy.logits_from_features(
                     feat_t,
                     b_logits_t,
                     env_mask=env_mask_t,
@@ -1400,6 +1420,7 @@ class MAPPOTrainer:
                 )
                 dist = Categorical(logits=logits_t)
                 acts_t = dist.sample()
+                self.shield.m2.record(env_logits_t, acts_t, stochastic=True)
                 logp_t = dist.log_prob(acts_t)
                 critic_gs = g_state_t if self.config.centralized_critic else None
                 val_t = self.policy.forward_value(obs_t, critic_gs)

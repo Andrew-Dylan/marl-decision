@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import copy
+from dataclasses import asdict
 import json
 import math
 import multiprocessing as mp
@@ -893,6 +894,11 @@ def _eval_worker_run_chunk(
                 else {}
             )
             record: dict[str, Any] = dict(ep_metrics)
+            if getattr(env, "m2", None) and hasattr(policy, "shield"):
+                record["m2"] = dict(config=asdict(env.m2), actuator=dict(env.m2_stats),
+                                    occ_stationary_ttc_speed_mps=env.occ_stationary_ttc_speed_mps,
+                                    projection=dict(policy.shield.m2.counts),
+                                    raw_preview_status=dict(policy.shield.m2.statuses))
             record["episode"] = ep_idx + 1
             record["seed"] = ep_seed
             record["rl_steps"] = rl_steps
@@ -1252,6 +1258,7 @@ def evaluate_baseline(
                                 a_obs,
                                 a_info.get("action_mask"),
                                 shield_obs=a_info.get("shield_obs"),
+                                m2=a_info.get("m2"),
                                 agent_id=aid,
                                 active=a_active,
                                 action_names=env.action_names,
@@ -1264,6 +1271,7 @@ def evaluate_baseline(
                                 a_obs,
                                 a_info.get("action_mask"),
                                 shield_obs=a_info.get("shield_obs"),
+                                m2=a_info.get("m2"),
                                 agent_id=aid,
                                 active=a_active,
                             )
@@ -1314,6 +1322,11 @@ def evaluate_baseline(
                 else {}
             )
             record: dict[str, Any] = dict(ep_metrics)
+            if getattr(env, "m2", None) and hasattr(policy, "shield"):
+                record["m2"] = dict(config=asdict(env.m2), actuator=dict(env.m2_stats),
+                                    occ_stationary_ttc_speed_mps=env.occ_stationary_ttc_speed_mps,
+                                    projection=dict(policy.shield.m2.counts),
+                                    raw_preview_status=dict(policy.shield.m2.statuses))
             record["episode"] = ep_idx + 1
             record["seed"] = ep_seed
             record["rl_steps"] = rl_steps

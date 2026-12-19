@@ -186,6 +186,7 @@ class _CyclistEval:
     interval_valid: bool
     has_priority: bool
     priority_valid: bool
+    max_dist_exit_m: float = 0.0
 
 
 def _is_dedicated_bike_conflict(
@@ -1046,6 +1047,7 @@ def _evaluate_cyclist_row(
         interval_valid=interval_valid,
         has_priority=has_priority,
         priority_valid=priority_valid,
+        max_dist_exit_m=max_d_exit + cyc_len if interval_valid else 0.0,
     )
 
 

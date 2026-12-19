@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 
 from marl_decision.algos.config import AlgoConfig
+from marl_decision.algos.shield.m2 import M2Runtime
 from marl_decision.algos.shield.belief_gate import BeliefConformalGate
 from marl_decision.algos.shield.cyclist_risk import evaluate_visible_cyclist_risk
 from marl_decision.algos.shield.hysteresis import (
@@ -100,6 +101,7 @@ class PreSamplingShield:
         self.static_calib = bool(cfg.shield_static_calib)
         self.motor_vehicle_gating = bool(cfg.shield_motor_vehicle_gating)
         self.hysteresis_steps = max(0, int(cfg.shield_hysteresis_steps))
+        self.m2 = M2Runtime()
         self._hyst_state: dict[str, tuple[int, int]] = {}
         self.last_obs: np.ndarray | None = None
         self.last_safety_mask: np.ndarray | None = None
@@ -172,9 +174,11 @@ class PreSamplingShield:
         """Clear per-agent longitudinal mask hysteresis state at episode boundaries."""
         if agent_ids is None:
             self._hyst_state.clear()
+            self.m2.shadow_hold.clear()
         else:
             for aid in agent_ids:
                 self._hyst_state.pop(str(aid), None)
+                self.m2.shadow_hold.pop(str(aid), None)
 
     def _longitudinal_tier(self, mask_row: np.ndarray) -> int:
         return longitudinal_tier(mask_row, self.num_actions)
@@ -187,9 +191,26 @@ class PreSamplingShield:
         obs: np.ndarray,
         env_mask: np.ndarray,
         *,
+        candidates=None,
         belief_probs: np.ndarray | None = None,
         active_mask: np.ndarray | None = None,
         agent_ids: Sequence[str] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self.m2.mode is not None:
+            return self.m2.resolve(self, obs, env_mask, candidates, belief_probs=belief_probs,
+                                   active_mask=active_mask, agent_ids=agent_ids)
+        return self._legacy_masks(obs, env_mask, belief_probs=belief_probs,
+                                  active_mask=active_mask, agent_ids=agent_ids)
+
+    def _legacy_masks(
+        self,
+        obs: np.ndarray,
+        env_mask: np.ndarray,
+        *,
+        belief_probs: np.ndarray | None = None,
+        active_mask: np.ndarray | None = None,
+        agent_ids: Sequence[str] | None = None,
+        _audit_out: list[dict[str, Any] | None] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return ``(shield_mask, visible_shield_mask, belief_shield_mask)`` boolean arrays."""
         env_b = np.asarray(env_mask, dtype=bool)
@@ -222,6 +243,9 @@ class PreSamplingShield:
         vis_mask = np.ones((bsz, self.num_actions), dtype=bool)
         bel_mask = np.ones((bsz, self.num_actions), dtype=bool)
         midblock_stall_flags = [False] * bsz
+        row_events_by_idx: list[list[dict[str, Any]] | None] = (
+            [None] * bsz if _audit_out is not None else []
+        )
 
         cyc_start = self.ego_dim
         veh_start = self.ego_dim + self.max_cyclists * self.slot_dim
@@ -246,6 +270,7 @@ class PreSamplingShield:
                 continue
 
             flags = RiskFlags()
+            audit_events: list[dict[str, Any]] | None = [] if _audit_out is not None else None
 
             # Layer 1a: Visible cyclists
             evaluate_visible_cyclist_risk(
@@ -261,6 +286,7 @@ class PreSamplingShield:
                 perception_range=self.perception_range,
                 num_actions=self.num_actions,
                 early_smooth_yield=self.early_smooth_yield,
+                audit_events=audit_events,
             )
 
             # Layer 1b: Visible motorized vehicles + junction-entry speed cap
@@ -279,6 +305,7 @@ class PreSamplingShield:
                 min_headway_m=self.min_headway_m,
                 motor_vehicle_gating=self.motor_vehicle_gating,
                 early_smooth_yield=self.early_smooth_yield,
+                audit_events=audit_events,
             )
 
             # Layer 2 (isolated legacy): Occlusion belief gate (skipped when belief_probs is None)
@@ -291,6 +318,22 @@ class PreSamplingShield:
                     acts,
                     has_occluder_35m=flags.has_occluder_35m,
                 )
+                if audit_events is not None:
+                    bel_blk = tuple(
+                        int(a) for a in range(self.num_actions)
+                        if a != self.ACT_YIELD_STOP and not bool(bel_mask[i, a])
+                    )
+                    if bel_blk:
+                        audit_events.append({
+                            "rule": "belief_gate",
+                            "actions": bel_blk,
+                            "newly_blocked": bel_blk,
+                            "obj_type": "belief",
+                            "slot": "belief_gate",
+                            "slot_idx": -1,
+                            "ttc_s": None,
+                            "dist_m": ctx.dist_junc,
+                        })
 
             # Invariant: emergency yield_stop always permitted in vis_mask / bel_mask
             if 0 <= self.ACT_YIELD_STOP < self.num_actions:
@@ -299,8 +342,13 @@ class PreSamplingShield:
 
             if is_midblock_stall_candidate(ctx, flags):
                 midblock_stall_flags[i] = True
+            if _audit_out is not None:
+                row_events_by_idx[i] = audit_events
 
         comb_mask = vis_mask & bel_mask
+        hyst_records: list[dict[str, Any] | None] | None = (
+            [None] * bsz if _audit_out is not None else None
+        )
 
         # Longitudinal hysteresis anti-chatter
         apply_longitudinal_hysteresis(
@@ -316,6 +364,7 @@ class PreSamplingShield:
             has_front_belief_alert=(
                 self._belief_gate.has_front_alert if bel_rows is not None else None
             ),
+            audit_hyst=hyst_records,
         )
 
         # Layer 3: Anti-mid-block-parking recovery guard (kept separate from safety_mask)
@@ -328,6 +377,51 @@ class PreSamplingShield:
         )
         recovery_mask = ~recovery_blocked_mask
         comb_mask = safety_mask & recovery_mask
+
+        if _audit_out is not None and hyst_records is not None:
+            _audit_out.clear()
+            for i in range(bsz):
+                ev = row_events_by_idx[i]
+                h_rec = hyst_records[i]
+                if ev is None and h_rec is None:
+                    _audit_out.append(None)
+                    continue
+                events_i = list(ev) if ev is not None else []
+                if h_rec is not None and h_rec["actions_blocked"]:
+                    events_i.append({
+                        "rule": f"hysteresis.{h_rec['held_reason'] or 'hold'}",
+                        "actions": h_rec["actions_blocked"],
+                        "newly_blocked": h_rec["actions_blocked"],
+                        "obj_type": "hysteresis",
+                        "slot": "hysteresis_state",
+                        "slot_idx": -1,
+                        "ttc_s": None,
+                        "dist_m": None,
+                        "pre_tier": h_rec["pre_tier"],
+                        "post_tier": h_rec["post_tier"],
+                        "prev_tier": h_rec["prev_tier"],
+                        "hold_rem_before": h_rec["hold_rem_before"],
+                        "hold_rem_after": h_rec["hold_rem_after"],
+                    })
+                rec_blk_i = tuple(
+                    int(a) for a in range(self.num_actions) if bool(recovery_blocked_mask[i, a])
+                )
+                if rec_blk_i:
+                    events_i.append({
+                        "rule": "recovery.midblock_stall",
+                        "actions": rec_blk_i,
+                        "newly_blocked": rec_blk_i,
+                        "obj_type": "recovery",
+                        "slot": "midblock_stall_recovery",
+                        "slot_idx": -1,
+                        "ttc_s": None,
+                        "dist_m": None,
+                    })
+                _audit_out.append({
+                    "events": events_i,
+                    "hyst": h_rec,
+                    "recovery_blocked_actions": rec_blk_i,
+                })
 
         if is_1d:
             self.last_safety_mask = safety_mask[0]
@@ -344,6 +438,7 @@ class PreSamplingShield:
         obs: np.ndarray,
         env_mask: np.ndarray,
         *,
+        candidates=None,
         belief_probs: np.ndarray | None = None,
         active_mask: np.ndarray | None = None,
         agent_ids: Sequence[str] | None = None,
@@ -355,6 +450,7 @@ class PreSamplingShield:
             belief_probs=belief_probs,
             active_mask=active_mask,
             agent_ids=agent_ids,
+            candidates=candidates,
         )
         assert self.last_safety_mask is not None
         assert self.last_recovery_mask is not None
@@ -373,6 +469,7 @@ class PreSamplingShield:
         obs: np.ndarray,
         env_mask: np.ndarray,
         *,
+        candidates=None,
         belief_probs: np.ndarray | None = None,
         active_mask: np.ndarray | None = None,
         agent_ids: Sequence[str] | None = None,
@@ -384,6 +481,7 @@ class PreSamplingShield:
             belief_probs=belief_probs,
             active_mask=active_mask,
             agent_ids=agent_ids,
+            candidates=candidates,
         )
         return comb_mask
 

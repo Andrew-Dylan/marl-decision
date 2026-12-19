@@ -82,11 +82,37 @@ def ordered_shield_project_logits(
     return torch.log(p_norm.clamp_min(1e-12)).masked_fill(~safe, -1e9)
 
 
+def complete_project_logits(env_logits: torch.Tensor, feasible: torch.Tensor) -> torch.Tensor:
+    """Total transfer for M2. Callers must explicitly resolve empty intersections.
+
+    Keep each admissible source. For a blocked source prefer weaker longitudinal
+    commands, then the closest stronger one, then an allowed lateral action.
+    """
+    n = env_logits.shape[-1]
+    if n not in (7, 9) or env_logits.shape != feasible.shape:
+        raise ValueError("M2 requires matching 7- or 9-action tensors")
+    if not feasible.any(dim=-1).all():
+        raise ValueError("Empty M2 support requires explicit emergency resolution")
+    chain = [2, 1, 7, 0, 8, 3, 4] if n == 9 else [2, 1, 0, 3, 4]
+    priorities = []
+    for src in range(n):
+        pos = chain.index(src if src in chain else 0)
+        order = chain[pos:] + chain[:pos][::-1] + [5, 6]
+        priorities.append([src] + [a for a in order if a != src])
+    order_t = torch.tensor(priorities, device=env_logits.device)
+    first = feasible[..., order_t].long().argmax(-1, keepdim=True)
+    dest = order_t.expand(*first.shape[:-1], n).gather(-1, first).squeeze(-1)
+    probs = env_logits.softmax(dim=-1)
+    projected = torch.zeros_like(probs).scatter_add(-1, dest, probs)
+    return projected.clamp_min(torch.finfo(probs.dtype).tiny).log().masked_fill(~feasible, -1e9)
+
+
 def apply_action_mask_and_projection(
     raw_logits: torch.Tensor,
     *,
     use_action_mask: bool,
     use_ordered_projection: bool,
+    m2_mode: str | None = None,
     env_mask: torch.Tensor | None = None,
     shield_mask: torch.Tensor | None = None,
     eff_mask: torch.Tensor | None = None,
@@ -96,6 +122,21 @@ def apply_action_mask_and_projection(
     Returns ``(masked_logits, raw_argmax, eff_mask, env_masked_logits)``.
     Either ``shield_mask`` (combined with ``env_mask``) or pre-combined ``eff_mask`` may be passed.
     """
+    if m2_mode is not None:
+        # Never pass M2 through the legacy fallback which may silently add yield_stop.
+        if not use_action_mask or env_mask is None or not env_mask.any(-1).all():
+            raise ValueError("M2 needs nonempty environment masks")
+        env = env_mask.bool()
+        nominal = raw_logits.masked_fill(~env, -1e9)
+        greedy = nominal.argmax(-1)
+        if m2_mode in ("off", "shadow"):
+            return nominal, greedy, env, nominal
+        support = eff_mask if eff_mask is not None else shield_mask
+        if m2_mode != "enforce" or support is None:
+            raise ValueError("M2 enforce needs explicit live or saved support")
+        feasible = env & support.bool()
+        return complete_project_logits(nominal, feasible), greedy, feasible, nominal
+
     if env_mask is not None and use_action_mask:
         env_feasible = ensure_feasible_mask_torch(env_mask)
         env_masked_logits = raw_logits.masked_fill(~env_feasible, -1e9)

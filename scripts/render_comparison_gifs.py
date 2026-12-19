@@ -203,6 +203,7 @@ def _collect_episode_frames(
                     a_obs,
                     info.get("action_mask"),
                     shield_obs=info.get("shield_obs"),
+                    m2=info.get("m2"),
                     agent_id=aid,
                     active=active,
                     action_names=env.action_names,
