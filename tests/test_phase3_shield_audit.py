@@ -717,5 +717,26 @@ class TestPhase3ShieldAudit(unittest.TestCase):
         json.dumps(attr_inf, allow_nan=False)
 
 
+    def test_complete_project_lateral_block_preserves_longitudinal_ranking(self):
+        # Exact 2001 av_2 step=108 distribution: blocking lane_left(5)/lane_right(6)
+        # must NOT dump mass onto keep(0) and flip greedy strong_accel(2) -> keep(0).
+        from marl_decision.algos.shield.projection import complete_project_logits
+
+        p = torch.tensor([[0.080, 0.093, 0.324, 0.050, 0.0, 0.266, 0.0, 0.071, 0.115]])
+        logits = p.clamp_min(1e-12).log()
+        feas = torch.tensor([[True, True, True, True, True, False, False, True, True]])
+        q = complete_project_logits(logits, feas).softmax(-1)
+        self.assertEqual(int(q.argmax()), 2)
+        self.assertAlmostEqual(float(q.sum()), 1.0, places=6)
+        self.assertTrue((q[0, [5, 6]] == 0).all())
+        self.assertTrue((q[feas] + 1e-6 >= p[feas]).all())
+        # Proportional ratio strong_accel / keep must stay preserved.
+        self.assertAlmostEqual(float(q[0, 2] / q[0, 0]), float(p[0, 2] / p[0, 0]), places=5)
+        # All mass on blocked lane_left with only lane_right feasible stays inside support.
+        feas_lr = torch.tensor([[False, False, False, False, False, False, True, False, False]])
+        q_lr = complete_project_logits(torch.tensor([[-1e9] * 5 + [0.0] + [-1e9] * 3]), feas_lr).softmax(-1)
+        self.assertAlmostEqual(float(q_lr[0, 6]), 1.0, places=6)
+
+
 if __name__ == "__main__":
     unittest.main()

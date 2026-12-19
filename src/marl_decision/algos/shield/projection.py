@@ -85,8 +85,12 @@ def ordered_shield_project_logits(
 def complete_project_logits(env_logits: torch.Tensor, feasible: torch.Tensor) -> torch.Tensor:
     """Total transfer for M2. Callers must explicitly resolve empty intersections.
 
-    Keep each admissible source. For a blocked source prefer weaker longitudinal
-    commands, then the closest stronger one, then an allowed lateral action.
+    Keep each admissible source. Blocked longitudinal sources cascade to weaker
+    longitudinal commands, then the closest stronger one, then an allowed lateral
+    action. Blocked lateral sources (5/6) redistribute proportionally across
+    admissible longitudinal actions (falling back to the chain at keep(0) when
+    no longitudinal mass remains) so blocking lane_left/lane_right never dumps
+    mass onto keep(0) and flips the greedy longitudinal ranking.
     """
     n = env_logits.shape[-1]
     if n not in (7, 9) or env_logits.shape != feasible.shape:
@@ -94,6 +98,10 @@ def complete_project_logits(env_logits: torch.Tensor, feasible: torch.Tensor) ->
     if not feasible.any(dim=-1).all():
         raise ValueError("Empty M2 support requires explicit emergency resolution")
     chain = [2, 1, 7, 0, 8, 3, 4] if n == 9 else [2, 1, 0, 3, 4]
+    probs = env_logits.softmax(dim=-1)
+    lat_mask = torch.zeros(n, dtype=torch.bool, device=env_logits.device)
+    lat_mask[5:7] = True
+
     priorities = []
     for src in range(n):
         pos = chain.index(src if src in chain else 0)
@@ -102,8 +110,28 @@ def complete_project_logits(env_logits: torch.Tensor, feasible: torch.Tensor) ->
     order_t = torch.tensor(priorities, device=env_logits.device)
     first = feasible[..., order_t].long().argmax(-1, keepdim=True)
     dest = order_t.expand(*first.shape[:-1], n).gather(-1, first).squeeze(-1)
-    probs = env_logits.softmax(dim=-1)
-    projected = torch.zeros_like(probs).scatter_add(-1, dest, probs)
+
+    # Zero out blocked lateral sources before ordered scatter so they never dump onto keep(0).
+    blocked_lat = lat_mask & ~feasible
+    lat_blk_mass = (probs * blocked_lat.to(probs.dtype)).sum(dim=-1, keepdim=True)
+    src_probs = probs.masked_fill(blocked_lat, 0.0)
+    projected = torch.zeros_like(probs).scatter_add(-1, dest, src_probs)
+
+    # Proportionally redistribute blocked lateral mass over admissible longitudinal actions.
+    long_feas = feasible & ~lat_mask
+    long_mass = (projected * long_feas.to(probs.dtype)).sum(dim=-1, keepdim=True)
+    has_long_mass = long_mass > 1e-12
+    long_share = torch.where(
+        has_long_mass,
+        (projected * long_feas.to(probs.dtype)) / long_mass.clamp_min(1e-12),
+        torch.zeros_like(projected),
+    )
+    # Fallback if no admissible longitudinal mass exists: distribute over feasible actions.
+    feas_f = feasible.to(probs.dtype)
+    fallback_vec = feas_f / feas_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+    has_lat_blk = lat_blk_mass > 0
+    redistrib = torch.where(has_long_mass, long_share, fallback_vec)
+    projected = torch.where(has_lat_blk, projected + lat_blk_mass * redistrib, projected)
     return projected.clamp_min(torch.finfo(probs.dtype).tiny).log().masked_fill(~feasible, -1e9)
 
 

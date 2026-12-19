@@ -1459,12 +1459,32 @@ class AVCyclistParallelEnv(ParallelEnv):
                         elif in_box_foe_yielded:
                             limits.restrict(3.0, "creep", fv.veh_id)
                         else:
-                            # Keep the downstream yield line while crossing the
-                            # preceding box. A short connector may be traversed
-                            # within a single action. Waiting for the lane switch
-                            # would move the stop reference by the entire via length.
+                            # Keep the downstream yield line while approaching outside
+                            # any upstream motorized junction box. When ego is still
+                            # inside (or tail-overhanging) a different upstream box
+                            # (e.g. a 0.2m inter-junction connector), pulling the stop
+                            # bar back to ``entry - 1.5`` traps ego in the upstream
+                            # carriageway; track the exact conflict point continuously
+                            # via ``ego_dist`` instead.
                             entry = ego_link_dist_by_jid.get(foe_ego_jid)
-                            if self.m2 and entry is not None and not ego_in_this_box:
+                            ego_occ_mjid = (
+                                static_row.occupied_motorized_junction(veh)
+                                if (
+                                    self.m2
+                                    and static_row is not None
+                                    and not ego_in_this_box
+                                    and (veh.road_id or veh.lane_id)
+                                )
+                                else None
+                            )
+                            if (
+                                self.m2
+                                and ego_occ_mjid is not None
+                                and foe_ego_jid is not None
+                                and ego_occ_mjid != foe_ego_jid
+                            ):
+                                stop_ref = ego_dist
+                            elif self.m2 and entry is not None and not ego_in_this_box:
                                 stop_ref = min(ego_dist, entry)
                             elif not veh.is_in_junction:
                                 # Divided-boulevard two-stage staging: when the conflicting
@@ -1525,9 +1545,13 @@ class AVCyclistParallelEnv(ParallelEnv):
         if static_row is not None and ego_links is not None and len(current_vehicles) > 1:
             fx_e, fy_e = veh._ux, veh._uy
             ego_curr_motor_jid = (
-                static_row.is_in_motorized_junction_box(veh)
-                if veh.is_in_junction
-                else None
+                static_row.occupied_motorized_junction(veh)
+                if (self.m2 and (veh.road_id or veh.lane_id))
+                else (
+                    static_row.is_in_motorized_junction_box(veh)
+                    if veh.is_in_junction
+                    else None
+                )
             )
             mot_items = (
                 motorized_vehicles

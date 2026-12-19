@@ -144,19 +144,53 @@ class TestPreview(unittest.TestCase):
         self.assertEqual(motor(replace(car, tls_state="r")).source, "box_exit")
         self.assertEqual(motor(replace(car, tls_dist=15.)).source, "box_exit")
 
-    def test_downstream_yield_applies_before_leaving_upstream_box(self):
+    def test_downstream_yield_is_continuous_while_clearing_upstream_box(self):
+        # Yielding to a downstream junction while still inside or tail-overhanging
+        # an upstream motorized box must track the conflict point continuously
+        # (never pulling stop_ref back to entry - 1.5 == 0 inside the upstream box).
         self.env._static_row = build_static_junction_row_table(CFG.parents[2] / "maps/utbm_south.net.xml")
-        ego = replace(_make_ego(speed=1., is_in_junction=True), road_id=":321625750_3",
-                      lane_id=":321625750_3_0", lane_length=10.74, lane_pos=10.65,
-                      route=("929173018#8", "-29278782", "30765041#0"))
         other = _make_other(x=12., y=4., speed=4., is_in_junction=False)
-        foe = (other.veh_id, 7.25, 9.56, 10.36, 12.76, ":321625749_7_0", ":321625749_3_0", True, False)
-        conn = SimpleNamespace(vehicle=SimpleNamespace(getJunctionFoes=lambda *_: [foe]))
-        limits = self.env._motorized_speed_limits(
-            conn, ego.veh_id, ego, {v.veh_id: v for v in (ego, other)}
+
+        def eval_at(ego, ego_dist, foe_dist=9.56):
+            foe = (other.veh_id, ego_dist, foe_dist, ego_dist + 3.1, foe_dist + 3.2,
+                   ":321625749_7_0", ":321625749_3_0", True, False)
+            conn = SimpleNamespace(vehicle=SimpleNamespace(getJunctionFoes=lambda *_: [foe]))
+            return self.env._motorized_speed_limits(
+                conn, ego.veh_id, ego, {v.veh_id: v for v in (ego, other)}
+            )
+
+        upstream = replace(_make_ego(speed=1., is_in_junction=True), road_id=":321625750_3",
+                           lane_id=":321625750_3_0", lane_length=10.74, lane_pos=10.65,
+                           route=("929173018#8", "-29278782", "30765041#0"))
+        connector = replace(_make_ego(speed=1., is_in_junction=False), road_id="-29278782",
+                            lane_id="-29278782_0", lane_length=0.20, lane_pos=0.05,
+                            dist_to_junction=0.15, route=("-29278782", "30765041#0"))
+        downstream = replace(_make_ego(speed=1., is_in_junction=True), road_id=":321625749_7",
+                             lane_id=":321625749_7_0", lane_length=10.50, lane_pos=0.05,
+                             route=("-29278782", "30765041#0"))
+        lim_up = eval_at(upstream, 7.25)
+        lim_conn = eval_at(connector, 7.11)
+        lim_down = eval_at(downstream, 6.91)
+        for lim in (lim_up, lim_conn, lim_down):
+            self.assertEqual(lim.source, "yield")
+            self.assertGreater(lim.hard, 4.0)
+        # Monotonic smooth transition with no stop-line jump across -29278782_0.
+        self.assertGreater(lim_up.hard, lim_conn.hard)
+        self.assertGreater(lim_conn.hard, lim_down.hard)
+        self.assertLess(lim_up.hard - lim_conn.hard, 0.2)
+        self.assertLess(lim_conn.hard - lim_down.hard, 0.2)
+        # Confirm normal approach outside any upstream motorized box still stops at entry - 1.5.
+        approach = replace(_make_ego(speed=1., is_in_junction=False), road_id="929173018#8",
+                           lane_id="929173018#8_1", lane_length=10.50, lane_pos=9.50,
+                           dist_to_junction=1.00, route=("929173018#8", "-29278782", "30765041#0"))
+        foe_up = (other.veh_id, 8.40, 9.56, 11.50, 12.76,
+                  ":321625750_3_0", ":321625750_1_1", True, False)
+        conn_up = SimpleNamespace(vehicle=SimpleNamespace(getJunctionFoes=lambda *_: [foe_up]))
+        lim_app = self.env._motorized_speed_limits(
+            conn_up, approach.veh_id, approach, {v.veh_id: v for v in (approach, other)}
         )
-        self.assertEqual(limits.source, "yield")
-        self.assertEqual(limits.hard, 0.)
+        self.assertEqual(lim_app.source, "yield")
+        self.assertEqual(lim_app.hard, 0.)
 
     def test_occupied_reference_is_continuous_across_bicycle_junction(self):
         self.env._static_row = build_static_junction_row_table(CFG.parents[2] / "maps/utbm_south.net.xml")
