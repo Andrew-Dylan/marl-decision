@@ -1,0 +1,6 @@
+# UTBM South 9-Action with M1 conflict-relevance cyclist slot ordering (legacy 110 dims).
+inherits: south_9a.yaml
+
+observation:
+  row_features: false
+  cyclist_slot_order: relevance

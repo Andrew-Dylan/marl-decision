@@ -22,6 +22,19 @@ def _clamp(value: float, lo: float, hi: float) -> float:
     return lo if value < lo else (hi if value > hi else value)
 
 _GREEN_OR_OFF_TLS_STATES = frozenset({"G", "g", "O", "o"})
+VALID_CYCLIST_SLOT_ORDERS: tuple[str, ...] = ("nearest", "relevance")
+EGO_ROW_FEATURE_DIM: int = 14
+CYC_ROW_FEATURE_DIM: int = 8
+
+
+def _validate_cyclist_slot_order(order: Any) -> str:
+    normalized = str(order).strip().lower()
+    if normalized not in VALID_CYCLIST_SLOT_ORDERS:
+        raise ValueError(
+            f"Unsupported cyclist_slot_order '{order}'. "
+            f"Expected one of {VALID_CYCLIST_SLOT_ORDERS}."
+        )
+    return normalized
 
 
 @dataclass
@@ -45,6 +58,12 @@ class ObservationConfig:
     include_neighbor_heading_accel: bool = False
     los_min_vis_ratio: float = DEFAULT_LOS_MIN_VIS_RATIO
     los_num_rays: int = DEFAULT_LOS_NUM_RAYS
+    row_features: bool = False
+    cyclist_slot_order: str = "nearest"
+
+    def __post_init__(self) -> None:
+        self.row_features = bool(self.row_features)
+        self.cyclist_slot_order = _validate_cyclist_slot_order(self.cyclist_slot_order)
 
     @classmethod
     def from_dict(
@@ -78,6 +97,10 @@ class ObservationConfig:
                 obs_cfg.get("los_min_vis_ratio", DEFAULT_LOS_MIN_VIS_RATIO)
             ),
             los_num_rays=int(obs_cfg.get("los_num_rays", DEFAULT_LOS_NUM_RAYS)),
+            row_features=bool(obs_cfg.get("row_features", False)),
+            cyclist_slot_order=_validate_cyclist_slot_order(
+                obs_cfg.get("cyclist_slot_order", "nearest")
+            ),
         )
 
 
@@ -192,6 +215,7 @@ class SimSnapshot:
     arrived_ids: tuple[str, ...] = ()
     edge_vehicle_counts: dict[str, int] = field(default_factory=dict)
     tls_states: dict[str, tuple[float, float]] = field(default_factory=dict)
+    tls_link_states: dict[str, str] = field(default_factory=dict)
     _av_ttc_cache: dict[tuple[float, float], dict[str, float]] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -1043,6 +1067,8 @@ def collect_snapshot(
     static_cache: SnapshotStaticCache | None = None,
     only_av_allowed_speed: bool = False,
     collect_tls_states: bool = True,
+    collect_cyclist_lane_state: bool = False,
+    collect_tls_link_states: bool = False,
 ) -> SimSnapshot:
     """Collect a pure-Python ``SimSnapshot`` from an active ``traci``/``libsumo`` connection."""
     sim_time = float(conn.simulation.getTime())
@@ -1123,8 +1149,13 @@ def collect_snapshot(
 
         road_id = str(get_road(vid))
         lane_id = str(get_lane(vid))
-        lane_index = 0 if (only_av_allowed_speed and is_cyc) else int(get_lidx(vid))
-        lane_pos = 0.0 if (only_av_allowed_speed and is_cyc) else float(get_lpos(vid))
+        skip_extra_cyc = only_av_allowed_speed and is_cyc
+        lane_index = 0 if skip_extra_cyc else int(get_lidx(vid))
+        lane_pos = (
+            0.0
+            if (skip_extra_cyc and not collect_cyclist_lane_state)
+            else float(get_lpos(vid))
+        )
         dist_traveled = max(0.0, float(get_dist(vid))) if is_av else 0.0
         if veh_geom_cache is not None and vid in veh_geom_cache:
             length, width, max_speed = veh_geom_cache[vid]
@@ -1154,8 +1185,19 @@ def collect_snapshot(
 
         num_lanes = 1
         lane_length = 1.0
-        if only_av_allowed_speed and is_cyc:
+        if skip_extra_cyc and not collect_cyclist_lane_state:
             pass
+        elif skip_extra_cyc and collect_cyclist_lane_state:
+            if lane_id:
+                cached_ll = lane_len_cache.get(lane_id)
+                if cached_ll is not None:
+                    lane_length = cached_ll
+                else:
+                    try:
+                        lane_length = max(1e-3, float(lane_api.getLength(lane_id)))
+                        lane_len_cache[lane_id] = lane_length
+                    except Exception:
+                        lane_length = 1.0
         elif net is not None and road_id and not is_in_junction:
             cached_len = edge_len_cache.get(road_id)
             if cached_len is not None and cached_len > 0.0:
@@ -1355,7 +1397,12 @@ def collect_snapshot(
         vehicles[vid] = vs
 
     tls_states: dict[str, tuple[float, float]] = {}
-    tls_api = getattr(conn, "trafficlight", None) if collect_tls_states else None
+    tls_link_states: dict[str, str] = {}
+    tls_api = (
+        getattr(conn, "trafficlight", None)
+        if (collect_tls_states or collect_tls_link_states)
+        else None
+    )
     if tls_api is not None:
         if static_cache is not None and static_cache.tls_ids is not None:
             tls_ids = static_cache.tls_ids
@@ -1369,13 +1416,20 @@ def collect_snapshot(
         for tls_id in tls_ids:
             try:
                 ryg_state = str(tls_api.getRedYellowGreenState(tls_id))
-                green_count = sum(1 for ch in ryg_state if ch in ("G", "g"))
-                green_ratio = float(green_count) / float(max(1, len(ryg_state)))
-                next_switch = float(tls_api.getNextSwitch(tls_id))
-                norm_rem_phase = max(0.0, min(1.0, (next_switch - sim_time) / 45.0))
-                tls_states[tls_id] = (green_ratio, norm_rem_phase)
             except Exception:
+                # Omit failed TLS IDs so M1 row features encode them as "query_failed".
                 continue
+            if collect_tls_link_states:
+                tls_link_states[tls_id] = ryg_state
+            if collect_tls_states:
+                try:
+                    green_count = sum(1 for ch in ryg_state if ch in ("G", "g"))
+                    green_ratio = float(green_count) / float(max(1, len(ryg_state)))
+                    next_switch = float(tls_api.getNextSwitch(tls_id))
+                    norm_rem_phase = max(0.0, min(1.0, (next_switch - sim_time) / 45.0))
+                    tls_states[tls_id] = (green_ratio, norm_rem_phase)
+                except Exception:
+                    continue
 
     collisions: list[CollisionRecord] = []
     try:
@@ -1427,6 +1481,7 @@ def collect_snapshot(
         arrived_ids=arrived_ids,
         edge_vehicle_counts=edge_counts,
         tls_states=tls_states,
+        tls_link_states=tls_link_states,
     )
 
 
@@ -1450,13 +1505,42 @@ class ObservationBuilder:
     CYCLIST_FEATURES: int = 6
     VEHICLE_FEATURES: int = 6
     NEIGHBOR_KINEMATIC_EXTRA_FEATURES: int = 3  # [cos_dtheta, sin_dtheta, clip(accel/5.0, -1, 1)]
+    EGO_ROW_FEATURES: int = EGO_ROW_FEATURE_DIM  # 14 right-of-way features (M1)
+    CYC_ROW_FEATURES: int = CYC_ROW_FEATURE_DIM  # 8 cyclist right-of-way features (M1); vehicles zero-padded
     GLOBAL_AV_FEATURES: int = 6
     GLOBAL_CYCLIST_FEATURES: int = 6
     GLOBAL_HDV_FEATURES: int = 5   # [exists, (x - cx)/scale, (y - cy)/scale, vx/15.0, vy/15.0]
     GLOBAL_TLS_FEATURES: int = 2   # [green_ratio, norm_remaining_phase]
 
-    def __init__(self, config: ObservationConfig) -> None:
+    def __init__(
+        self,
+        config: ObservationConfig,
+        *,
+        row_context: Any | None = None,
+    ) -> None:
         self.config = config
+        self.config.cyclist_slot_order = _validate_cyclist_slot_order(
+            self.config.cyclist_slot_order
+        )
+        self.row_context = row_context
+
+    @property
+    def needs_row_context(self) -> bool:
+        return bool(
+            self.config.row_features
+            or self.config.cyclist_slot_order == "relevance"
+        )
+
+    @property
+    def obs_version(self) -> str:
+        order = _validate_cyclist_slot_order(self.config.cyclist_slot_order)
+        if self.config.row_features and order == "relevance":
+            return "m1_row_rel"
+        if self.config.row_features:
+            return "m1_row"
+        if order == "relevance":
+            return "m1_rel"
+        return "legacy"
 
     @property
     def ego_dim(self) -> int:
@@ -1464,6 +1548,7 @@ class ObservationBuilder:
             self.BASE_EGO_FEATURES
             + (self.TURN_INTENT_FEATURES if self.config.include_turn_intent else 0)
             + (self.TLS_FEATURES if self.config.include_tls_features else 0)
+            + (self.EGO_ROW_FEATURES if self.config.row_features else 0)
         )
 
     @property
@@ -1473,7 +1558,8 @@ class ObservationBuilder:
             if self.config.include_neighbor_heading_accel
             else 0
         )
-        return self.CYCLIST_FEATURES + extra
+        row_extra = self.CYC_ROW_FEATURES if self.config.row_features else 0
+        return self.CYCLIST_FEATURES + extra + row_extra
 
     @property
     def vehicle_slot_dim(self) -> int:
@@ -1482,7 +1568,8 @@ class ObservationBuilder:
             if self.config.include_neighbor_heading_accel
             else 0
         )
-        return self.VEHICLE_FEATURES + extra
+        row_extra = self.CYC_ROW_FEATURES if self.config.row_features else 0
+        return self.VEHICLE_FEATURES + extra + row_extra
 
     @property
     def obs_dim(self) -> int:
@@ -1516,6 +1603,24 @@ class ObservationBuilder:
         present in ``snapshot.vehicles`` (e.g., waiting for staggered departure or finished).
         """
         obs = np.zeros(self.obs_dim, dtype=np.float32)
+        use_row_features = bool(self.config.row_features)
+        slot_order = _validate_cyclist_slot_order(self.config.cyclist_slot_order)
+        use_relevance = slot_order == "relevance"
+        needs_row = use_row_features or use_relevance
+        if needs_row:
+            if self.row_context is None:
+                raise ValueError(
+                    f"obs_version='{self.obs_version}' requires row_context "
+                    "(pass RowContext.from_net_file(net_path) to ObservationBuilder)."
+                )
+            from marl_decision.envs.row_features import (
+                CYC_ROW_DIM,
+                EGO_ROW_DIM,
+                cyclist_relevance_key,
+                cyclist_row_features,
+                ego_row_features,
+            )
+
         ego = snapshot.vehicles.get(agent_id)
         if ego is None:
             return obs
@@ -1548,6 +1653,15 @@ class ObservationBuilder:
             obs[offset] = _clamp(ego.tls_dist / r_range, 0.0, 1.0)
             obs[offset + 1] = 1.0 if ego.tls_is_green_or_none else 0.0
             offset += self.TLS_FEATURES
+        if use_row_features:
+            ego_row = ego_row_features(
+                self.row_context,
+                ego,
+                snapshot.tls_link_states,
+                range_m=r_range,
+            )
+            obs[offset : offset + EGO_ROW_DIM] = ego_row
+            offset += EGO_ROW_DIM
 
         # Ego heading frame basis vectors (precomputed in VehicleState.__post_init__)
         fx = ego._ux
@@ -1615,12 +1729,28 @@ class ObservationBuilder:
             else:
                 vehicle_candidates.append((dist, vid, other))
 
-        cyclist_candidates.sort(key=lambda item: (item[0], item[1]))
+        if use_relevance:
+            cyclist_candidates.sort(
+                key=lambda item: cyclist_relevance_key(
+                    self.row_context,
+                    ego,
+                    item[2],
+                    snapshot.tls_link_states,
+                    euclid_dist=item[0],
+                    horizon_s=ttc_h,
+                )
+            )
+        else:
+            cyclist_candidates.sort(key=lambda item: (item[0], item[1]))
         vehicle_candidates.sort(key=lambda item: (item[0], item[1]))
 
         cyc_stride = self.cyclist_slot_dim
         veh_stride = self.vehicle_slot_dim
         include_extra = self.config.include_neighbor_heading_accel
+        cyc_row_offset = (
+            self.CYCLIST_FEATURES
+            + (self.NEIGHBOR_KINEMATIC_EXTRA_FEATURES if include_extra else 0)
+        )
 
         # Top-Kc nearest visible cyclists: 6 dims in v1, 9 dims in v2 (+ cos_dtheta, sin_dtheta, accel/5.0)
         for slot_idx, (_, _, cyc, vis_ratio_val) in enumerate(
@@ -1658,6 +1788,16 @@ class ObservationBuilder:
                 obs[base + 6] = ofx * fx + ofy * fy
                 obs[base + 7] = ofx * lx + ofy * ly
                 obs[base + 8] = _clamp(cyc.accel / 5.0, -1.0, 1.0)
+            if use_row_features:
+                cyc_row = cyclist_row_features(
+                    self.row_context,
+                    ego,
+                    cyc,
+                    snapshot.tls_link_states,
+                    range_m=r_range,
+                    horizon_s=ttc_h,
+                )
+                obs[base + cyc_row_offset : base + cyc_row_offset + CYC_ROW_DIM] = cyc_row
 
         offset += self.config.max_cyclists * cyc_stride
 

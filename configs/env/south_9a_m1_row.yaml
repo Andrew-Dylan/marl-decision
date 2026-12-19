@@ -1,0 +1,6 @@
+# UTBM South 9-Action with M1 right-of-way observation features (nearest slot ordering, 212 dims).
+inherits: south_9a.yaml
+
+observation:
+  row_features: true
+  cyclist_slot_order: nearest

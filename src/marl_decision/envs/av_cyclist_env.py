@@ -249,8 +249,11 @@ class AVCyclistParallelEnv(ParallelEnv):
         # Lazily initialized network & route generator (fast __init__ for unit tests)
         self._net: sumolib.net.Net | None = None
         self._static_row: StaticJunctionRowTable | None = None
+        self._row_context: Any | None = None
         self._snapshot_static_cache: SnapshotStaticCache | None = None
         self._route_generator: RouteGenerator | None = None
+        if self.obs_builder.needs_row_context:
+            self._ensure_row_context_loaded(required=False)
         self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._last_tmp_rou_path: Path | None = None
         self._episode_counter: int = 0
@@ -324,6 +327,25 @@ class AVCyclistParallelEnv(ParallelEnv):
             return self._net_path
         return self._resolve_net_path_from_sumocfg()
 
+    def _ensure_row_context_loaded(self, *, required: bool = True) -> None:
+        """Build ``RowContext`` once from the resolved SUMO net file when M1 switches are enabled."""
+        if not self.obs_builder.needs_row_context:
+            return
+        if self._row_context is not None:
+            self.obs_builder.row_context = self._row_context
+            return
+        sumolib_net_path = self._resolve_sumolib_net_path()
+        if sumolib_net_path is None or not sumolib_net_path.exists():
+            if required:
+                raise FileNotFoundError(
+                    f"SUMO network file not found for M1 RowContext: {sumolib_net_path}"
+                )
+            return
+        from marl_decision.envs.row_features import RowContext
+
+        self._row_context = RowContext.from_net_file(sumolib_net_path)
+        self.obs_builder.row_context = self._row_context
+
     def _ensure_network_loaded(self) -> None:
         """Lazily load ``sumolib`` network and ``RouteGenerator`` once per env instance."""
         if self._net is None:
@@ -341,6 +363,8 @@ class AVCyclistParallelEnv(ParallelEnv):
                 self._static_row = build_static_junction_row_table(sumolib_net_path)
         if self._snapshot_static_cache is None and self._net is not None:
             self._snapshot_static_cache = SnapshotStaticCache(self._net)
+        if self.obs_builder.needs_row_context:
+            self._ensure_row_context_loaded(required=True)
 
         if self._route_generator is None and self.mode == "offline":
             self._route_generator = RouteGenerator.from_env_config(
@@ -365,6 +389,10 @@ class AVCyclistParallelEnv(ParallelEnv):
                 f"Unsupported control_mode '{mode}'. Expected 'rl', 'idm', or 'occluded_idm'."
             )
         self.control_mode = normalized
+
+    @property
+    def obs_version(self) -> str:
+        return self.obs_builder.obs_version
 
     @property
     def zone_center_xy(self) -> tuple[float, float]:
@@ -2154,6 +2182,8 @@ class AVCyclistParallelEnv(ParallelEnv):
             route_cache=self._route_cache,
             static_cache=self._snapshot_static_cache,
             only_av_allowed_speed=True,
+            collect_cyclist_lane_state=self.obs_builder.needs_row_context,
+            collect_tls_link_states=self.obs_builder.needs_row_context,
         )
         self._metrics_tracker.update(initial_snap)
         self._record_cyclist_lifecycle(initial_snap)
@@ -2251,6 +2281,7 @@ class AVCyclistParallelEnv(ParallelEnv):
             departed_now = tuple(str(v) for v in conn.simulation.getDepartedIDList())
             self._configure_newly_departed_avs(conn, departed_now)
 
+            is_last_substep = substep_idx == self.action_repeat - 1
             snap = collect_snapshot(
                 conn,
                 av_ids=self.possible_agents,
@@ -2262,7 +2293,13 @@ class AVCyclistParallelEnv(ParallelEnv):
                 route_cache=self._route_cache,
                 static_cache=self._snapshot_static_cache,
                 only_av_allowed_speed=True,
-                collect_tls_states=(substep_idx == self.action_repeat - 1),
+                collect_tls_states=is_last_substep,
+                collect_cyclist_lane_state=(
+                    self.obs_builder.needs_row_context and is_last_substep
+                ),
+                collect_tls_link_states=(
+                    self.obs_builder.needs_row_context and is_last_substep
+                ),
             )
             self._metrics_tracker.update(snap)
             self._record_cyclist_lifecycle(snap)
