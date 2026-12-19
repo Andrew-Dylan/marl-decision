@@ -11,6 +11,8 @@ Covers:
 - Approaching / inside / passed / invalid / placeholder states.
 - Exact 65.76 m along-route distance (30747223#13 -> :5496253479_0 ->
   30747223#14) and mid-internal 13.09 m for cyclists, plus ego equivalent.
+- Downstream RoW validity flags (EGO_ROW_DIM=15 ``zone_row_valid``,
+  CYC_ROW_DIM=9 ``priority_valid``) with Kleene three-valued OR semantics.
 - Stopped (< 0.3 m/s), boundary (0.3 m/s), reversing (opposite heading and
   opposite velocity), and unknown-lane cyclists.
 - Strict non-leakage: mutating ``cyc.route`` / ``cyc.route_index`` leaves all
@@ -310,6 +312,7 @@ class TestSouthRowFeatures(unittest.TestCase):
         tls_gG = {"401529235": "GGGggrr"}
         e_gG = ego_row_features(self.ctx, ego_app, tls_gG, range_m=60.0)
         self.assertEqual(e_gG.shape, (EGO_ROW_DIM,))
+        self.assertEqual(EGO_ROW_DIM, 15)
         self.assertEqual(e_gG.dtype, np.float32)
         np.testing.assert_array_equal(e_gG[0:7], encode_tls_char("g", query_ok=True))
         self.assertEqual(e_gG[7], 1.0)   # next_zone_valid
@@ -318,27 +321,32 @@ class TestSouthRowFeatures(unittest.TestCase):
         self.assertAlmostEqual(float(e_gG[11]) * 60.0, 0.20, places=4)
         self.assertAlmostEqual(float(e_gG[12]) * 60.0, 0.20 + 3.85, places=4)
         self.assertEqual(e_gG[13], 0.0)  # not inside
+        self.assertEqual(e_gG[14], 1.0)  # zone_row_valid
 
         # Phase 4: yyyggrr -> AV li=3 is 'g', Bike li=1 is 'y' -> ego still yields.
         e_gy = ego_row_features(self.ctx, ego_app, {"401529235": "yyyggrr"}, range_m=60.0)
         self.assertEqual(e_gy[1], 1.0)
         self.assertEqual(e_gy[10], 1.0)
+        self.assertEqual(e_gy[14], 1.0)
 
         # Phase 0: rrrGGGG -> AV li=3 is 'G', Bike li=1 is 'r' -> ego has priority.
         e_Gr = ego_row_features(self.ctx, ego_app, {"401529235": "rrrGGGG"}, range_m=60.0)
         self.assertEqual(e_Gr[0], 1.0)
         self.assertEqual(e_Gr[10], 0.0)
+        self.assertEqual(e_Gr[14], 1.0)
 
         # Signal off ('o' / 'O'): AV state is 'O' (major) vs bike 'o' (minor) -> AV priority.
         e_off = ego_row_features(self.ctx, ego_app, {"401529235": "ooOOooo"}, range_m=60.0)
         self.assertEqual(e_off[4], 1.0)  # "off"
         self.assertEqual(e_off[10], 0.0)
+        self.assertEqual(e_off[14], 1.0)
 
-        # Query failed (None and missing id): category 6, ego_must_yield=0.
+        # Query failed (None and missing id): category 6, ego_must_yield=0, zone_row_valid=0.
         for bad_tls in (None, {}, {"401529235": "rr"}):
             e_bad = ego_row_features(self.ctx, ego_app, bad_tls, range_m=60.0)
             self.assertEqual(e_bad[6], 1.0)
             self.assertEqual(e_bad[10], 0.0)
+            self.assertEqual(e_bad[14], 0.0)
 
         # Ego inside :401529235_3_0 (len 3.85) at pos 1.35 -> dist_entry=0, dist_exit=2.50.
         ego_in = _make_veh(
@@ -376,7 +384,8 @@ class TestSouthRowFeatures(unittest.TestCase):
         )
         e_passed = ego_row_features(self.ctx, ego_passed, tls_gG, range_m=60.0)
         np.testing.assert_array_equal(e_passed[0:7], encode_tls_char(None, query_ok=True))
-        np.testing.assert_array_equal(e_passed[7:], np.zeros(7, dtype=np.float32))
+        np.testing.assert_array_equal(e_passed[7:], np.zeros(8, dtype=np.float32))
+        self.assertEqual(e_passed[14], 0.0)
 
         # Cyclist on 30746961#5_0 (before 9873830133 fork): 1 dead-end + 3 hitting 401529235 -> 3/4.
         cyc_fork = _make_veh(
@@ -390,6 +399,7 @@ class TestSouthRowFeatures(unittest.TestCase):
         )
         cf = cyclist_row_features(self.ctx, ego_app, cyc_fork, tls_gG, range_m=60.0, horizon_s=10.0)
         self.assertEqual(cf.shape, (CYC_ROW_DIM,))
+        self.assertEqual(CYC_ROW_DIM, 9)
         self.assertEqual(cf[0], 1.0)
         self.assertAlmostEqual(float(cf[1]), 0.75, places=5)
         # 10.58 + 3.89 (:9873830133_1_0) + 0.20 (30746961#6_0) = 14.67 m
@@ -400,10 +410,12 @@ class TestSouthRowFeatures(unittest.TestCase):
         self.assertAlmostEqual(float(cf[5]) * 10.0, (14.67 + 8.05 + 1.8) / 4.0, places=3)
         self.assertEqual(cf[6], 1.0)
         self.assertEqual(cf[7], 1.0)  # bike has priority in g/G
+        self.assertEqual(cf[8], 1.0)  # priority_valid
 
-        # Same cyclist under G/r -> has_priority == 0.0.
+        # Same cyclist under G/r -> has_priority == 0.0, priority_valid == 1.0.
         cf_Gr = cyclist_row_features(self.ctx, ego_app, cyc_fork, {"401529235": "rrrGGGG"}, range_m=60.0, horizon_s=10.0)
         self.assertEqual(cf_Gr[7], 0.0)
+        self.assertEqual(cf_Gr[8], 1.0)
 
         # Cyclist inside :401529235_1_0 (len 8.05) at pos 3.05 -> inside=1, fraction=1.0, dist=0, exit=5.0.
         cyc_in = _make_veh(
@@ -424,8 +436,9 @@ class TestSouthRowFeatures(unittest.TestCase):
         self.assertAlmostEqual(float(ci[5]) * 10.0, (5.0 + 1.8) / 5.0, places=4)
         self.assertEqual(ci[6], 1.0)
         self.assertEqual(ci[7], 1.0)
+        self.assertEqual(ci[8], 1.0)
 
-        # Cyclist passed onto 30746961#7_0 -> not relevant, [4]=0, [5]=1, [6]=0.
+        # Cyclist passed onto 30746961#7_0 -> not relevant, [4]=0, [5]=1, [6]=0, [8]=0.
         cyc_past = _make_veh(
             self.ctx,
             "bike_past",
@@ -437,7 +450,7 @@ class TestSouthRowFeatures(unittest.TestCase):
         )
         cp = cyclist_row_features(self.ctx, ego_app, cyc_past, tls_gG, range_m=60.0, horizon_s=10.0)
         np.testing.assert_array_equal(
-            cp, np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+            cp, np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
         )
 
     def test_401529236_crossing_and_merge_and_exact_65_76_distance(self) -> None:
@@ -624,13 +637,65 @@ class TestSouthRowFeatures(unittest.TestCase):
         np.testing.assert_array_equal(ef[0:7], encode_tls_char("G", query_ok=True))
         self.assertEqual(ef[7], 1.0)
         self.assertEqual(ef[10], 1.0)  # Must come from 401529236, NOT 5496253482!
+        self.assertEqual(ef[14], 1.0)
 
         # If downstream 401529236 query fails while upstream 5496253482 succeeds:
         ef_miss = ego_row_features(
             self.ctx, ego_up, {"5496253482": "GG"}, range_m=200.0
         )
         np.testing.assert_array_equal(ef_miss[0:7], encode_tls_char("G", query_ok=True))
+        self.assertEqual(ef_miss[7], 1.0)
         self.assertEqual(ef_miss[10], 0.0)
+        self.assertEqual(ef_miss[14], 0.0)
+
+        # AV route 7 upstream of 5496253482 ("GG") approaching downstream 401529235.
+        av_r7 = self.av_routes[7]
+        ego_r7 = _make_veh(
+            self.ctx,
+            "av_7",
+            "929173018#7_0",
+            0.0,
+            speed=7.0,
+            route=av_r7,
+            route_index=av_r7.index("929173018#7"),
+            length=4.5,
+            width=1.8,
+            is_av=True,
+            vclass="passenger",
+        )
+        cyc_401529235 = _make_veh(self.ctx, "b_35", "30746961#6_0", 0.0, speed=4.0)
+
+        # (a) Missing / broken downstream 401529235 while upstream 5496253482 is "G":
+        for bad_ds in ({"5496253482": "GG"}, {"5496253482": "GG", "401529235": "rr"}):
+            ef_bad = ego_row_features(self.ctx, ego_r7, bad_ds, range_m=200.0)
+            self.assertEqual(ef_bad[0], 1.0)   # upstream "G"
+            self.assertEqual(ef_bad[6], 0.0)   # upstream query succeeded
+            self.assertEqual(ef_bad[7], 1.0)   # next_zone_valid
+            self.assertEqual(ef_bad[10], 0.0)  # ego_must_yield unknown -> 0
+            self.assertEqual(ef_bad[14], 0.0)  # zone_row_valid -> 0
+            cf_bad = cyclist_row_features(
+                self.ctx, ego_r7, cyc_401529235, bad_ds, range_m=60.0, horizon_s=10.0
+            )
+            self.assertEqual(cf_bad[0], 1.0)   # conflict_relevant
+            self.assertEqual(cf_bad[7], 0.0)   # cyclist_has_priority unknown -> 0
+            self.assertEqual(cf_bad[8], 0.0)   # priority_valid -> 0
+
+        # (b) Valid downstream 401529235 phases: G/r -> (0, 1); g/G and g/y -> (1, 1).
+        for state_str, expected_yield in (
+            ("rrrGGGG", 0.0),  # G/r
+            ("GGGggrr", 1.0),  # g/G
+            ("yyyggrr", 1.0),  # g/y
+        ):
+            tls_ok = {"5496253482": "GG", "401529235": state_str}
+            ef_ok = ego_row_features(self.ctx, ego_r7, tls_ok, range_m=200.0)
+            self.assertEqual(ef_ok[10], expected_yield)
+            self.assertEqual(ef_ok[14], 1.0)
+            cf_ok = cyclist_row_features(
+                self.ctx, ego_r7, cyc_401529235, tls_ok, range_m=60.0, horizon_s=10.0
+            )
+            self.assertEqual(cf_ok[0], 1.0)
+            self.assertEqual(cf_ok[7], expected_yield)
+            self.assertEqual(cf_ok[8], 1.0)
 
         # Ego approaching 401529235 along route 0 past upstream internal links (:321625749_1_0, :321625750_4_0).
         av_r0 = self.av_routes[0]
@@ -721,13 +786,13 @@ class TestSouthRowFeatures(unittest.TestCase):
         self.assertEqual(f_revv[5], 1.0)
         self.assertEqual(f_revv[6], 0.0)
 
-        # Unknown lane and legacy (pos=0, len=1) placeholder -> [0]=0, [4]=0, [5]=1, [6]=0.
+        # Unknown lane and legacy (pos=0, len=1) placeholder -> [0]=0, [4]=0, [5]=1, [6]=0, [8]=0.
         cyc_unk = _make_veh(self.ctx, "b_unk", "no_such_lane_0", 0.0, speed=4.0, lane_length=10.0)
         cyc_ph = _make_veh(self.ctx, "b_ph", "30747223#13_0", 0.0, speed=4.0, lane_length=1.0)
         for bad in (cyc_unk, cyc_ph):
             fb = cyclist_row_features(self.ctx, ego, bad, tls, range_m=60.0, horizon_s=10.0)
             np.testing.assert_array_equal(
-                fb, np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+                fb, np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)
             )
 
     def test_cyclist_route_mutation_invariance_and_trap(self) -> None:
@@ -756,6 +821,7 @@ class TestSouthRowFeatures(unittest.TestCase):
             route_index=2,
         )
         ref_feats = cyclist_row_features(self.ctx, ego, cyc, tls, range_m=60.0, horizon_s=10.0)
+        self.assertEqual(ref_feats.shape, (9,))
         ref_key = cyclist_relevance_key(self.ctx, ego, cyc, tls, euclid_dist=12.5, horizon_s=10.0)
 
         mutations = [
@@ -933,6 +999,97 @@ class TestSyntheticRowFeatures(unittest.TestCase):
         )
         ctx_shared = RowContext.from_topology(parse_net_topology_from_string(xml_shared))
         self.assertIn("J", ctx_shared.conflict_junction_ids)
+
+    def test_multi_tls_kleene_or_validity(self) -> None:
+        # One AV link (TL_A:0) conflicts with two bike branches from B_pre (TL_B1:0, TL_B2:0).
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<net version="1.20">
+    <edge id=":J_0" function="internal">
+        <lane id=":J_0_0" index="0" disallow="tram" speed="13.89" length="6.00" width="3.2" shape="10,0 10,6"/>
+    </edge>
+    <edge id=":J_1" function="internal">
+        <lane id=":J_1_0" index="0" allow="bicycle" speed="5.56" length="8.00" width="1.0" shape="6,3 14,3"/>
+    </edge>
+    <edge id=":J_2" function="internal">
+        <lane id=":J_2_0" index="0" allow="bicycle" speed="5.56" length="8.00" width="1.0" shape="6,3 14,5"/>
+    </edge>
+    <edge id="A_pre" from="N0" to="J">
+        <lane id="A_pre_0" index="0" disallow="tram" speed="13.89" length="20.00" width="3.2" shape="10,-20 10,0"/>
+    </edge>
+    <edge id="A_out" from="J" to="N2">
+        <lane id="A_out_0" index="0" disallow="tram" speed="13.89" length="20.00" width="3.2" shape="10,6 10,26"/>
+    </edge>
+    <edge id="B_pre" from="M0" to="J">
+        <lane id="B_pre_0" index="0" allow="bicycle" speed="5.56" length="15.00" width="1.0" shape="-9,3 6,3"/>
+    </edge>
+    <edge id="B1_out" from="J" to="M1">
+        <lane id="B1_out_0" index="0" allow="bicycle" speed="5.56" length="20.00" width="1.0" shape="14,3 34,3"/>
+    </edge>
+    <edge id="B2_out" from="J" to="M2">
+        <lane id="B2_out_0" index="0" allow="bicycle" speed="5.56" length="20.00" width="1.0" shape="14,5 34,5"/>
+    </edge>
+    <tlLogic id="TL_A" type="static" programID="0" offset="0">
+        <phase duration="10" state="g"/>
+    </tlLogic>
+    <tlLogic id="TL_B1" type="static" programID="0" offset="0">
+        <phase duration="10" state="G"/>
+    </tlLogic>
+    <tlLogic id="TL_B2" type="static" programID="0" offset="0">
+        <phase duration="10" state="r"/>
+    </tlLogic>
+    <junction id="J" type="traffic_light" x="10" y="3" incLanes="A_pre_0 B_pre_0" intLanes=":J_0_0 :J_1_0 :J_2_0">
+        <request index="0" response="110" foes="110" cont="0"/>
+        <request index="1" response="001" foes="001" cont="0"/>
+        <request index="2" response="001" foes="001" cont="0"/>
+    </junction>
+    <connection from="A_pre" to="A_out" fromLane="0" toLane="0" via=":J_0_0" tl="TL_A" linkIndex="0" dir="s" state="O"/>
+    <connection from=":J_0" to="A_out" fromLane="0" toLane="0" dir="s" state="M"/>
+    <connection from="B_pre" to="B1_out" fromLane="0" toLane="0" via=":J_1_0" tl="TL_B1" linkIndex="0" dir="s" state="o"/>
+    <connection from=":J_1" to="B1_out" fromLane="0" toLane="0" dir="s" state="M"/>
+    <connection from="B_pre" to="B2_out" fromLane="0" toLane="0" via=":J_2_0" tl="TL_B2" linkIndex="0" dir="l" state="o"/>
+    <connection from=":J_2" to="B2_out" fromLane="0" toLane="0" dir="s" state="M"/>
+</net>
+"""
+        ctx = RowContext.from_topology(parse_net_topology_from_string(xml))
+        ego = _make_veh(
+            ctx, "av", "A_pre_0", 5.0, speed=6.0, route=("A_pre", "A_out"), route_index=0, length=4.5, width=1.8, is_av=True, vclass="passenger"
+        )
+        cyc = _make_veh(ctx, "bk", "B_pre_0", 5.0, speed=4.0)
+
+        # True | Unknown = (True, True)
+        tls_true_unk = {"TL_A": "g", "TL_B1": "G"}  # TL_B2 missing
+        ef_tu = ego_row_features(ctx, ego, tls_true_unk, range_m=60.0)
+        cf_tu = cyclist_row_features(ctx, ego, cyc, tls_true_unk, range_m=60.0, horizon_s=10.0)
+        self.assertEqual(ef_tu[10], 1.0)
+        self.assertEqual(ef_tu[14], 1.0)
+        self.assertEqual(cf_tu[7], 1.0)
+        self.assertEqual(cf_tu[8], 1.0)
+
+        # False | Unknown = (False, False)
+        tls_false_unk = {"TL_A": "g", "TL_B1": "r"}  # TL_B2 missing
+        ef_fu = ego_row_features(ctx, ego, tls_false_unk, range_m=60.0)
+        cf_fu = cyclist_row_features(ctx, ego, cyc, tls_false_unk, range_m=60.0, horizon_s=10.0)
+        self.assertEqual(ef_fu[10], 0.0)
+        self.assertEqual(ef_fu[14], 0.0)
+        self.assertEqual(cf_fu[7], 0.0)
+        self.assertEqual(cf_fu[8], 0.0)
+
+        # False | False = (False, True)
+        tls_ff = {"TL_A": "g", "TL_B1": "r", "TL_B2": "r"}
+        ef_ff = ego_row_features(ctx, ego, tls_ff, range_m=60.0)
+        cf_ff = cyclist_row_features(ctx, ego, cyc, tls_ff, range_m=60.0, horizon_s=10.0)
+        self.assertEqual(ef_ff[10], 0.0)
+        self.assertEqual(ef_ff[14], 1.0)
+        self.assertEqual(cf_ff[7], 0.0)
+        self.assertEqual(cf_ff[8], 1.0)
+
+        # Route mutation leaves all 9 cyclist dims unchanged under partial TLS failure.
+        cyc.route = ("B_pre", "B2_out")
+        cyc.route_index = 0
+        np.testing.assert_array_equal(
+            cyclist_row_features(ctx, ego, cyc, tls_false_unk, range_m=60.0, horizon_s=10.0),
+            cf_fu,
+        )
 
 
 if __name__ == "__main__":

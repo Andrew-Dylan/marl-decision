@@ -426,6 +426,7 @@ def train(argv: Sequence[str] | None = None) -> Path:
         )
         trainer = MAPPOTrainer(
             obs_dim=env.obs_dim,
+            obs_layout=env.obs_layout,
             state_dim=env.state_dim,
             num_actions=env.num_actions,
             agent_ids=env.possible_agents,
@@ -444,6 +445,7 @@ def train(argv: Sequence[str] | None = None) -> Path:
         )
         trainer = MAPPOTrainer(
             obs_dim=env.obs_builder.obs_dim,
+            obs_layout=env.obs_builder.obs_layout,
             state_dim=env.obs_builder.state_dim,
             num_actions=env.num_actions,
             agent_ids=env.possible_agents,

@@ -62,8 +62,8 @@ TLS_STATE_CATEGORIES: tuple[str, ...] = (
     "no_light",
     "query_failed",
 )
-EGO_ROW_DIM: int = 14
-CYC_ROW_DIM: int = 8
+EGO_ROW_DIM: int = 15
+CYC_ROW_DIM: int = 9
 
 STOPPED_SPEED_THRESHOLD_MPS: float = 0.3
 
@@ -185,6 +185,7 @@ class _CyclistEval:
     t_exit_hi_norm: float
     interval_valid: bool
     has_priority: bool
+    priority_valid: bool
 
 
 def _is_dedicated_bike_conflict(
@@ -578,19 +579,24 @@ def _static_av_yields(
     return bool(av_resp)
 
 
-def _pair_ego_must_yield(
+def _pair_ego_must_yield_checked(
     av_link: JunctionRequestLink,
     bike_link: JunctionRequestLink,
     record: ConflictRecord,
     tls_link_states: Mapping[str, str] | None,
-) -> bool:
-    """Determine if ``av_link`` must yield to ``bike_link`` from foes/response and live TLS."""
+) -> tuple[bool, bool]:
+    """Return ``(must_yield, valid)`` from foes/response and live TLS chars.
+
+    Returns ``(False, True)`` if the pair is not a foe pair, ``(False, False)``
+    if either signal-controlled side resolves to ``"query_failed"``, and
+    ``(must_yield, True)`` otherwise.
+    """
     is_foe = (
         bike_link.request_index in av_link.foe_request_indices
         or av_link.request_index in bike_link.foe_request_indices
     )
     if not is_foe:
-        return False
+        return (False, True)
 
     live = read_conflict_tls_state(record, tls_link_states)
     av_has_tl = av_link.tl_id is not None and av_link.tls_link_index is not None
@@ -600,54 +606,71 @@ def _pair_ego_must_yield(
     bike_cat = _tls_category(live.bike_char, query_ok=(live.bike_char is not None)) if bike_has_tl else "no_light"
 
     if av_cat == "query_failed" or bike_cat == "query_failed":
-        return False
+        return (False, False)
     if av_cat == "no_light" and bike_cat == "no_light":
-        return _static_av_yields(av_link, bike_link)
+        return (_static_av_yields(av_link, bike_link), True)
     if av_cat == "no_light":
         if bike_cat in _GREEN_OR_YELLOW:
-            return True
+            return (True, True)
         if bike_cat == "r":
-            return False
-        return _static_av_yields(av_link, bike_link)
+            return (False, True)
+        return (_static_av_yields(av_link, bike_link), True)
     if bike_cat == "no_light":
         if av_cat == "r":
-            return True
+            return (True, True)
         if av_cat == "G":
-            return False
-        return _static_av_yields(av_link, bike_link)
+            return (False, True)
+        return (_static_av_yields(av_link, bike_link), True)
 
     # Both sides signal-controlled with valid live chars.
     if av_cat == "G":
-        return False
+        return (False, True)
     if av_cat == "g":
         if bike_cat in ("G", "y"):
-            return True
+            return (True, True)
         if bike_cat == "g":
-            return _static_av_yields(av_link, bike_link)
-        return False
+            return (_static_av_yields(av_link, bike_link), True)
+        return (False, True)
     if av_cat == "y":
-        return bike_cat in ("G", "g")
+        return (bike_cat in ("G", "g"), True)
     if av_cat == "r":
-        return bike_cat in ("G", "g", "y", "off")
+        return (bike_cat in ("G", "g", "y", "off"), True)
     # av_cat == "off"
     if bike_cat in _GREEN_OR_YELLOW:
-        return True
+        return (True, True)
     if bike_cat == "r":
-        return False
-    return _static_av_yields(av_link, bike_link)
+        return (False, True)
+    return (_static_av_yields(av_link, bike_link), True)
 
 
-def _site_ego_must_yield(
+def _site_ego_must_yield_checked(
     site: _EgoConflictSite,
     tls_link_states: Mapping[str, str] | None,
-) -> bool:
+) -> tuple[bool, bool]:
+    """Aggregate ``(ego_must_yield, zone_row_valid)`` via three-valued Kleene OR.
+
+    ``True | Unknown = True``, ``False | Unknown = Unknown``. Returns
+    ``(False, False)`` if ``site.records`` is empty or no pair yields while at
+    least one pair is invalid/unknown.
+    """
+    if not site.records:
+        return (False, False)
+    saw_unknown = False
     for rec in site.records:
         bl = site.bike_links_by_req.get(rec.tls.bike_request_index)
-        if bl is not None and _pair_ego_must_yield(
+        if bl is None:
+            saw_unknown = True
+            continue
+        must_yield, valid = _pair_ego_must_yield_checked(
             site.av_link, bl, rec, tls_link_states
-        ):
-            return True
-    return False
+        )
+        if must_yield and valid:
+            return (True, True)
+        if not valid:
+            saw_unknown = True
+    if saw_unknown:
+        return (False, False)
+    return (False, True)
 
 
 def _ego_internal_pair_index(
@@ -899,6 +922,7 @@ def _evaluate_cyclist_row(
         t_exit_hi_norm=1.0,
         interval_valid=False,
         has_priority=False,
+        priority_valid=False,
     )
 
     ego_site_info = _find_ego_next_site(ctx, ego)
@@ -923,6 +947,7 @@ def _evaluate_cyclist_row(
     hits = 0
     any_inside = False
     any_priority = False
+    saw_priority_unknown = False
     d_entries: list[float] = []
     d_exits: list[float] = []
 
@@ -962,15 +987,31 @@ def _evaluate_cyclist_row(
                 d_entries.append(float(st.dist_to_connection_entry_m))
             d_exits.append(float(st.dist_to_connection_exit_m))
             bl = ego_site.bike_links_by_req.get(rec.tls.bike_request_index)
-            if bl is not None and _pair_ego_must_yield(
-                ego_site.av_link, bl, rec, tls_link_states
-            ):
-                any_priority = True
+            if bl is None:
+                saw_priority_unknown = True
+            else:
+                must_yield, valid = _pair_ego_must_yield_checked(
+                    ego_site.av_link, bl, rec, tls_link_states
+                )
+                if must_yield and valid:
+                    any_priority = True
+                elif not valid:
+                    saw_priority_unknown = True
         if cand_hit:
             hits += 1
 
     if hits == 0 or not d_entries or not d_exits:
         return invalid
+
+    if any_priority:
+        has_priority = True
+        priority_valid = True
+    elif saw_priority_unknown:
+        has_priority = False
+        priority_valid = False
+    else:
+        has_priority = False
+        priority_valid = True
 
     fraction = hits / len(conts)
     min_d_entry = 0.0 if any_inside else min(d_entries)
@@ -1003,7 +1044,8 @@ def _evaluate_cyclist_row(
         t_entry_lo_norm=float(t_entry_lo),
         t_exit_hi_norm=float(t_exit_hi),
         interval_valid=interval_valid,
-        has_priority=any_priority,
+        has_priority=has_priority,
+        priority_valid=priority_valid,
     )
 
 
@@ -1014,9 +1056,9 @@ def ego_row_features(
     *,
     range_m: float,
 ) -> np.ndarray:
-    """Compute the 14-dim ego right-of-way feature vector.
+    """Compute the 15-dim ego right-of-way feature vector.
 
-    Layout (``EGO_ROW_DIM = 14``, ``float32``):
+    Layout (``EGO_ROW_DIM = 15``, ``float32``):
     - ``[0:7]``: one-hot state of ego's controlling link at the next signal on
       its planned route (:data:`TLS_STATE_CATEGORIES`).
     - ``[7]``: ``next_zone_valid``.
@@ -1028,6 +1070,10 @@ def ego_row_features(
     - ``[12]``: along-route distance to zone exit / ``range_m`` clipped ``[0, 1]``
       (0 when invalid).
     - ``[13]``: ``ego_inside_zone``.
+    - ``[14]``: ``zone_row_valid`` (Kleene three-valued validity of
+      ``ego_must_yield`` at the downstream conflict zone; 0 when
+      ``next_zone_valid == 0`` or when no pair yields and at least one pair is
+      unknown / ``query_failed``).
     """
     out = np.zeros(EGO_ROW_DIM, dtype=np.float32)
     out[0:7] = _ego_next_signal_onehot(ctx, ego, tls_link_states)
@@ -1036,13 +1082,15 @@ def ego_row_features(
     if site_info is None:
         return out
     site, dist_entry_m, dist_exit_m, inside = site_info
+    must_yield, zone_row_valid = _site_ego_must_yield_checked(site, tls_link_states)
     out[7] = 1.0
     out[8] = 1.0 if site.is_crossing else 0.0
     out[9] = 1.0 if site.is_merging else 0.0
-    out[10] = 1.0 if _site_ego_must_yield(site, tls_link_states) else 0.0
+    out[10] = 1.0 if must_yield else 0.0
     out[11] = 0.0 if inside else _norm_clip01(dist_entry_m, range_m)
     out[12] = _norm_clip01(dist_exit_m, range_m)
     out[13] = 1.0 if inside else 0.0
+    out[14] = 1.0 if zone_row_valid else 0.0
     return out
 
 
@@ -1055,9 +1103,9 @@ def cyclist_row_features(
     range_m: float,
     horizon_s: float,
 ) -> np.ndarray:
-    """Compute the 8-dim cyclist right-of-way feature vector.
+    """Compute the 9-dim cyclist right-of-way feature vector.
 
-    Layout (``CYC_ROW_DIM = 8``, ``float32``):
+    Layout (``CYC_ROW_DIM = 9``, ``float32``):
     - ``[0]``: ``conflict_relevant`` (some static continuation from current lane
       passes a zone shared with ego's next zone, not yet passed).
     - ``[1]``: fraction of static candidate continuations hitting that zone.
@@ -1068,6 +1116,10 @@ def cyclist_row_features(
     - ``[6]``: ``interval_valid`` (0 when speed < 0.3 m/s, reversing/opposite
       heading, lane unknown, or irrelevant; then ``[4]=0`` and ``[5]=1``).
     - ``[7]``: ``cyclist_has_priority`` over ego at that zone.
+    - ``[8]``: ``priority_valid`` (Kleene three-valued validity of
+      ``cyclist_has_priority``; 0 when ``conflict_relevant == 0`` or when no
+      matched candidate yields priority and at least one is unknown /
+      ``query_failed``).
     """
     ev = _evaluate_cyclist_row(ctx, ego, cyc, tls_link_states, horizon_s=horizon_s)
     out = np.zeros(CYC_ROW_DIM, dtype=np.float32)
@@ -1079,6 +1131,7 @@ def cyclist_row_features(
     out[5] = float(ev.t_exit_hi_norm)
     out[6] = 1.0 if ev.interval_valid else 0.0
     out[7] = 1.0 if ev.has_priority else 0.0
+    out[8] = 1.0 if ev.priority_valid else 0.0
     return out
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import tempfile
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ import torch
 
 from marl_decision.algos.config import AlgoConfig
 from marl_decision.algos.networks import EntityAttnEncoder
-from marl_decision.algos.ppo import CheckpointPolicy
+from marl_decision.algos.ppo import CheckpointPolicy, MAPPOTrainer
 from marl_decision.algos.shield import PreSamplingShield
 from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
 from marl_decision.envs.observation import (
@@ -34,7 +35,9 @@ from marl_decision.envs.row_features import (
     RowContext,
     ego_row_features,
 )
+from marl_decision.envs.vec_env import SubprocAVCyclistVecEnv
 from marl_decision.utils.config import load_config
+from tests.test_utils import sumo_integration
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SOUTH_NET = REPO_ROOT / "maps" / "utbm_south.net.xml"
@@ -313,9 +316,9 @@ class TestObsM1(unittest.TestCase):
     def test_dims_obs_version_and_validation(self) -> None:
         specs = [
             (CFG_LEGACY, "legacy", 11, 9, 9, 110),
-            (CFG_M1_ROW, "m1_row", 25, 17, 17, 212),
+            (CFG_M1_ROW, "m1_row", 26, 18, 18, 224),
             (CFG_M1_REL, "m1_rel", 11, 9, 9, 110),
-            (CFG_M1_ROW_REL, "m1_row_rel", 25, 17, 17, 212),
+            (CFG_M1_ROW_REL, "m1_row_rel", 26, 18, 18, 224),
         ]
         state_dims = set()
         for cfg_path, ver, edim, cdim, vdim, odim in specs:
@@ -356,19 +359,19 @@ class TestObsM1(unittest.TestCase):
             self.assertEqual(o_leg[:11].tobytes(), o_row[:11].tobytes())
             for k in range(b_legacy.config.max_cyclists):
                 lb = 11 + k * 9
-                rb = 25 + k * 17
+                rb = b_row.ego_dim + k * b_row.cyclist_slot_dim
                 self.assertEqual(o_leg[lb : lb + 9].tobytes(), o_row[rb : rb + 9].tobytes())
             for m in range(b_legacy.config.max_vehicles):
                 lb = 11 + 6 * 9 + m * 9
-                rb = 25 + 6 * 17 + m * 17
+                rb = b_row.ego_dim + 6 * b_row.cyclist_slot_dim + m * b_row.vehicle_slot_dim
                 self.assertEqual(o_leg[lb : lb + 9].tobytes(), o_row[rb : rb + 9].tobytes())
-                self.assertTrue(np.all(o_row[rb + 9 : rb + 17] == 0.0))
+                self.assertTrue(np.all(o_row[rb + 9 : rb + b_row.vehicle_slot_dim] == 0.0))
 
             s_leg = b_legacy.build_state(snap, (1058.0, 5049.0))
             for other in (b_row, b_rel, b_row_rel):
                 self.assertEqual(s_leg.tobytes(), other.build_state(snap, (1058.0, 5049.0)).tobytes())
 
-        # EntityAttnEncoder parses both legacy (110) and M1 row (212) unchanged.
+        # EntityAttnEncoder parses both legacy (110) and M1 row (224) unchanged.
         sample_snap, aid = snaps[-1]
         for b in (b_legacy, b_row):
             enc = EntityAttnEncoder(
@@ -385,10 +388,12 @@ class TestObsM1(unittest.TestCase):
     def test_shield_masks_identical_legacy_vs_m1_row(self) -> None:
         cases, _ = _load_golden_cases()
         b_legacy = self._make_builder(CFG_LEGACY)
-        b_row = self._make_builder(CFG_M1_ROW)
+        builders = [self._make_builder(c) for c in (CFG_M1_ROW, CFG_M1_REL, CFG_M1_ROW_REL)]
 
-        ckpt = torch.load(str(SMOOTH9_CKPT), map_location="cpu", weights_only=False)
-        algo_cfgs = [AlgoConfig(use_shield=True), AlgoConfig.from_dict(ckpt["algo_config"])]
+        algo_cfgs = [
+            AlgoConfig(use_shield=True),
+            AlgoConfig.from_dict(load_config(REPO_ROOT / "configs/algo/ours_south_nolag.yaml")),
+        ]
         snaps = [(_build_snapshot_from_case(c), c["agent_id"]) for c in cases]
         snaps.append((_build_real_conflict_snapshot(num_irrelevant=3), "av_0"))
         env_mask = np.ones(9, dtype=bool)
@@ -406,19 +411,23 @@ class TestObsM1(unittest.TestCase):
             )
             sh_row = PreSamplingShield(
                 algo_cfg,
-                obs_dim=b_row.obs_dim,
+                obs_dim=b_legacy.shield_obs_dim,
                 num_actions=9,
-                ego_dim=b_row.ego_dim,
-                max_cyclists=b_row.config.max_cyclists,
-                max_vehicles=b_row.config.max_vehicles,
+                ego_dim=b_legacy.shield_ego_dim,
+                max_cyclists=b_legacy.shield_max_cyclists,
+                max_vehicles=b_legacy.config.max_vehicles,
             )
             for snap, aid in snaps:
                 sh_leg.reset_hysteresis()
                 sh_row.reset_hysteresis()
                 m_leg = sh_leg.evaluate_masks(b_legacy.build_obs(snap, aid), env_mask, agent_ids=[aid])
-                m_row = sh_row.evaluate_masks(b_row.build_obs(snap, aid), env_mask, agent_ids=[aid])
-                for a, b in zip(m_leg, m_row):
-                    self.assertEqual(a.tobytes(), b.tobytes())
+                for builder in builders:
+                    sh_row.reset_hysteresis()
+                    row = builder.build_shield_obs(snap, aid)
+                    np.testing.assert_array_equal(row, b_legacy.build_obs(snap, aid))
+                    m_row = sh_row.evaluate_masks(row, env_mask, agent_ids=[aid])
+                    for a, b in zip(m_leg, m_row):
+                        self.assertEqual(a.tobytes(), b.tobytes())
 
     def test_relevance_ordering_and_fallback_to_nearest(self) -> None:
         b_legacy = self._make_builder(CFG_LEGACY)
@@ -442,8 +451,8 @@ class TestObsM1(unittest.TestCase):
         self.assertFalse(any(abs(v - expected_slot0_rel_long) < 1e-5 for v in nearest_rel_longs))
         # Under relevance (both m1_rel and m1_row_rel), cyc_rel jumps into slot 0 while keeping max_cyclists=6.
         self.assertAlmostEqual(float(o_rel[11 + 1]), expected_slot0_rel_long, places=5)
-        self.assertAlmostEqual(float(o_row_rel[25 + 1]), expected_slot0_rel_long, places=5)
-        self.assertEqual(float(o_row_rel[25 + 9]), 1.0)  # conflict_relevant flag == 1.0
+        self.assertAlmostEqual(float(o_row_rel[b_row_rel.ego_dim + 1]), expected_slot0_rel_long, places=5)
+        self.assertEqual(float(o_row_rel[b_row_rel.ego_dim + 9]), 1.0)  # conflict_relevant flag == 1.0
         self.assertEqual(b_rel.config.max_cyclists, 6)
         self.assertEqual(b_row_rel.config.max_cyclists, 6)
 
@@ -619,8 +628,166 @@ class TestObsM1(unittest.TestCase):
                 env._ensure_row_context_loaded(required=True)
                 self.assertEqual(spy.call_count, 1)
 
+    def _trainer(self, builder: ObservationBuilder, agents=("av_0",)) -> MAPPOTrainer:
+        layout = builder.obs_layout
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(2034)
+            return MAPPOTrainer(
+                obs_dim=layout.obs_dim, state_dim=builder.state_dim, num_actions=9,
+                obs_layout=layout, ego_dim=layout.ego_dim, max_cyclists=layout.max_cyclists,
+                max_vehicles=layout.max_vehicles, agent_ids=agents,
+                algo_cfg=AlgoConfig(use_shield=True, use_entity_attn=True, use_recurrent=True,
+                                    rollout_steps=8, device="cpu"),
+            )
+
+    def test_strict_checkpoint_layout_and_explicit_eval_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            for src, dst in ((CFG_LEGACY, CFG_M1_REL), (CFG_M1_ROW, CFG_M1_ROW_REL)):
+                b = self._make_builder(src)
+                trainer = self._trainer(b)
+                ckpt = trainer.save_checkpoint(Path(td) / "policy.pt")
+                env = AVCyclistParallelEnv(load_config(dst))
+                self.addCleanup(env.close)
+                same = self._trainer(b)
+                meta = same.load_checkpoint(ckpt)["env_meta"]
+                self.assertEqual(meta["obs_version"], b.obs_version)
+                self.assertEqual(meta["cyclist_slot_order"], "nearest")
+                self.assertEqual(meta["shield_obs_dim"], 110)
+                policy = CheckpointPolicy.from_path(ckpt)
+                other = self._trainer(env.obs_builder)
+                with self.assertRaisesRegex(ValueError, "obs_version"):
+                    policy.configure_env(env)
+                for load in (other.load_checkpoint, other.load_weights_only):
+                    with self.assertRaisesRegex(ValueError, "obs_version"):
+                        load(ckpt)
+                policy.configure_env(env, allow_slot_order_change=True)
+                bad = load_config(dst)
+                bad["observation"]["shield_cyclist_slot_order"] = "relevance"
+                changed_shield = AVCyclistParallelEnv(bad)
+                self.addCleanup(changed_shield.close)
+                with self.assertRaisesRegex(ValueError, "shield_cyclist_slot_order"):
+                    policy.configure_env(changed_shield, allow_slot_order_change=True)
+
+    def test_pre_m1_checkpoint_defaults_to_legacy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            trainer = self._trainer(self._make_builder(CFG_LEGACY))
+            path = trainer.save_checkpoint(Path(td) / "old.pt")
+            raw = torch.load(path, map_location="cpu", weights_only=False)
+            raw["env_meta"] = {k: raw["env_meta"][k] for k in (
+                "obs_dim", "ego_dim", "state_dim", "max_cyclists", "max_vehicles", "num_actions"
+            )}
+            torch.save(raw, path)
+            with self.assertRaisesRegex(ValueError, "obs_version"):
+                CheckpointPolicy.from_path(path)
+            raw["checkpoint_schema_version"] = 2
+            torch.save(raw, path)
+            policy = CheckpointPolicy.from_path(path)
+            self.assertEqual(policy.obs_layout.obs_version, "legacy")
+            for cfg in (CFG_LEGACY, CFG_M1_REL, CFG_M1_ROW):
+                env = AVCyclistParallelEnv(load_config(cfg))
+                self.addCleanup(env.close)
+                if cfg == CFG_LEGACY:
+                    policy.configure_env(env)
+                else:
+                    with self.assertRaises(ValueError):
+                        policy.configure_env(env)
+
+    def test_real_policy_uses_independent_shield_rows(self) -> None:
+        snap = _build_real_conflict_snapshot(num_irrelevant=6, include_relevant=True)
+        mask = np.ones(9, dtype=bool)
+        with tempfile.TemporaryDirectory() as td:
+            for cfg in (CFG_M1_REL, CFG_M1_ROW_REL):
+                env = AVCyclistParallelEnv(load_config(cfg))
+                self.addCleanup(env.close)
+                b = env.obs_builder
+                trainer = self._trainer(b)
+                path = trainer.save_checkpoint(Path(td) / "policy.pt")
+                policy = CheckpointPolicy.from_path(path)
+                policy.configure_env(env)
+                row = b.build_obs(snap, "av_0")
+                sh = b.build_shield_obs(snap, "av_0")
+                self.assertFalse(np.array_equal(row, sh))
+                np.testing.assert_array_equal(sh, self._make_builder(CFG_LEGACY).build_obs(snap, "av_0"))
+                infos = {"av_0": {"shield_obs": sh, "action_mask": mask, "active": True}}
+                policy.select_actions({"av_0": row}, infos)
+                np.testing.assert_array_equal(policy.shield.last_obs, sh[None, :])
+                policy.select_action(row, mask, shield_obs=sh)
+                np.testing.assert_array_equal(policy.shield.last_obs, sh)
+                policy.explain_step(row, mask, shield_obs=sh)
+                np.testing.assert_array_equal(policy.shield.last_obs, sh)
+                with self.assertRaisesRegex(ValueError, "shield_obs"):
+                    policy.select_actions({"av_0": row}, {})
+                with self.assertRaisesRegex(ValueError, "shield_obs"):
+                    policy.select_action(row, mask, shield_obs=sh[:-1])
+
+    @sumo_integration
+    def test_rollout_shield_cursor_across_reset_single_and_vec(self) -> None:
+        """Exercise actual collectors and automatic resets without an optimizer step."""
+        cfg = load_config(CFG_M1_ROW_REL)
+        cfg["scenario"].update(max_steps=2, depart_window_s=1.0)
+        cfg["observation"]["shield_max_cyclists"] = 8
+        base = AVCyclistParallelEnv(cfg, backend="libsumo", control_mode="rl")
+        self.addCleanup(base.close)
+        for parallel in (False, True):
+            env = SubprocAVCyclistVecEnv(cfg, num_envs=2) if parallel else base
+            try:
+                trainer = self._trainer(base.obs_builder, env.possible_agents)
+                self.assertEqual(trainer.shield.obs_dim, 128)
+                original = trainer.shield.get_shield_mask
+                checks = []
+
+                def verify(rows, *args, **kwargs):
+                    if parallel:
+                        expected = env.last_shield_obs.reshape(-1, 128)
+                    else:
+                        expected = np.stack([
+                            trainer._cur_infos[a]["shield_obs"] for a in trainer.agent_ids
+                        ])
+                    np.testing.assert_array_equal(rows, expected)
+                    checks.append(np.any(rows))
+                    return original(rows, *args, **kwargs)
+
+                with patch.object(trainer.shield, "get_shield_mask", side_effect=verify):
+                    buf = trainer.collect_rollout(env)
+                self.assertTrue(any(checks))
+                self.assertEqual(len(checks), 4 if parallel else 8)
+                self.assertEqual(buf.obs.shape[-1], 224)
+                self.assertEqual(trainer.update_count, 0)
+            finally:
+                env.close()
+
+    @sumo_integration
+    @unittest.skipUnless(SMOOTH9_CKPT.is_file(), "Optional local Smooth9 integration checkpoint")
+    def test_seed2034_live_relevance_keeps_nearest_shield(self) -> None:
+        legacy = AVCyclistParallelEnv(load_config(CFG_LEGACY), backend="libsumo")
+        env = AVCyclistParallelEnv(load_config(CFG_M1_REL), backend="libsumo")
+        self.addCleanup(legacy.close)
+        self.addCleanup(env.close)
+        controller = CheckpointPolicy.from_path(SMOOTH9_CKPT)
+        probe = CheckpointPolicy.from_path(SMOOTH9_CKPT)
+        controller.configure_env(legacy)
+        probe.configure_env(env, allow_slot_order_change=True)
+        controller.reset(seed=2034)
+        probe.reset(seed=2034)
+        obs, infos = env.reset(seed=2034)
+        for step in range(114):
+            nearest = legacy.obs_builder.build_all_obs(env._last_snapshot, list(obs))
+            actions = controller.select_actions(nearest, infos)
+            probe.select_actions(obs, infos)
+            if step >= 110:
+                active = [a for a in obs if infos[a]["active"]]
+                i = active.index("av_8")
+                self.assertFalse(np.array_equal(obs["av_8"], nearest["av_8"]))
+                for model in (controller, probe):
+                    shield = model.shield
+                    np.testing.assert_array_equal(shield.last_obs[i], nearest["av_8"])
+                    allowed = (infos["av_8"]["action_mask"] & shield.last_safety_mask[i]
+                               & shield.last_recovery_mask[i])
+                    np.testing.assert_array_equal(np.flatnonzero(allowed), [0, 3, 4, 8])
+            obs, _, _, _, infos = env.step(actions)
+
+    @unittest.skipUnless(SMOOTH9_CKPT.is_file(), "Optional local Smooth9 integration checkpoint")
     def test_smooth9_checkpoint_compatibility(self) -> None:
-        self.assertTrue(SMOOTH9_CKPT.exists(), f"Missing Smooth9 checkpoint: {SMOOTH9_CKPT}")
         policy = CheckpointPolicy.from_path(SMOOTH9_CKPT, device="cpu")
         self.assertEqual(policy.obs_dim, 110)
 
@@ -632,7 +799,7 @@ class TestObsM1(unittest.TestCase):
             policy.configure_env(env_row)
         msg = str(ctx.exception)
         self.assertIn("obs_dim=110", msg)
-        self.assertIn("obs_dim=212", msg)
+        self.assertIn("obs_dim=224", msg)
 
 
 if __name__ == "__main__":

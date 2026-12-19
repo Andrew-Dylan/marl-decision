@@ -79,14 +79,13 @@ class PreSamplingShield:
         self.enabled = bool(cfg.use_shield if enabled is None else enabled)
         self.use_belief = bool(cfg.use_belief)
         self.belief_dim = int(cfg.belief_dim if belief_dim is None else belief_dim)
-        self.obs_dim = int(obs_dim)
         self.num_actions = int(num_actions)
-        self.ego_dim = int(ego_dim)
-        self.max_cyclists = int(max_cyclists)
-        self.max_vehicles = int(max_vehicles)
-        total_slots = max(1, self.max_cyclists + self.max_vehicles)
-        rem = self.obs_dim - self.ego_dim
-        self.slot_dim = rem // total_slots if rem > 0 and rem % total_slots == 0 else 9
+        self.configure_obs_layout(
+            obs_dim=obs_dim,
+            ego_dim=ego_dim,
+            max_cyclists=max_cyclists,
+            max_vehicles=max_vehicles,
+        )
         self.max_speed = float(max_speed)
         self.perception_range = float(perception_range)
         self.ttc_horizon = float(ttc_horizon)
@@ -102,6 +101,7 @@ class PreSamplingShield:
         self.motor_vehicle_gating = bool(cfg.shield_motor_vehicle_gating)
         self.hysteresis_steps = max(0, int(cfg.shield_hysteresis_steps))
         self._hyst_state: dict[str, tuple[int, int]] = {}
+        self.last_obs: np.ndarray | None = None
         self.last_safety_mask: np.ndarray | None = None
         self.last_recovery_mask: np.ndarray | None = None
         self.last_recovery_blocked_mask: np.ndarray | None = None
@@ -151,6 +151,23 @@ class PreSamplingShield:
     def _block(self, mask_row: np.ndarray, action_indices: tuple[int, ...]) -> None:
         block_actions(mask_row, action_indices, self.num_actions)
 
+    def configure_obs_layout(
+        self,
+        *,
+        obs_dim: int,
+        ego_dim: int,
+        max_cyclists: int,
+        max_vehicles: int,
+    ) -> None:
+        """Update observation dimensions decoded by the shield (decoupled Actor/Shield support)."""
+        self.obs_dim = int(obs_dim)
+        self.ego_dim = int(ego_dim)
+        self.max_cyclists = int(max_cyclists)
+        self.max_vehicles = int(max_vehicles)
+        total_slots = max(1, self.max_cyclists + self.max_vehicles)
+        rem = self.obs_dim - self.ego_dim
+        self.slot_dim = rem // total_slots if rem > 0 and rem % total_slots == 0 else 9
+
     def reset_hysteresis(self, agent_ids: Sequence[str] | None = None) -> None:
         """Clear per-agent longitudinal mask hysteresis state at episode boundaries."""
         if agent_ids is None:
@@ -184,6 +201,9 @@ class PreSamplingShield:
             return ones, ones.copy(), ones.copy()
 
         obs_arr = np.asarray(obs, dtype=np.float32)
+        if obs_arr.ndim not in (1, 2) or obs_arr.shape[-1] != self.obs_dim:
+            raise ValueError(f"Expected shield_obs width {self.obs_dim}, got {obs_arr.shape}")
+        self.last_obs = obs_arr
         is_1d = obs_arr.ndim == 1
         obs_2d = obs_arr[None, :] if is_1d else obs_arr
         env_2d = env_b[None, :] if (is_1d and env_b.ndim == 1) else env_b

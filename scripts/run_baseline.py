@@ -69,6 +69,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Path to trained .pt checkpoint (required when --policy checkpoint).",
     )
     parser.add_argument(
+        "--allow-slot-order-change",
+        action="store_true",
+        help="Explicitly evaluate a checkpoint with another actor cyclist order. "
+             "All other layout fields, including the shield selection, must match.",
+    )
+    parser.add_argument(
         "--stochastic",
         action="store_true",
         help="Sample stochastically from checkpoint policy instead of deterministic argmax.",
@@ -723,7 +729,13 @@ def _collect_xai_context(
                 )
             )
 
-    vis_cycs.sort(key=lambda it: (it[0], it[1]))
+    # Match the actor's slot order even when the shield uses a different set.
+    visible_by_id = {item[1]: item for item in vis_cycs}
+    vis_cycs = [
+        visible_by_id[vid] for _, vid, _, _ in env.obs_builder.select_visible_cyclists(
+            snap, agent_id, _prepared_occluders=prep
+        ) if vid in visible_by_id
+    ]
     veh_list.sort(key=lambda it: (it[0], it[1]))
 
     b_target = compute_polar_hidden_belief_target(
@@ -768,6 +780,7 @@ def _build_policy_for_env(
     stochastic: bool = False,
     shield_motor_vehicle_gating: bool | None = None,
     use_shield_override: bool | None = None,
+    allow_slot_order_change: bool = False,
 ) -> RandomPolicy | IDMPolicy | OccludedIDMPolicy | CheckpointPolicy:
     if policy_name == "random":
         policy: RandomPolicy | IDMPolicy | OccludedIDMPolicy | CheckpointPolicy = RandomPolicy(
@@ -791,7 +804,10 @@ def _build_policy_for_env(
         raise ValueError(
             f"Unsupported policy '{policy_name}'. Expected 'random', 'idm', 'occluded_idm', or 'checkpoint'."
         )
-    policy.configure_env(env)
+    if isinstance(policy, CheckpointPolicy):
+        policy.configure_env(env, allow_slot_order_change=allow_slot_order_change)
+    else:
+        policy.configure_env(env)
     return policy
 
 
@@ -807,6 +823,7 @@ def _eval_worker_run_chunk(
     stochastic: bool,
     shield_motor_vehicle_gating: bool | None,
     use_shield_override: bool | None,
+    allow_slot_order_change: bool = False,
 ) -> None:
     """Isolated spawn worker evaluating a slice of episode seeds with its own libsumo instance."""
     os.environ["OMP_NUM_THREADS"] = "1"
@@ -832,6 +849,7 @@ def _eval_worker_run_chunk(
             stochastic=stochastic,
             shield_motor_vehicle_gating=shield_motor_vehicle_gating,
             use_shield_override=use_shield_override,
+            allow_slot_order_change=allow_slot_order_change,
         )
         num_avs = len(env.possible_agents)
 
@@ -971,6 +989,7 @@ def evaluate_baseline(
     stochastic: bool = False,
     shield_motor_vehicle_gating: bool | None = None,
     use_shield_override: bool | None = None,
+    allow_slot_order_change: bool = False,
     export_xai_path: str | Path | None = None,
     xai_max_frames: int = 2000,
     verbose: bool = True,
@@ -1069,6 +1088,7 @@ def evaluate_baseline(
                         bool(stochastic),
                         shield_motor_vehicle_gating,
                         use_shield_override,
+                        allow_slot_order_change,
                     ),
                     daemon=True,
                 )
@@ -1151,6 +1171,7 @@ def evaluate_baseline(
             stochastic=stochastic,
             shield_motor_vehicle_gating=shield_motor_vehicle_gating,
             use_shield_override=use_shield_override,
+            allow_slot_order_change=allow_slot_order_change,
         )
     except Exception:
         env.close()
@@ -1230,6 +1251,7 @@ def evaluate_baseline(
                             xai_rec = policy.explain_step(
                                 a_obs,
                                 a_info.get("action_mask"),
+                                shield_obs=a_info.get("shield_obs"),
                                 agent_id=aid,
                                 active=a_active,
                                 action_names=env.action_names,
@@ -1241,6 +1263,7 @@ def evaluate_baseline(
                             actions[aid] = policy.select_action(
                                 a_obs,
                                 a_info.get("action_mask"),
+                                shield_obs=a_info.get("shield_obs"),
                                 agent_id=aid,
                                 active=a_active,
                             )
@@ -1710,6 +1733,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         stochastic=args.stochastic,
         shield_motor_vehicle_gating=sh_motor_override,
         use_shield_override=args.use_shield_override,
+        allow_slot_order_change=args.allow_slot_order_change,
         export_xai_path=args.export_xai_json,
         xai_max_frames=args.xai_max_frames,
         verbose=True,
@@ -1774,6 +1798,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             shield_motor_vehicle_gating=sh_motor_override,
             use_shield_override=args.use_shield_override,
         )
+        if args.allow_slot_order_change:
+            eval_cfg_obj["allow_slot_order_change"] = True
         manifest = build_experiment_manifest(
             config_obj=eval_cfg_obj,
             training_seed=inferred_train_seed,
@@ -1790,6 +1816,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "stochastic": bool(args.stochastic),
                 "shield_motor_vehicle_gating": sh_motor_override,
                 "use_shield_override": args.use_shield_override,
+                "allow_slot_order_change": args.allow_slot_order_change,
                 "algo_signature": algo_signature,
                 "train_config_hash": train_config_hash,
             },

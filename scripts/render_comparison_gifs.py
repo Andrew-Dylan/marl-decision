@@ -202,6 +202,7 @@ def _collect_episode_frames(
                 rec = policy.explain_step(
                     a_obs,
                     info.get("action_mask"),
+                    shield_obs=info.get("shield_obs"),
                     agent_id=aid,
                     active=active,
                     action_names=env.action_names,

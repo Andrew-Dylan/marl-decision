@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 import math
 from typing import Any
 
@@ -22,9 +22,10 @@ def _clamp(value: float, lo: float, hi: float) -> float:
     return lo if value < lo else (hi if value > hi else value)
 
 _GREEN_OR_OFF_TLS_STATES = frozenset({"G", "g", "O", "o"})
+VALID_OBS_VERSIONS: tuple[str, ...] = ("legacy", "m1_row", "m1_rel", "m1_row_rel")
 VALID_CYCLIST_SLOT_ORDERS: tuple[str, ...] = ("nearest", "relevance")
-EGO_ROW_FEATURE_DIM: int = 14
-CYC_ROW_FEATURE_DIM: int = 8
+EGO_ROW_FEATURE_DIM: int = 15
+CYC_ROW_FEATURE_DIM: int = 9
 
 
 def _validate_cyclist_slot_order(order: Any) -> str:
@@ -35,6 +36,25 @@ def _validate_cyclist_slot_order(order: Any) -> str:
             f"Expected one of {VALID_CYCLIST_SLOT_ORDERS}."
         )
     return normalized
+
+
+def _validate_shield_max_cyclists(val: Any) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(
+            f"shield_max_cyclists must be a positive int or None, got bool {val!r}."
+        )
+    if isinstance(val, float) and (not math.isfinite(val) or val != math.trunc(val)):
+        raise ValueError(
+            f"shield_max_cyclists must be a positive int or None, got {val!r}."
+        )
+    parsed = int(val)
+    if parsed <= 0:
+        raise ValueError(
+            f"shield_max_cyclists must be > 0 or None, got {val!r}."
+        )
+    return parsed
 
 
 @dataclass
@@ -60,10 +80,24 @@ class ObservationConfig:
     los_num_rays: int = DEFAULT_LOS_NUM_RAYS
     row_features: bool = False
     cyclist_slot_order: str = "nearest"
+    shield_cyclist_slot_order: str = "nearest"
+    shield_max_cyclists: int | None = None
 
     def __post_init__(self) -> None:
         self.row_features = bool(self.row_features)
         self.cyclist_slot_order = _validate_cyclist_slot_order(self.cyclist_slot_order)
+        self.shield_cyclist_slot_order = _validate_cyclist_slot_order(
+            self.shield_cyclist_slot_order
+        )
+        self.shield_max_cyclists = _validate_shield_max_cyclists(self.shield_max_cyclists)
+
+    @property
+    def resolved_shield_max_cyclists(self) -> int:
+        return (
+            self.max_cyclists
+            if self.shield_max_cyclists is None
+            else int(self.shield_max_cyclists)
+        )
 
     @classmethod
     def from_dict(
@@ -100,6 +134,12 @@ class ObservationConfig:
             row_features=bool(obs_cfg.get("row_features", False)),
             cyclist_slot_order=_validate_cyclist_slot_order(
                 obs_cfg.get("cyclist_slot_order", "nearest")
+            ),
+            shield_cyclist_slot_order=_validate_cyclist_slot_order(
+                obs_cfg.get("shield_cyclist_slot_order", "nearest")
+            ),
+            shield_max_cyclists=_validate_shield_max_cyclists(
+                obs_cfg.get("shield_max_cyclists", None)
             ),
         )
 
@@ -1485,6 +1525,77 @@ def collect_snapshot(
     )
 
 
+@dataclass(frozen=True)
+class ObservationLayout:
+    """Actor and shield input contract. Pre-M1 checkpoints used shared nearest slots."""
+
+    obs_dim: int
+    ego_dim: int
+    max_cyclists: int
+    max_vehicles: int
+    obs_version: str
+    cyclist_slot_order: str
+    shield_obs_dim: int
+    shield_ego_dim: int
+    shield_max_cyclists: int
+    shield_cyclist_slot_order: str
+
+    def __post_init__(self) -> None:
+        if self.obs_version not in VALID_OBS_VERSIONS:
+            raise ValueError(f"Unknown obs_version: {self.obs_version!r}")
+        expected = "relevance" if self.obs_version in ("m1_rel", "m1_row_rel") else "nearest"
+        if self.cyclist_slot_order != expected:
+            raise ValueError(f"cyclist_slot_order inconsistent with obs_version={self.obs_version}")
+        if self.shield_cyclist_slot_order not in VALID_CYCLIST_SLOT_ORDERS:
+            raise ValueError("Invalid shield_cyclist_slot_order")
+
+    @classmethod
+    def legacy(cls, obs_dim: int, ego_dim: int, max_cyclists: int, max_vehicles: int) -> ObservationLayout:
+        return cls(
+            obs_dim, ego_dim, max_cyclists, max_vehicles, "legacy", "nearest",
+            obs_dim, ego_dim, max_cyclists, "nearest",
+        )
+
+    @classmethod
+    def from_checkpoint(cls, meta: Mapping[str, Any]) -> ObservationLayout:
+        if "obs_version" not in meta and not any(
+            k.startswith("shield_") or k == "cyclist_slot_order" for k in meta
+        ):
+            return cls.legacy(
+                int(meta["obs_dim"]), int(meta.get("ego_dim", 11)),
+                int(meta.get("max_cyclists", 4)), int(meta.get("max_vehicles", 5)),
+            )
+        try:
+            return cls(**{f.name: meta[f.name] for f in fields(cls)})
+        except KeyError as exc:
+            raise ValueError(f"Incomplete checkpoint observation layout: missing {exc}") from exc
+
+    @property
+    def actor_dimensions(self) -> tuple[int, int, int, int]:
+        return self.obs_dim, self.ego_dim, self.max_cyclists, self.max_vehicles
+
+    @property
+    def shared(self) -> bool:
+        return (
+            self.obs_dim == self.shield_obs_dim
+            and self.ego_dim == self.shield_ego_dim
+            and self.max_cyclists == self.shield_max_cyclists
+            and self.cyclist_slot_order == self.shield_cyclist_slot_order
+        )
+
+    def check_compatible(self, other: ObservationLayout, *, allow_slot_order_change: bool = False) -> None:
+        same_features = self.obs_version.startswith("m1_row") == other.obs_version.startswith("m1_row")
+        for spec in fields(self):
+            key = spec.name
+            if allow_slot_order_change and same_features and key in ("obs_version", "cyclist_slot_order"):
+                continue
+            if getattr(self, key) != getattr(other, key):
+                raise ValueError(
+                    f"Observation layout mismatch: {key}={getattr(self, key)!r} "
+                    f"vs {getattr(other, key)!r} ({self.obs_version} vs {other.obs_version})"
+                )
+
+
 class ObservationBuilder:
     """Builds fixed-size ego-centric local observations and zone-relative global CTDE states.
 
@@ -1505,8 +1616,8 @@ class ObservationBuilder:
     CYCLIST_FEATURES: int = 6
     VEHICLE_FEATURES: int = 6
     NEIGHBOR_KINEMATIC_EXTRA_FEATURES: int = 3  # [cos_dtheta, sin_dtheta, clip(accel/5.0, -1, 1)]
-    EGO_ROW_FEATURES: int = EGO_ROW_FEATURE_DIM  # 14 right-of-way features (M1)
-    CYC_ROW_FEATURES: int = CYC_ROW_FEATURE_DIM  # 8 cyclist right-of-way features (M1); vehicles zero-padded
+    EGO_ROW_FEATURES: int = EGO_ROW_FEATURE_DIM  # 15 right-of-way features (M1)
+    CYC_ROW_FEATURES: int = CYC_ROW_FEATURE_DIM  # 9 cyclist right-of-way features (M1); vehicles zero-padded
     GLOBAL_AV_FEATURES: int = 6
     GLOBAL_CYCLIST_FEATURES: int = 6
     GLOBAL_HDV_FEATURES: int = 5   # [exists, (x - cx)/scale, (y - cy)/scale, vx/15.0, vy/15.0]
@@ -1522,6 +1633,12 @@ class ObservationBuilder:
         self.config.cyclist_slot_order = _validate_cyclist_slot_order(
             self.config.cyclist_slot_order
         )
+        self.config.shield_cyclist_slot_order = _validate_cyclist_slot_order(
+            self.config.shield_cyclist_slot_order
+        )
+        self.config.shield_max_cyclists = _validate_shield_max_cyclists(
+            self.config.shield_max_cyclists
+        )
         self.row_context = row_context
 
     @property
@@ -1529,7 +1646,51 @@ class ObservationBuilder:
         return bool(
             self.config.row_features
             or self.config.cyclist_slot_order == "relevance"
+            or self.config.shield_cyclist_slot_order == "relevance"
         )
+
+    @property
+    def shield_ego_dim(self) -> int:
+        """Kinematic + turn/TLS ego dimension passed to PreSamplingShield (no RoW)."""
+        return (
+            self.BASE_EGO_FEATURES
+            + (self.TURN_INTENT_FEATURES if self.config.include_turn_intent else 0)
+            + (self.TLS_FEATURES if self.config.include_tls_features else 0)
+        )
+
+    @property
+    def shield_slot_dim(self) -> int:
+        """Kinematic neighbor slot dimension passed to PreSamplingShield (no RoW)."""
+        extra = (
+            self.NEIGHBOR_KINEMATIC_EXTRA_FEATURES
+            if self.config.include_neighbor_heading_accel
+            else 0
+        )
+        return self.CYCLIST_FEATURES + extra
+
+    @property
+    def shield_max_cyclists(self) -> int:
+        return self.config.resolved_shield_max_cyclists
+
+    @property
+    def shield_obs_dim(self) -> int:
+        return (
+            self.shield_ego_dim
+            + self.shield_max_cyclists * self.shield_slot_dim
+            + self.config.max_vehicles * self.shield_slot_dim
+        )
+
+    @property
+    def obs_layout(self) -> ObservationLayout:
+        return ObservationLayout(
+            self.obs_dim, self.ego_dim, self.config.max_cyclists, self.config.max_vehicles,
+            self.obs_version, self.config.cyclist_slot_order, self.shield_obs_dim,
+            self.shield_ego_dim, self.shield_max_cyclists, self.config.shield_cyclist_slot_order,
+        )
+
+    @property
+    def actor_and_shield_share_obs(self) -> bool:
+        return self.obs_layout.shared
 
     @property
     def obs_version(self) -> str:
@@ -1590,37 +1751,165 @@ class ObservationBuilder:
             + self.config.max_global_tls * self.GLOBAL_TLS_FEATURES
         )
 
-    def build_obs(
+    def _require_row_features(self) -> tuple[Any, Any, Any]:
+        if self.row_context is None:
+            raise ValueError(
+                f"obs_version='{self.obs_version}' requires row_context "
+                "(pass RowContext.from_net_file(net_path) to ObservationBuilder)."
+            )
+        from marl_decision.envs.row_features import (
+            CYC_ROW_DIM,
+            EGO_ROW_DIM,
+            cyclist_relevance_key,
+            cyclist_row_features,
+            ego_row_features,
+        )
+
+        if EGO_ROW_DIM != self.EGO_ROW_FEATURES or CYC_ROW_DIM != self.CYC_ROW_FEATURES:
+            raise ValueError(
+                f"Row feature dim mismatch: observation expects ({self.EGO_ROW_FEATURES}, "
+                f"{self.CYC_ROW_FEATURES}), row_features provides ({EGO_ROW_DIM}, {CYC_ROW_DIM})."
+            )
+        return ego_row_features, cyclist_row_features, cyclist_relevance_key
+
+    def select_visible_cyclists(
         self,
         snapshot: SimSnapshot,
         agent_id: str,
         *,
+        slot_order: str | None = None,
+        max_cyclists: int | None = None,
+        _prepared_occluders: tuple[PreparedOccluder, ...] | None = None,
+    ) -> list[tuple[float, str, VehicleState, float]]:
+        """Filter in-range/visible cyclists and sort by ``slot_order`` (no truncation if max_cyclists=0)."""
+        cyclists, _ = self._local_candidates(
+            snapshot, agent_id, slot_order=slot_order, _prepared_occluders=_prepared_occluders
+        )
+        limit = self.config.max_cyclists if max_cyclists is None else int(max_cyclists)
+        return cyclists[:limit] if limit > 0 else cyclists
+
+    def _local_candidates(
+        self,
+        snapshot: SimSnapshot,
+        agent_id: str,
+        *,
+        slot_order: str | None,
+        _prepared_occluders: tuple[PreparedOccluder, ...] | None,
+    ) -> tuple[list[tuple[float, str, VehicleState, float]], list[tuple[float, str, VehicleState]]]:
+        """Reuse the same visibility, tie-breaks and slot ordering for actors, shields and XAI."""
+        order = _validate_cyclist_slot_order(
+            self.config.cyclist_slot_order if slot_order is None else slot_order
+        )
+        use_relevance = order == "relevance"
+        cyc_rel_key_fn: Any = None
+        if use_relevance:
+            _, _, cyc_rel_key_fn = self._require_row_features()
+
+        ego = snapshot.vehicles.get(agent_id)
+        if ego is None:
+            return [], []
+
+        r_range = max(float(self.config.perception_range), 1e-6)
+        ttc_h = max(float(self.config.ttc_horizon), 1e-6)
+        r_sq = r_range * r_range
+        ego_x = ego.x
+        ego_y = ego.y
+        cyc_vclass = self.config.cyclist_vclass
+
+        prepared_occ: tuple[PreparedOccluder, ...] = ()
+        vis_map: dict[tuple[str, str], bool] | None = None
+        if self.config.cyclist_los_occlusion:
+            prepared_occ = (
+                prepare_occluders(
+                    snapshot.vehicles.values(),
+                    cyclist_vclass=cyc_vclass,
+                )
+                if _prepared_occluders is None
+                else _prepared_occluders
+            )
+            vis_key = (
+                r_range,
+                float(self.config.los_min_vis_ratio),
+                int(self.config.los_num_rays),
+                cyc_vclass,
+            )
+            vis_map = snapshot._cyc_vis_cache.get(vis_key)
+            if vis_map is None:
+                vis_map = {}
+                snapshot._cyc_vis_cache[vis_key] = vis_map
+
+        cyclist_candidates: list[tuple[float, str, VehicleState, float]] = []
+        vehicle_candidates: list[tuple[float, str, VehicleState]] = []
+        for vid, other in snapshot.vehicles.items():
+            if vid == agent_id:
+                continue
+            dx = other.x - ego_x
+            dy = other.y - ego_y
+            if dx * dx + dy * dy > r_sq:
+                continue
+            dist = math.hypot(dx, dy)
+            if other.vclass != cyc_vclass:
+                vehicle_candidates.append((dist, vid, other))
+                continue
+            vis_ratio_val = 1.0
+            if self.config.cyclist_los_occlusion:
+                vis = compute_cyclist_visibility_prepared(
+                    ego,
+                    other,
+                    prepared_occ,
+                    perception_range=r_range,
+                    min_vis_ratio=self.config.los_min_vis_ratio,
+                    num_rays=self.config.los_num_rays,
+                )
+                if vis_map is not None:
+                    vis_map[(agent_id, vid)] = bool(vis.visible)
+                if not vis.visible:
+                    continue
+                vis_ratio_val = float(vis.vis_ratio)
+            cyclist_candidates.append((dist, vid, other, vis_ratio_val))
+
+        if use_relevance:
+            cyclist_candidates.sort(
+                key=lambda item: cyc_rel_key_fn(
+                    self.row_context,
+                    ego,
+                    item[2],
+                    snapshot.tls_link_states,
+                    euclid_dist=item[0],
+                    horizon_s=ttc_h,
+                )
+            )
+        else:
+            cyclist_candidates.sort(key=lambda item: (item[0], item[1]))
+        vehicle_candidates.sort(key=lambda item: (item[0], item[1]))
+        return cyclist_candidates, vehicle_candidates
+
+    def _build_obs_vector(
+        self,
+        snapshot: SimSnapshot,
+        agent_id: str,
+        *,
+        include_row_features: bool,
+        cyc_slot_order: str,
+        max_cyclists: int,
         _prepared_occluders: tuple[PreparedOccluder, ...] | None = None,
     ) -> np.ndarray:
-        """Build 100% ego-centric relative local observation for ``agent_id``.
+        use_row_features = bool(include_row_features)
+        if use_row_features:
+            ego_row_fn, cyc_row_fn, _ = self._require_row_features()
 
-        Returns a zero vector of shape ``(obs_dim,)`` if ``agent_id`` is not currently
-        present in ``snapshot.vehicles`` (e.g., waiting for staggered departure or finished).
-        """
-        obs = np.zeros(self.obs_dim, dtype=np.float32)
-        use_row_features = bool(self.config.row_features)
-        slot_order = _validate_cyclist_slot_order(self.config.cyclist_slot_order)
-        use_relevance = slot_order == "relevance"
-        needs_row = use_row_features or use_relevance
-        if needs_row:
-            if self.row_context is None:
-                raise ValueError(
-                    f"obs_version='{self.obs_version}' requires row_context "
-                    "(pass RowContext.from_net_file(net_path) to ObservationBuilder)."
-                )
-            from marl_decision.envs.row_features import (
-                CYC_ROW_DIM,
-                EGO_ROW_DIM,
-                cyclist_relevance_key,
-                cyclist_row_features,
-                ego_row_features,
-            )
+        include_extra = self.config.include_neighbor_heading_accel
+        ego_dim = self.shield_ego_dim + (self.EGO_ROW_FEATURES if use_row_features else 0)
+        cyc_row_offset = self.CYCLIST_FEATURES + (
+            self.NEIGHBOR_KINEMATIC_EXTRA_FEATURES if include_extra else 0
+        )
+        cyc_stride = cyc_row_offset + (self.CYC_ROW_FEATURES if use_row_features else 0)
+        veh_stride = self.VEHICLE_FEATURES + (
+            self.NEIGHBOR_KINEMATIC_EXTRA_FEATURES if include_extra else 0
+        ) + (self.CYC_ROW_FEATURES if use_row_features else 0)
+        out_dim = ego_dim + max_cyclists * cyc_stride + self.config.max_vehicles * veh_stride
 
+        obs = np.zeros(out_dim, dtype=np.float32)
         ego = snapshot.vehicles.get(agent_id)
         if ego is None:
             return obs
@@ -1654,14 +1943,14 @@ class ObservationBuilder:
             obs[offset + 1] = 1.0 if ego.tls_is_green_or_none else 0.0
             offset += self.TLS_FEATURES
         if use_row_features:
-            ego_row = ego_row_features(
+            ego_row = ego_row_fn(
                 self.row_context,
                 ego,
                 snapshot.tls_link_states,
                 range_m=r_range,
             )
-            obs[offset : offset + EGO_ROW_DIM] = ego_row
-            offset += EGO_ROW_DIM
+            obs[offset : offset + self.EGO_ROW_FEATURES] = ego_row
+            offset += self.EGO_ROW_FEATURES
 
         # Ego heading frame basis vectors (precomputed in VehicleState.__post_init__)
         fx = ego._ux
@@ -1672,89 +1961,13 @@ class ObservationBuilder:
         ego_vx = float(ego.vx) if ego.vx is not None else ego.speed * fx
         ego_vy = float(ego.vy) if ego.vy is not None else ego.speed * fy
 
-        cyclist_candidates: list[tuple[float, str, VehicleState, float]] = []
-        vehicle_candidates: list[tuple[float, str, VehicleState]] = []
-        prepared_occ: tuple[PreparedOccluder, ...] = ()
-        if self.config.cyclist_los_occlusion:
-            prepared_occ = (
-                prepare_occluders(
-                    snapshot.vehicles.values(),
-                    cyclist_vclass=self.config.cyclist_vclass,
-                )
-                if _prepared_occluders is None
-                else _prepared_occluders
-            )
-
-        r_sq = r_range * r_range
-        ego_x = ego.x
-        ego_y = ego.y
-        cyc_vclass = self.config.cyclist_vclass
-        vis_map: dict[tuple[str, str], bool] | None = None
-        if self.config.cyclist_los_occlusion:
-            vis_key = (
-                r_range,
-                float(self.config.los_min_vis_ratio),
-                int(self.config.los_num_rays),
-                cyc_vclass,
-            )
-            vis_map = snapshot._cyc_vis_cache.get(vis_key)
-            if vis_map is None:
-                vis_map = {}
-                snapshot._cyc_vis_cache[vis_key] = vis_map
-        for vid, other in snapshot.vehicles.items():
-            if vid == agent_id:
-                continue
-            dx = other.x - ego_x
-            dy = other.y - ego_y
-            if dx * dx + dy * dy > r_sq:
-                continue
-            dist = math.hypot(dx, dy)
-            if other.vclass == cyc_vclass:
-                vis_ratio_val = 1.0
-                if self.config.cyclist_los_occlusion:
-                    vis = compute_cyclist_visibility_prepared(
-                        ego,
-                        other,
-                        prepared_occ,
-                        perception_range=r_range,
-                        min_vis_ratio=self.config.los_min_vis_ratio,
-                        num_rays=self.config.los_num_rays,
-                    )
-                    if vis_map is not None:
-                        vis_map[(agent_id, vid)] = bool(vis.visible)
-                    if not vis.visible:
-                        continue
-                    vis_ratio_val = float(vis.vis_ratio)
-                cyclist_candidates.append((dist, vid, other, vis_ratio_val))
-            else:
-                vehicle_candidates.append((dist, vid, other))
-
-        if use_relevance:
-            cyclist_candidates.sort(
-                key=lambda item: cyclist_relevance_key(
-                    self.row_context,
-                    ego,
-                    item[2],
-                    snapshot.tls_link_states,
-                    euclid_dist=item[0],
-                    horizon_s=ttc_h,
-                )
-            )
-        else:
-            cyclist_candidates.sort(key=lambda item: (item[0], item[1]))
-        vehicle_candidates.sort(key=lambda item: (item[0], item[1]))
-
-        cyc_stride = self.cyclist_slot_dim
-        veh_stride = self.vehicle_slot_dim
-        include_extra = self.config.include_neighbor_heading_accel
-        cyc_row_offset = (
-            self.CYCLIST_FEATURES
-            + (self.NEIGHBOR_KINEMATIC_EXTRA_FEATURES if include_extra else 0)
+        cyclist_candidates, vehicle_candidates = self._local_candidates(
+            snapshot, agent_id, slot_order=cyc_slot_order, _prepared_occluders=_prepared_occluders
         )
 
-        # Top-Kc nearest visible cyclists: 6 dims in v1, 9 dims in v2 (+ cos_dtheta, sin_dtheta, accel/5.0)
+        # Top-Kc visible cyclists: 6 dims in v1, 9 dims in v2 (+ cos_dtheta, sin_dtheta, accel/5.0)
         for slot_idx, (_, _, cyc, vis_ratio_val) in enumerate(
-            cyclist_candidates[: self.config.max_cyclists]
+            cyclist_candidates[:max_cyclists]
         ):
             dx = cyc.x - ego.x
             dy = cyc.y - ego.y
@@ -1789,7 +2002,7 @@ class ObservationBuilder:
                 obs[base + 7] = ofx * lx + ofy * ly
                 obs[base + 8] = _clamp(cyc.accel / 5.0, -1.0, 1.0)
             if use_row_features:
-                cyc_row = cyclist_row_features(
+                cyc_row = cyc_row_fn(
                     self.row_context,
                     ego,
                     cyc,
@@ -1797,9 +2010,9 @@ class ObservationBuilder:
                     range_m=r_range,
                     horizon_s=ttc_h,
                 )
-                obs[base + cyc_row_offset : base + cyc_row_offset + CYC_ROW_DIM] = cyc_row
+                obs[base + cyc_row_offset : base + cyc_row_offset + self.CYC_ROW_FEATURES] = cyc_row
 
-        offset += self.config.max_cyclists * cyc_stride
+        offset += max_cyclists * cyc_stride
 
         # Top-Kv nearest other vehicles: 6 dims in v1, 9 dims in v2 (+ cos_dtheta, sin_dtheta, accel/5.0)
         for slot_idx, (_, _, veh) in enumerate(vehicle_candidates[: self.config.max_vehicles]):
@@ -1830,6 +2043,69 @@ class ObservationBuilder:
                 obs[base + 8] = _clamp(veh.accel / 5.0, -1.0, 1.0)
 
         return obs
+
+    def build_obs(
+        self,
+        snapshot: SimSnapshot,
+        agent_id: str,
+        *,
+        _prepared_occluders: tuple[PreparedOccluder, ...] | None = None,
+    ) -> np.ndarray:
+        """Build 100% ego-centric relative local observation for ``agent_id``.
+
+        Returns a zero vector of shape ``(obs_dim,)`` if ``agent_id`` is not currently
+        present in ``snapshot.vehicles`` (e.g., waiting for staggered departure or finished).
+        """
+        return self._build_obs_vector(
+            snapshot,
+            agent_id,
+            include_row_features=bool(self.config.row_features),
+            cyc_slot_order=self.config.cyclist_slot_order,
+            max_cyclists=self.config.max_cyclists,
+            _prepared_occluders=_prepared_occluders,
+        )
+
+    def build_shield_obs(
+        self,
+        snapshot: SimSnapshot,
+        agent_id: str,
+        *,
+        _prepared_occluders: tuple[PreparedOccluder, ...] | None = None,
+    ) -> np.ndarray:
+        """Build decoupled kinematic+TLS observation for ``PreSamplingShield`` (never includes RoW)."""
+        if self.actor_and_shield_share_obs:
+            return self.build_obs(
+                snapshot,
+                agent_id,
+                _prepared_occluders=_prepared_occluders,
+            )
+        return self._build_obs_vector(
+            snapshot,
+            agent_id,
+            include_row_features=False,
+            cyc_slot_order=self.config.shield_cyclist_slot_order,
+            max_cyclists=self.shield_max_cyclists,
+            _prepared_occluders=_prepared_occluders,
+        )
+
+    def build_all_shield_obs(
+        self,
+        snapshot: SimSnapshot,
+        agent_ids: Sequence[str],
+        *,
+        _prepared_occluders: tuple[PreparedOccluder, ...] | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Build decoupled ``PreSamplingShield`` observations for all ``agent_ids``."""
+        prepared_occ: tuple[PreparedOccluder, ...] | None = _prepared_occluders
+        if prepared_occ is None and self.config.cyclist_los_occlusion and snapshot.vehicles:
+            prepared_occ = prepare_occluders(
+                snapshot.vehicles.values(),
+                cyclist_vclass=self.config.cyclist_vclass,
+            )
+        return {
+            aid: self.build_shield_obs(snapshot, aid, _prepared_occluders=prepared_occ)
+            for aid in agent_ids
+        }
 
     def build_all_obs(
         self, snapshot: SimSnapshot, agent_ids: Sequence[str]

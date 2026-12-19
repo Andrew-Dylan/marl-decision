@@ -116,6 +116,27 @@ def _pack_state_arrays(
     return obs_arr, g_state, env_mask_arr, active_arr, belief_targets
 
 
+def _pack_shield_obs_array(
+    infos_dict: Mapping[str, Mapping[str, Any]],
+    agent_ids: tuple[str, ...],
+    *,
+    shield_obs_dim: int,
+    share_obs: bool,
+) -> np.ndarray | None:
+    if share_obs:
+        return None
+    out = np.zeros((len(agent_ids), int(shield_obs_dim)), dtype=np.float32)
+    for i, aid in enumerate(agent_ids):
+        info = infos_dict.get(aid, {})
+        sh_obs = info.get("shield_obs")
+        if sh_obs is None and not info.get("active", False):
+            continue
+        if np.shape(sh_obs) != (shield_obs_dim,):
+            raise ValueError(f"Missing or malformed shield_obs for {aid}, expected ({shield_obs_dim},)")
+        out[i] = sh_obs
+    return out
+
+
 def _vec_worker_main(
     remote: Connection,
     parent_remote: Connection,
@@ -149,6 +170,8 @@ def _vec_worker_main(
         obs_dim = int(env.obs_builder.obs_dim)
         state_dim = int(env.obs_builder.state_dim)
         num_actions = int(env.num_actions)
+        shield_obs_dim = int(env.shield_obs_dim)
+        share_obs = bool(env.obs_builder.actor_and_shield_share_obs)
 
         meta = {
             "obs_dim": obs_dim,
@@ -162,6 +185,12 @@ def _vec_worker_main(
             "perception_range": float(env.obs_config.perception_range),
             "ttc_horizon": float(env.obs_config.ttc_horizon),
             "action_names": list(env.action_names),
+            "obs_version": str(env.obs_version),
+            "obs_layout": env.obs_builder.obs_layout,
+            "shield_obs_dim": shield_obs_dim,
+            "shield_ego_dim": int(env.shield_ego_dim),
+            "shield_max_cyclists": int(env.shield_max_cyclists),
+            "actor_and_shield_share_obs": share_obs,
         }
 
         while True:
@@ -185,7 +214,13 @@ def _vec_worker_main(
                     use_belief=use_belief,
                     belief_dim=belief_dim,
                 )
-                remote.send(("ok", packed))
+                r_sh_obs = _pack_shield_obs_array(
+                    infos_d,
+                    agent_ids,
+                    shield_obs_dim=shield_obs_dim,
+                    share_obs=share_obs,
+                )
+                remote.send(("ok", (*packed, r_sh_obs)))
             elif cmd == "step":
                 action_vec, next_reset_seed = payload
                 step_agents = list(env.agents)
@@ -245,12 +280,24 @@ def _vec_worker_main(
                         use_belief=use_belief,
                         belief_dim=belief_dim,
                     )
+                    cur_shield_obs = _pack_shield_obs_array(
+                        r_infos_d,
+                        agent_ids,
+                        shield_obs_dim=shield_obs_dim,
+                        share_obs=share_obs,
+                    )
                 else:
                     ep_m = None
                     cur_obs = next_obs_arr
                     cur_g_state = next_g_state
                     cur_env_mask = next_env_mask_arr
                     cur_active = post_active_arr
+                    cur_shield_obs = _pack_shield_obs_array(
+                        next_infos_d,
+                        agent_ids,
+                        shield_obs_dim=shield_obs_dim,
+                        share_obs=share_obs,
+                    )
                     if use_belief:
                         cur_belief = _compute_belief_targets_worker(
                             getattr(env, "_last_snapshot", None),
@@ -283,6 +330,7 @@ def _vec_worker_main(
                             cur_env_mask,
                             cur_active if ep_done else None,
                             cur_belief,
+                            cur_shield_obs,
                         ),
                     )
                 )
@@ -384,6 +432,17 @@ class SubprocAVCyclistVecEnv:
         self.perception_range: float = float(meta0["perception_range"])
         self.ttc_horizon: float = float(meta0["ttc_horizon"])
         self.action_names: list[str] = list(meta0["action_names"])
+        self.obs_layout = meta0["obs_layout"]
+        self.obs_version: str = str(meta0.get("obs_version", "legacy"))
+        self.shield_obs_dim: int = int(meta0.get("shield_obs_dim", self.obs_dim))
+        self.shield_ego_dim: int = int(meta0.get("shield_ego_dim", self.ego_dim))
+        self.shield_max_cyclists: int = int(
+            meta0.get("shield_max_cyclists", self.max_cyclists)
+        )
+        self.actor_and_shield_share_obs: bool = bool(
+            meta0.get("actor_and_shield_share_obs", True)
+        )
+        self.last_shield_obs: np.ndarray | None = None
 
     def _recv_checked(self, remote: Connection) -> Any:
         try:
@@ -411,6 +470,10 @@ class SubprocAVCyclistVecEnv:
         env_masks = np.stack([res[2] for res in results], axis=0)
         actives = np.stack([res[3] for res in results], axis=0)
         belief_targets = np.stack([res[4] for res in results], axis=0)
+        if self.actor_and_shield_share_obs:
+            self.last_shield_obs = obs
+        else:
+            self.last_shield_obs = np.stack([res[5] for res in results], axis=0)
         return obs, g_states, env_masks, actives, belief_targets
 
     def step_async(
@@ -443,6 +506,14 @@ class SubprocAVCyclistVecEnv:
         next_obs = np.stack([res[0] for res in results], axis=0)
         next_gs = np.stack([res[1] for res in results], axis=0)
         post_act = np.stack([res[7] for res in results], axis=0)
+        cur_obs = np.stack(
+            [res[10] if res[10] is not None else res[0] for res in results], axis=0
+        )
+        if self.actor_and_shield_share_obs:
+            cur_shield_obs = cur_obs
+        else:
+            cur_shield_obs = np.stack([res[15] for res in results], axis=0)
+        self.last_shield_obs = cur_shield_obs
         return {
             "next_obs": next_obs,
             "next_global_states": next_gs,
@@ -454,7 +525,8 @@ class SubprocAVCyclistVecEnv:
             "post_active": post_act,
             "ep_done": np.asarray([bool(res[8]) for res in results], dtype=bool),
             "episode_metrics": [res[9] for res in results],
-            "cur_obs": np.stack([res[10] if res[10] is not None else res[0] for res in results], axis=0),
+            "cur_obs": cur_obs,
+            "cur_shield_obs": cur_shield_obs,
             "cur_global_states": np.stack([res[11] if res[11] is not None else res[1] for res in results], axis=0),
             "cur_env_masks": np.stack([res[12] for res in results], axis=0),
             "cur_active": np.stack([res[13] if res[13] is not None else res[7] for res in results], axis=0),

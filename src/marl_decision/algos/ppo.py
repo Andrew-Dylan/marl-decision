@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import asdict
 import math
 from pathlib import Path
 from typing import Any
@@ -25,9 +26,10 @@ from marl_decision.algos.config import (
 from marl_decision.algos.networks import ActorCriticPolicy, ensure_feasible_mask_torch
 from marl_decision.algos.shield import LagrangianMultiplier, PreSamplingShield
 from marl_decision.algos.stubs import ensure_feasible_mask_np
+from marl_decision.envs.observation import ObservationLayout
 from marl_decision.provenance import compute_config_hash, get_git_provenance
 
-CHECKPOINT_SCHEMA_VERSION: int = 2
+CHECKPOINT_SCHEMA_VERSION: int = 3
 
 
 def _compute_shield_imitation_loss(
@@ -124,6 +126,29 @@ def _validate_ckpt_schema(ckpt_schema: str, algo_cfg: AlgoConfig) -> str:
     return ckpt_schema
 
 
+def _checkpoint_layout(ckpt: Mapping[str, Any]) -> ObservationLayout:
+    meta = ckpt["env_meta"]
+    if int(ckpt.get("checkpoint_schema_version", 1)) >= 3 and "obs_version" not in meta:
+        raise ValueError("Missing obs_version in versioned checkpoint")
+    return ObservationLayout.from_checkpoint(meta)
+
+
+def _shield_input(
+    actor_obs: np.ndarray,
+    shield_obs: np.ndarray | None,
+    layout: ObservationLayout,
+    *,
+    enabled: bool,
+) -> np.ndarray:
+    """Never silently substitute reordered actor slots for an independent shield input."""
+    if not enabled or layout.shared:
+        return actor_obs
+    expected = (*actor_obs.shape[:-1], layout.shield_obs_dim)
+    if shield_obs is None or np.shape(shield_obs) != expected:
+        raise ValueError(f"{layout.obs_version} requires shield_obs of shape {expected}, got {np.shape(shield_obs)}")
+    return np.asarray(shield_obs, dtype=np.float32)
+
+
 class CheckpointPolicy:
     """Inference wrapper for trained IPPO/MAPPO checkpoints (MLP, GRU, EntityAttn-GRU, M3+M4)."""
 
@@ -141,6 +166,7 @@ class CheckpointPolicy:
         ego_dim: int,
         max_cyclists: int,
         max_vehicles: int,
+        obs_layout: ObservationLayout | None = None,
         schema_version: str = SCHEMA_VERSION,
         stochastic: bool = False,
         device: str = "cpu",
@@ -155,19 +181,24 @@ class CheckpointPolicy:
         self.ego_dim = int(ego_dim)
         self.max_cyclists = int(max_cyclists)
         self.max_vehicles = int(max_vehicles)
+        dims = (self.obs_dim, self.ego_dim, self.max_cyclists, self.max_vehicles)
+        self.obs_layout = obs_layout or ObservationLayout.legacy(*dims)
+        if dims != self.obs_layout.actor_dimensions:
+            raise ValueError("Actor dimensions do not match obs_layout")
         self.schema_version = str(schema_version)
         self.stochastic = bool(stochastic)
         self.device = torch.device(device)
         self.shield = PreSamplingShield(
             algo_cfg,
-            obs_dim=self.obs_dim,
+            obs_dim=self.obs_layout.shield_obs_dim,
             num_actions=self.num_actions,
-            ego_dim=self.ego_dim,
-            max_cyclists=self.max_cyclists,
+            ego_dim=self.obs_layout.shield_ego_dim,
+            max_cyclists=self.obs_layout.shield_max_cyclists,
             max_vehicles=self.max_vehicles,
         )
         if shield_state is not None:
             self.shield.load_state_dict(shield_state, restore_calibration_history=False)
+        self._runtime_layout = self.obs_layout
         self._rnn_states: dict[str, torch.Tensor] = {}
         self._ep_active_decisions: int = 0
         self._ep_shield_interventions: int = 0
@@ -226,12 +257,13 @@ class CheckpointPolicy:
             max_cyclists=max_cyclists,
             max_vehicles=max_vehicles,
             schema_version=ckpt_schema,
+            obs_layout=_checkpoint_layout(ckpt),
             stochastic=stochastic,
             device=device,
             shield_state=ckpt.get("shield_state"),
         )
 
-    def configure_env(self, env: Any) -> None:
+    def configure_env(self, env: Any, *, allow_slot_order_change: bool = False) -> None:
         """Switch env to ``rl`` mode and strictly verify observation/action dimensions."""
         if hasattr(env, "set_control_mode"):
             env.set_control_mode("rl")
@@ -263,6 +295,9 @@ class CheckpointPolicy:
                     "EntityAttn slot layout mismatch between checkpoint and environment config."
                 )
 
+        layout = env.obs_builder.obs_layout
+        self.obs_layout.check_compatible(layout, allow_slot_order_change=allow_slot_order_change)
+        self._runtime_layout = layout
         self.shield.max_speed = float(getattr(env, "max_speed", self.shield.max_speed))
         self.shield.perception_range = float(env.obs_config.perception_range)
         self.shield.ttc_horizon = float(env.obs_config.ttc_horizon)
@@ -334,6 +369,7 @@ class CheckpointPolicy:
         action_mask: np.ndarray | None = None,
         *,
         agent_id: str = "default",
+        shield_obs: np.ndarray | None = None,
         active: bool = True,
         return_xai: bool = False,
         action_names: Sequence[str] | None = None,
@@ -377,7 +413,7 @@ class CheckpointPolicy:
             torch.sigmoid(b_logits_t[0]).cpu().numpy() if b_logits_t is not None else None
         )
         mask_info = self.shield.evaluate_masks_detailed(
-            obs_np,
+            _shield_input(obs_np, shield_obs, self._runtime_layout, enabled=self.shield.enabled),
             env_mask_np,
             belief_probs=belief_probs_np,
             agent_ids=(agent_id,),
@@ -504,12 +540,14 @@ class CheckpointPolicy:
         action_mask: np.ndarray | None = None,
         *,
         agent_id: str = "default",
+        shield_obs: np.ndarray | None = None,
         active: bool = True,
     ) -> int:
         action, _ = self._step_internal(
             obs,
             action_mask,
             agent_id=agent_id,
+            shield_obs=shield_obs,
             active=active,
             return_xai=False,
         )
@@ -522,6 +560,7 @@ class CheckpointPolicy:
         action_mask: np.ndarray | None = None,
         *,
         agent_id: str = "default",
+        shield_obs: np.ndarray | None = None,
         active: bool = True,
         action_names: Sequence[str] | None = None,
     ) -> dict[str, Any]:
@@ -530,6 +569,7 @@ class CheckpointPolicy:
             obs,
             action_mask,
             agent_id=agent_id,
+            shield_obs=shield_obs,
             active=active,
             return_xai=True,
             action_names=action_names,
@@ -547,6 +587,7 @@ class CheckpointPolicy:
         active_aids: list[str] = []
         active_obs_list: list[np.ndarray] = []
         active_mask_list: list[np.ndarray] = []
+        shield_rows: list[np.ndarray] = []
         active_rnn_list: list[torch.Tensor] = []
 
         for aid, obs in observations.items():
@@ -564,6 +605,10 @@ class CheckpointPolicy:
 
             active_aids.append(aid)
             active_obs_list.append(np.asarray(obs, dtype=np.float32))
+            if self.shield.enabled and not self._runtime_layout.shared:
+                shield_rows.append(_shield_input(
+                    active_obs_list[-1], info.get("shield_obs"), self._runtime_layout, enabled=True
+                ))
             active_mask_list.append(
                 np.ones((self.num_actions,), dtype=bool)
                 if mask is None
@@ -592,7 +637,7 @@ class CheckpointPolicy:
             torch.sigmoid(b_logits_t).cpu().numpy() if b_logits_t is not None else None
         )
         mask_info = self.shield.evaluate_masks_detailed(
-            obs_batch_np,
+            np.stack(shield_rows) if shield_rows else obs_batch_np,
             env_mask_batch_np,
             belief_probs=belief_probs_np,
             agent_ids=active_aids,
@@ -669,6 +714,7 @@ class MAPPOTrainer:
         ego_dim: int = 11,
         max_cyclists: int = 4,
         max_vehicles: int = 5,
+        obs_layout: ObservationLayout | None = None,
         seed: int = 42,
     ) -> None:
         self.obs_dim = int(obs_dim)
@@ -680,16 +726,20 @@ class MAPPOTrainer:
         self.ego_dim = int(ego_dim)
         self.max_cyclists = int(max_cyclists)
         self.max_vehicles = int(max_vehicles)
+        dims = (self.obs_dim, self.ego_dim, self.max_cyclists, self.max_vehicles)
+        self.obs_layout = obs_layout or ObservationLayout.legacy(*dims)
+        if dims != self.obs_layout.actor_dimensions:
+            raise ValueError("Actor dimensions do not match obs_layout")
         self.config = algo_cfg
         self.device = torch.device(algo_cfg.device)
         self.rng = np.random.default_rng(seed)
 
         self.shield = PreSamplingShield(
             algo_cfg,
-            obs_dim=self.obs_dim,
+            obs_dim=self.obs_layout.shield_obs_dim,
             num_actions=self.num_actions,
-            ego_dim=self.ego_dim,
-            max_cyclists=self.max_cyclists,
+            ego_dim=self.obs_layout.shield_ego_dim,
+            max_cyclists=self.obs_layout.shield_max_cyclists,
             max_vehicles=self.max_vehicles,
         )
         self.lagrangian = LagrangianMultiplier(
@@ -787,6 +837,7 @@ class MAPPOTrainer:
         # Persistent vectorized rollout cursor (allocated lazily when num_envs > 1)
         self._vec_num_envs: int = 0
         self._vec_obs: np.ndarray | None = None
+        self._vec_shield_obs: np.ndarray | None = None
         self._vec_g_states: np.ndarray | None = None
         self._vec_env_masks: np.ndarray | None = None
         self._vec_active: np.ndarray | None = None
@@ -869,6 +920,7 @@ class MAPPOTrainer:
 
         self._vec_num_envs = 0
         self._vec_obs = None
+        self._vec_shield_obs = None
         self._vec_g_states = None
         self._vec_env_masks = None
         self._vec_active = None
@@ -892,6 +944,7 @@ class MAPPOTrainer:
         obs, g_states, env_masks, actives, belief_targets = vec_env.reset(init_seeds)
         self._vec_num_envs = num_envs
         self._vec_obs = obs
+        self._vec_shield_obs = getattr(vec_env, "last_shield_obs", None)
         self._vec_g_states = g_states
         self._vec_env_masks = env_masks
         self._vec_active = actives
@@ -937,6 +990,7 @@ class MAPPOTrainer:
         self._rollout_ep_costs = []
         self._rollout_ep_coll_costs = []
 
+        self.obs_layout.check_compatible(vec_env.obs_layout)
         self.shield.max_speed = float(getattr(vec_env, "max_speed", self.shield.max_speed))
         self.shield.perception_range = float(
             getattr(vec_env, "perception_range", self.shield.perception_range)
@@ -987,8 +1041,11 @@ class MAPPOTrainer:
                     if b_logits_t is not None
                     else np.zeros((batch_n, self.config.belief_dim), dtype=np.float32)
                 )
+                shield_input = _shield_input(
+                    obs_e, self._vec_shield_obs, self.obs_layout, enabled=self.shield.enabled
+                )
                 shield_mask_flat = self.shield.get_shield_mask(
-                    obs_flat,
+                    shield_input.reshape(batch_n, -1),
                     env_mask_flat,
                     belief_probs=belief_probs_flat if b_logits_t is not None else None,
                     active_mask=was_active_flat,
@@ -1179,6 +1236,7 @@ class MAPPOTrainer:
                     ).astype(np.float32)
 
             self._vec_obs = step_out["cur_obs"]
+            self._vec_shield_obs = step_out.get("cur_shield_obs")
             self._vec_g_states = step_out["cur_global_states"]
             self._vec_env_masks = step_out["cur_env_masks"]
             self._vec_active = step_out["cur_active"]
@@ -1266,6 +1324,7 @@ class MAPPOTrainer:
         self.shield.perception_range = float(env.obs_config.perception_range)
         self.shield.ttc_horizon = float(env.obs_config.ttc_horizon)
 
+        self.obs_layout.check_compatible(env.obs_builder.obs_layout)
         if self._cur_obs is None or not env.agents:
             self._start_episode(env)
 
@@ -1275,6 +1334,11 @@ class MAPPOTrainer:
             obs_arr = np.zeros((self.num_agents, self.obs_dim), dtype=np.float32)
             env_mask_arr = np.ones((self.num_agents, self.num_actions), dtype=bool)
             was_active_arr = np.zeros((self.num_agents,), dtype=bool)
+            separate_shield = self.shield.enabled and not self.obs_layout.shared
+            shield_input = (
+                np.zeros((self.num_agents, self.shield.obs_dim), dtype=np.float32)
+                if separate_shield else obs_arr
+            )
 
             for i, aid in enumerate(self.agent_ids):
                 if aid in self._cur_obs:
@@ -1283,6 +1347,10 @@ class MAPPOTrainer:
                 if "action_mask" in info:
                     env_mask_arr[i] = np.asarray(info["action_mask"], dtype=bool)
                 was_active_arr[i] = bool(info.get("active", False))
+                if separate_shield and was_active_arr[i]:
+                    shield_input[i] = _shield_input(
+                        obs_arr[i], info.get("shield_obs"), self.obs_layout, enabled=True
+                    )
 
             if self.config.use_belief:
                 step_belief_targets = compute_batch_belief_targets(
@@ -1317,7 +1385,7 @@ class MAPPOTrainer:
                     else np.zeros((self.num_agents, self.config.belief_dim), dtype=np.float32)
                 )
                 shield_mask_arr = self.shield.get_shield_mask(
-                    obs_arr,
+                    shield_input,
                     env_mask_arr,
                     belief_probs=belief_probs_np if b_logits_t is not None else None,
                     active_mask=was_active_arr,
@@ -2244,12 +2312,9 @@ class MAPPOTrainer:
             "config_hash": compute_config_hash(self.config.to_dict()),
             "algo_config": self.config.to_dict(),
             "env_meta": {
-                "obs_dim": self.obs_dim,
+                **asdict(self.obs_layout),
                 "state_dim": self.state_dim,
                 "num_actions": self.num_actions,
-                "ego_dim": self.ego_dim,
-                "max_cyclists": self.max_cyclists,
-                "max_vehicles": self.max_vehicles,
             },
             "model_state_dict": self.policy.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
@@ -2273,6 +2338,7 @@ class MAPPOTrainer:
         """Full resume load: restores model, optimizer (strict), shield+calibration history, Lagrangian, counters, and RNG."""
         ckpt = torch.load(str(path), map_location=self.device, weights_only=False)
         _validate_ckpt_schema(str(ckpt.get("schema_version", "")), self.config)
+        self.obs_layout.check_compatible(_checkpoint_layout(ckpt))
         self.policy.load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" not in ckpt or ckpt["optimizer_state_dict"] is None:
             raise ValueError(
@@ -2324,6 +2390,7 @@ class MAPPOTrainer:
         """
         ckpt = torch.load(str(path), map_location=self.device, weights_only=False)
         _validate_ckpt_schema(str(ckpt.get("schema_version", "")), self.config)
+        self.obs_layout.check_compatible(_checkpoint_layout(ckpt))
         self.policy.load_state_dict(ckpt["model_state_dict"])
         if (
             not self.shield.static_calib

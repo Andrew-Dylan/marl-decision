@@ -130,7 +130,7 @@ def _mock_relevance_key(
 
 
 class _SyntheticShadowM1Builder:
-    """Minimal builder emitting [legacy ego 11 | RoW 14 | 6*(legacy cyc 9 | RoW 8) | 5*17]."""
+    """Minimal builder emitting [legacy ego 11 | RoW 15 | 6*(legacy cyc 9 | RoW 9) | 5*18]."""
 
     def __init__(
         self,
@@ -171,6 +171,9 @@ class _SyntheticShadowM1Builder:
             + self.config.max_vehicles * self.vehicle_slot_dim
         )
 
+    def build_shield_obs(self, snapshot: SimSnapshot, agent_id: str) -> np.ndarray:
+        return self.base_builder.build_shield_obs(snapshot, agent_id)
+
     def build_obs(self, snapshot: SimSnapshot, agent_id: str) -> np.ndarray:
         out = np.zeros(self.obs_dim, dtype=np.float32)
         ego = snapshot.vehicles.get(agent_id)
@@ -181,7 +184,7 @@ class _SyntheticShadowM1Builder:
         leg_cyc = self.base_builder.cyclist_slot_dim
         out[:leg_ego] = legacy[:leg_ego]
 
-        # Ego RoW block (14 dims)
+        # Ego RoW block (15 dims)
         tls_idx = DEFAULT_TLS_CATEGORIES.index(self.tls_category)
         out[leg_ego + tls_idx] = 1.0
         out[leg_ego + 7] = self.next_zone_valid
@@ -190,6 +193,7 @@ class _SyntheticShadowM1Builder:
             out[leg_ego + 10] = 1.0  # ego must yield
             out[leg_ego + 11] = 0.25
             out[leg_ego + 12] = 0.40
+            out[leg_ego + 14] = 1.0
 
         selected = compute_shadow_selected_cyclists_ordered(
             snapshot,
@@ -218,6 +222,7 @@ class _SyntheticShadowM1Builder:
             out[row + 5] = 0.5 if iv_valid > 0.5 else 1.0
             out[row + 6] = iv_valid
             out[row + 7] = is_rel
+            out[row + 8] = is_rel
             if self.leak_cyclist_route:
                 out[row + 4] = float(len(cyc.route) + cyc.route_index) * 0.1
         return out
@@ -331,23 +336,23 @@ class TestRowFeatureValidityTracker(unittest.TestCase):
         self.assertIsNone(d0["interval_valid_0_rate"])
 
         # Obs 1: query_failed, next_zone_valid=0, 1 relevant cyclist with interval_valid=0
-        o1 = np.zeros(212, dtype=np.float32)
+        o1 = np.zeros(224, dtype=np.float32)
         o1[11 + 6] = 1.0  # query_failed
-        o1[25 + 0] = 1.0  # slot 0 visible
-        o1[25 + 9 + 0] = 1.0  # conflict_relevant
-        o1[25 + 9 + 6] = 0.0  # interval_valid=0
-        o1[25 + 9 + 7] = 1.0  # cyclist_has_priority
+        o1[26 + 0] = 1.0  # slot 0 visible
+        o1[26 + 9 + 0] = 1.0  # conflict_relevant
+        o1[26 + 9 + 6] = 0.0  # interval_valid=0
+        o1[26 + 9 + 7] = 1.0  # cyclist_has_priority
         vt.record(o1)
 
         # Obs 2: no_light, next_zone_valid=1 (crossing, must_yield), 1 irrelevant cyclist iv=1
-        o2 = np.zeros(212, dtype=np.float32)
+        o2 = np.zeros(224, dtype=np.float32)
         o2[11 + 5] = 1.0  # no_light
         o2[11 + 7] = 1.0  # next_zone_valid
         o2[11 + 8] = 1.0  # crossing
         o2[11 + 10] = 1.0  # ego_must_yield
-        o2[25 + 0] = 1.0  # slot 0 visible
-        o2[25 + 9 + 0] = 0.0  # irrelevant
-        o2[25 + 9 + 6] = 1.0  # interval_valid=1
+        o2[26 + 0] = 1.0  # slot 0 visible
+        o2[26 + 9 + 0] = 0.0  # irrelevant
+        o2[26 + 9 + 6] = 1.0  # interval_valid=1
         vt.record(o2)
 
         d = vt.to_dict()

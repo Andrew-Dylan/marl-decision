@@ -93,7 +93,7 @@ from scripts.analysis.phase1_sidechannel_audit import (
 )
 
 
-AUDIT_SCHEMA_VERSION: str = "solid_next_phase2_m1_audit_v1"
+AUDIT_SCHEMA_VERSION: str = "solid_next_phase2_m1_audit_v2"
 DEFAULT_BASELINE_JSON: str = "outputs/audits/phase1_sidechannel_audit_smooth9.json"
 DEFAULT_OUTPUT_PATH: str = "outputs/audits/phase2_m1_audit_smooth9.json"
 DEFAULT_TLS_CATEGORIES: tuple[str, ...] = (
@@ -105,15 +105,15 @@ DEFAULT_TLS_CATEGORIES: tuple[str, ...] = (
     "no_light",
     "query_failed",
 )
-DEFAULT_EGO_ROW_DIM: int = 14
-DEFAULT_CYC_ROW_DIM: int = 8
+DEFAULT_EGO_ROW_DIM: int = 15
+DEFAULT_CYC_ROW_DIM: int = 9
+DEFAULT_DECOUPLING_ALGO_CONFIG: str = "configs/algo/ours_south_nolag.yaml"
 MUTATED_CYCLIST_ROUTE: tuple[str, ...] = ("__MUTATED_FAKE_EDGE_A__", "__MUTATED_FAKE_EDGE_B__")
 MUTATED_CYCLIST_ROUTE_INDEX: int = 1
 INTERPRETATION_NOTICE: str = (
-    "Shadow statistics only, NOT policy performance: the policy always received legacy "
-    "nearest-ordered observations under the legacy south_9a config. M1 m1_row (nearest) "
-    "and m1_row_rel (relevance) observations were constructed solely in a read-only shadow "
-    "observer and were never fed to the policy."
+    "Only legacy nearest observations drive SUMO. The shadow checkpoint receives "
+    "m1_rel to verify the select_actions path. Its actions are discarded. The 224-dim "
+    "variants are measured separately. These comparisons do not evaluate M1 performance."
 )
 
 
@@ -148,17 +148,60 @@ def _construct_shadow_builder(
 def _build_m1_obs_config(
     base_obs_cfg: ObservationConfig,
     *,
+    row_features: bool = True,
     cyclist_slot_order: str,
+    shield_cyclist_slot_order: str = "nearest",
 ) -> ObservationConfig:
     if cyclist_slot_order not in ("nearest", "relevance"):
         raise ValueError(
             f"Unsupported cyclist_slot_order {cyclist_slot_order!r}; expected 'nearest' or 'relevance'."
         )
-    return dataclass_replace(
-        base_obs_cfg,
-        row_features=True,
-        cyclist_slot_order=cyclist_slot_order,
+    if shield_cyclist_slot_order not in ("nearest", "relevance"):
+        raise ValueError(
+            f"Unsupported shield_cyclist_slot_order {shield_cyclist_slot_order!r}; "
+            "expected 'nearest' or 'relevance'."
+        )
+    updates: dict[str, Any] = {
+        "row_features": bool(row_features),
+        "cyclist_slot_order": cyclist_slot_order,
+    }
+    if any(f.name == "shield_cyclist_slot_order" for f in dataclass_fields(ObservationConfig)):
+        updates["shield_cyclist_slot_order"] = shield_cyclist_slot_order
+    return dataclass_replace(base_obs_cfg, **updates)
+
+
+def _make_decoupling_shield(
+    base_obs_cfg: ObservationConfig,
+    *,
+    num_actions: int,
+    algo_cfg: Any = None,
+    repo_root: Path = REPO_ROOT,
+) -> tuple[Any, str]:
+    """Construct an independent enabled ``PreSamplingShield`` using the legacy observation layout."""
+    from marl_decision.algos.config import AlgoConfig
+    from marl_decision.algos.shield.shield import PreSamplingShield
+
+    legacy_builder = ObservationBuilder(base_obs_cfg)
+    if algo_cfg is not None:
+        eff_algo_cfg = algo_cfg
+        source = "policy.algo_cfg"
+    else:
+        cfg_path = repo_root / DEFAULT_DECOUPLING_ALGO_CONFIG
+        eff_algo_cfg = AlgoConfig.from_dict(load_config(cfg_path))
+        source = DEFAULT_DECOUPLING_ALGO_CONFIG
+    shield = PreSamplingShield(
+        eff_algo_cfg,
+        enabled=True,
+        obs_dim=legacy_builder.obs_dim,
+        num_actions=int(num_actions),
+        ego_dim=legacy_builder.ego_dim,
+        max_cyclists=base_obs_cfg.max_cyclists,
+        max_vehicles=base_obs_cfg.max_vehicles,
+        max_speed=base_obs_cfg.max_speed,
+        perception_range=base_obs_cfg.perception_range,
+        ttc_horizon=base_obs_cfg.ttc_horizon,
     )
+    return shield, source
 
 
 # ---------------------------------------------------------------------------
@@ -626,6 +669,9 @@ class RowFeatureValidityTracker:
         self.invalid_tls_onehot_count: int = 0
         self.tls_category_counts: dict[str, int] = {cat: 0 for cat in self.tls_categories}
         self.next_zone_valid_count: int = 0
+        self.zone_row_valid_count: int = 0
+        self.zone_row_invalid_given_next_zone_count: int = 0
+        self.zone_row_valid_when_next_zone_invalid_count: int = 0
         self.zone_is_crossing_count: int = 0
         self.zone_is_merge_count: int = 0
         self.ego_must_yield_count: int = 0
@@ -638,6 +684,9 @@ class RowFeatureValidityTracker:
         self.interval_valid_0_given_irrelevant: int = 0
         self.cyclist_inside_zone_slots: int = 0
         self.cyclist_has_priority_given_relevant: int = 0
+        self.priority_valid_given_relevant: int = 0
+        self.priority_invalid_given_relevant: int = 0
+        self.priority_valid_when_irrelevant: int = 0
 
     def record(self, obs: np.ndarray) -> None:
         arr = np.asarray(obs, dtype=np.float32)
@@ -645,6 +694,14 @@ class RowFeatureValidityTracker:
             self.non_finite_obs_count += 1
         self.ego_decisions += 1
 
+        if self.ego_row_dim < 15:
+            raise ValueError(
+                f"Expected ego_row_dim >= 15 (including zone_row_valid at [14]), got {self.ego_row_dim}"
+            )
+        if self.cyc_row_dim < 9:
+            raise ValueError(
+                f"Expected cyc_row_dim >= 9 (including priority_valid at [8]), got {self.cyc_row_dim}"
+            )
         ego_row = arr[self.legacy_ego_dim : self.legacy_ego_dim + self.ego_row_dim]
         if ego_row.shape[0] != self.ego_row_dim:
             raise ValueError(
@@ -661,8 +718,13 @@ class RowFeatureValidityTracker:
             cat = self.tls_categories[max_idx]
             self.tls_category_counts[cat] += 1
 
+        zone_row_valid = float(ego_row[14]) > 0.5
         if float(ego_row[7]) > 0.5:
             self.next_zone_valid_count += 1
+            if zone_row_valid:
+                self.zone_row_valid_count += 1
+            else:
+                self.zone_row_invalid_given_next_zone_count += 1
             if float(ego_row[8]) > 0.5:
                 self.zone_is_crossing_count += 1
             if float(ego_row[9]) > 0.5:
@@ -671,6 +733,8 @@ class RowFeatureValidityTracker:
                 self.ego_must_yield_count += 1
             if float(ego_row[13]) > 0.5:
                 self.ego_inside_zone_count += 1
+        elif zone_row_valid:
+            self.zone_row_valid_when_next_zone_invalid_count += 1
 
         cyc_offset = self.legacy_ego_dim + self.ego_row_dim
         cyc_stride = self.legacy_cyc_dim + self.cyc_row_dim
@@ -682,6 +746,7 @@ class RowFeatureValidityTracker:
             cyc_row = arr[base + self.legacy_cyc_dim : base + cyc_stride]
             is_rel = float(cyc_row[0]) > 0.5
             is_valid_iv = float(cyc_row[6]) > 0.5
+            is_prio_valid = float(cyc_row[8]) > 0.5
             if not is_valid_iv:
                 self.interval_valid_0_slots += 1
             if is_rel:
@@ -692,8 +757,15 @@ class RowFeatureValidityTracker:
                     self.cyclist_inside_zone_slots += 1
                 if float(cyc_row[7]) > 0.5:
                     self.cyclist_has_priority_given_relevant += 1
-            elif not is_valid_iv:
-                self.interval_valid_0_given_irrelevant += 1
+                if is_prio_valid:
+                    self.priority_valid_given_relevant += 1
+                else:
+                    self.priority_invalid_given_relevant += 1
+            else:
+                if not is_valid_iv:
+                    self.interval_valid_0_given_irrelevant += 1
+                if is_prio_valid:
+                    self.priority_valid_when_irrelevant += 1
 
     def merge_from(self, other: RowFeatureValidityTracker) -> None:
         self.ego_decisions += other.ego_decisions
@@ -702,6 +774,11 @@ class RowFeatureValidityTracker:
         for cat in self.tls_categories:
             self.tls_category_counts[cat] += other.tls_category_counts.get(cat, 0)
         self.next_zone_valid_count += other.next_zone_valid_count
+        self.zone_row_valid_count += other.zone_row_valid_count
+        self.zone_row_invalid_given_next_zone_count += other.zone_row_invalid_given_next_zone_count
+        self.zone_row_valid_when_next_zone_invalid_count += (
+            other.zone_row_valid_when_next_zone_invalid_count
+        )
         self.zone_is_crossing_count += other.zone_is_crossing_count
         self.zone_is_merge_count += other.zone_is_merge_count
         self.ego_must_yield_count += other.ego_must_yield_count
@@ -713,6 +790,9 @@ class RowFeatureValidityTracker:
         self.interval_valid_0_given_irrelevant += other.interval_valid_0_given_irrelevant
         self.cyclist_inside_zone_slots += other.cyclist_inside_zone_slots
         self.cyclist_has_priority_given_relevant += other.cyclist_has_priority_given_relevant
+        self.priority_valid_given_relevant += other.priority_valid_given_relevant
+        self.priority_invalid_given_relevant += other.priority_invalid_given_relevant
+        self.priority_valid_when_irrelevant += other.priority_valid_when_irrelevant
 
     def to_dict(self) -> dict[str, Any]:
         n_ego = self.ego_decisions
@@ -737,6 +817,14 @@ class RowFeatureValidityTracker:
             "no_light_rate": validate_ratio("validity.no_light_rate", nl_cnt, n_ego),
             "next_zone_valid_count": n_nz,
             "next_zone_valid_rate": validate_ratio("validity.next_zone_valid_rate", n_nz, n_ego),
+            "zone_row_valid_count": self.zone_row_valid_count,
+            "zone_row_invalid_given_next_zone_count": self.zone_row_invalid_given_next_zone_count,
+            "zone_row_valid_rate_given_next_zone": validate_ratio(
+                "validity.zone_row_valid_given_next_zone", self.zone_row_valid_count, n_nz
+            ),
+            "zone_row_valid_when_next_zone_invalid_count": (
+                self.zone_row_valid_when_next_zone_invalid_count
+            ),
             "zone_is_crossing_count": self.zone_is_crossing_count,
             "zone_is_crossing_rate_given_valid": validate_ratio(
                 "validity.zone_is_crossing_given_valid", self.zone_is_crossing_count, n_nz
@@ -776,6 +864,14 @@ class RowFeatureValidityTracker:
             ),
             "cyclist_inside_zone_given_relevant_count": self.cyclist_inside_zone_slots,
             "cyclist_has_priority_given_relevant_count": self.cyclist_has_priority_given_relevant,
+            "priority_valid_given_relevant_count": self.priority_valid_given_relevant,
+            "priority_invalid_given_relevant_count": self.priority_invalid_given_relevant,
+            "priority_valid_given_relevant_rate": validate_ratio(
+                "validity.priority_valid_given_relevant_rate",
+                self.priority_valid_given_relevant,
+                n_rel,
+            ),
+            "priority_valid_when_irrelevant_count": self.priority_valid_when_irrelevant,
         }
 
 
@@ -1116,6 +1212,69 @@ def _probe_m1_collect_snapshot(
 # ---------------------------------------------------------------------------
 
 
+class _PolicyMaskAudit:
+    """Compare two real batched inference paths while only legacy actions drive SUMO."""
+
+    def __init__(self, controller: Any, observer: Phase2ShadowM1Observer, env: Any) -> None:
+        self.controller = controller
+        self.observer = observer
+        self.probe = copy.deepcopy(controller)
+        self.probe.stochastic = False  # Never advance the controller's sampling RNG.
+        self.probe.configure_env(env, allow_slot_order_change=True)
+        self.checked = self.input_diffs = self.safety_diffs = self.effective_diffs = 0
+        self.first_failure: dict[str, Any] | None = None
+
+    def reset(self, *, seed: int) -> None:
+        self.controller.reset(seed=seed)
+        self.probe.reset()
+
+    def select_actions(self, obs: Mapping[str, np.ndarray], infos: Mapping[str, Any]) -> dict[str, int]:
+        actions = self.controller.select_actions(obs, infos)
+        active = [a for a in obs if infos[a].get("active", True)]
+        if not active:
+            return actions
+        snap = self.observer.shadow_snapshot
+        if snap is None:
+            raise RuntimeError("Missing current shadow snapshot for active actors")
+        builder = self.observer.shadow_builder_m1_rel
+        rows = {a: builder.build_obs(snap, a) for a in active}
+        shadow_infos = {
+            a: {**infos[a], "shield_obs": builder.build_shield_obs(snap, a)}
+            for a in active
+        }
+        self.probe.select_actions(rows, shadow_infos)
+        left, right = self.controller.shield, self.probe.shield
+        env_masks = np.stack([infos[a]["action_mask"] for a in active]).astype(bool)
+        different_input = np.any(left.last_obs != right.last_obs, axis=1)
+        different_safety = np.any(left.last_safety_mask != right.last_safety_mask, axis=1)
+        left_allowed = env_masks & left.last_safety_mask & left.last_recovery_mask
+        right_allowed = env_masks & right.last_safety_mask & right.last_recovery_mask
+        different_effective = np.any(left_allowed != right_allowed, axis=1)
+        self.checked += len(active)
+        self.input_diffs += int(different_input.sum())
+        self.safety_diffs += int(different_safety.sum())
+        self.effective_diffs += int(different_effective.sum())
+        bad = np.flatnonzero(different_input | different_safety | different_effective)
+        if bad.size and self.first_failure is None:
+            i = int(bad[0])
+            self.first_failure = {
+                "episode_id": self.observer._episode_id, "sim_time": snap.sim_time,
+                "agent_id": active[i], "nearest": np.flatnonzero(left_allowed[i]).tolist(),
+                "relevance": np.flatnonzero(right_allowed[i]).tolist(),
+            }
+        return actions
+
+    def summary(self, expected: int) -> dict[str, Any]:
+        return {
+            "decisions_checked": self.checked,
+            "shield_input_diffs": self.input_diffs,
+            "safety_mask_diffs": self.safety_diffs,
+            "effective_mask_diffs": self.effective_diffs,
+            "first_failure": self.first_failure,
+            "passed": self.checked == expected and self.checked > 0 and self.first_failure is None,
+        }
+
+
 class Phase2ShadowM1Observer(Phase1SideChannelObserver):
     """Phase 1 side-channel observer extended with read-only shadow M1 auditing and leakage checks."""
 
@@ -1128,6 +1287,10 @@ class Phase2ShadowM1Observer(Phase1SideChannelObserver):
         base_obs_config: ObservationConfig,
         shadow_builder_nearest: ObservationBuilder | None = None,
         shadow_builder_relevance: ObservationBuilder | None = None,
+        shadow_builder_m1_rel: ObservationBuilder | None = None,
+        decoupling_shields: tuple[Any, Any, Any] | None = None,
+        decoupling_shield_source: str = "unconfigured",
+        decoupling_num_actions: int = 9,
         relevance_key_fn: Callable[..., tuple[Any, ...]] | None = None,
         tls_categories: Sequence[str] | None = None,
         ego_row_dim: int | None = None,
@@ -1162,7 +1325,10 @@ class Phase2ShadowM1Observer(Phase1SideChannelObserver):
             self.shadow_builder_nearest = shadow_builder_nearest
         else:
             self.shadow_obs_cfg_nearest = _build_m1_obs_config(
-                base_obs_config, cyclist_slot_order="nearest"
+                base_obs_config,
+                row_features=True,
+                cyclist_slot_order="nearest",
+                shield_cyclist_slot_order="nearest",
             )
             self.shadow_builder_nearest = _construct_shadow_builder(
                 self.shadow_obs_cfg_nearest, row_context
@@ -1174,11 +1340,32 @@ class Phase2ShadowM1Observer(Phase1SideChannelObserver):
             self.shadow_builder_relevance = shadow_builder_relevance
         else:
             self.shadow_obs_cfg_relevance = _build_m1_obs_config(
-                base_obs_config, cyclist_slot_order="relevance"
+                base_obs_config,
+                row_features=True,
+                cyclist_slot_order="relevance",
+                shield_cyclist_slot_order="nearest",
             )
             self.shadow_builder_relevance = _construct_shadow_builder(
                 self.shadow_obs_cfg_relevance, row_context
             )
+        if shadow_builder_m1_rel is not None:
+            self.shadow_obs_cfg_m1_rel = getattr(
+                shadow_builder_m1_rel, "config", base_obs_config
+            )
+            self.shadow_builder_m1_rel = shadow_builder_m1_rel
+        else:
+            self.shadow_obs_cfg_m1_rel = _build_m1_obs_config(
+                base_obs_config,
+                row_features=False,
+                cyclist_slot_order="relevance",
+                shield_cyclist_slot_order="nearest",
+            )
+            self.shadow_builder_m1_rel = _construct_shadow_builder(
+                self.shadow_obs_cfg_m1_rel, row_context
+            )
+        self.decoupling_shields = decoupling_shields
+        self.decoupling_shield_source = str(decoupling_shield_source)
+        self.decoupling_num_actions = int(decoupling_num_actions)
         self.relevance_key_fn = relevance_key_fn
         self.tls_categories: tuple[str, ...] = (
             tuple(tls_categories) if tls_categories is not None else DEFAULT_TLS_CATEGORIES
@@ -1189,6 +1376,7 @@ class Phase2ShadowM1Observer(Phase1SideChannelObserver):
         self.probe_m1_collect_snapshot = bool(probe_m1_collect_snapshot)
         self.probe_m1_collect_snapshot_interval = max(1, int(probe_m1_collect_snapshot_interval))
 
+        self.shadow_snapshot: SimSnapshot | None = None
         # Per-episode shadow state initialized in begin_episode
         self._route_tracker = RouteLeakageTracker()
         self._exposure_observations_rel: list[ExposureObservation] = []
@@ -1200,6 +1388,7 @@ class Phase2ShadowM1Observer(Phase1SideChannelObserver):
         self._decisions_with_cyclists_in_snap: int = 0
         self._set_changed_decisions: int = 0
         self._order_changed_decisions: int = 0
+        self._decouple_stats: dict[str, Any] = self._new_decouple_stats()
         self._mutation_checks_run: int = 0
         self._mutation_checks_passed: int = 0
         self._mutation_checks_failed: int = 0
@@ -1207,6 +1396,33 @@ class Phase2ShadowM1Observer(Phase1SideChannelObserver):
         self._m1_probe_calls: int = 0
         self._m1_probe_errors: list[str] = []
         self._last_shadow_episode_data: dict[str, Any] = {}
+
+    @staticmethod
+    def _new_decouple_stats() -> dict[str, Any]:
+        return {
+            "decisions_checked": 0,
+            "decisions_with_set_changed": 0,
+            "decisions_with_order_changed": 0,
+            "legacy_shadow_vs_obs_byte_diffs": 0,
+            "m1_rel_shield_obs_byte_diffs": 0,
+            "m1_row_rel_shield_obs_byte_diffs": 0,
+            "m1_rel_shield_mask_diffs": 0,
+            "m1_row_rel_shield_mask_diffs": 0,
+            "m1_rel_shield_mask_diffs_on_set_changed": 0,
+            "m1_row_rel_shield_mask_diffs_on_set_changed": 0,
+            "m1_rel_shield_mask_diffs_on_order_changed": 0,
+            "m1_row_rel_shield_mask_diffs_on_order_changed": 0,
+            "first_failure": None,
+        }
+
+    def set_decoupling_shields(
+        self,
+        shields: tuple[Any, Any, Any],
+        *,
+        source: str,
+    ) -> None:
+        self.decoupling_shields = shields
+        self.decoupling_shield_source = str(source)
 
     def _new_validity_tracker(self) -> RowFeatureValidityTracker:
         return RowFeatureValidityTracker(
@@ -1280,6 +1496,11 @@ class Phase2ShadowM1Observer(Phase1SideChannelObserver):
         self._decisions_with_cyclists_in_snap = 0
         self._set_changed_decisions = 0
         self._order_changed_decisions = 0
+        self._decouple_stats = self._new_decouple_stats()
+        if self.decoupling_shields is not None:
+            for sh in self.decoupling_shields:
+                if hasattr(sh, "reset_hysteresis"):
+                    sh.reset_hysteresis()
         self._mutation_checks_run = 0
         self._mutation_checks_passed = 0
         self._mutation_checks_failed = 0
@@ -1295,6 +1516,7 @@ class Phase2ShadowM1Observer(Phase1SideChannelObserver):
         env: Any,
         infos: Mapping[str, Mapping[str, Any]],
     ) -> None:
+        self.shadow_snapshot = None
         # 1. Exact Phase 1 nearest exposure observations (unchanged).
         start_exp_idx = len(self._exposure_observations)
         super().record_decision_exposure(
@@ -1343,6 +1565,7 @@ class Phase2ShadowM1Observer(Phase1SideChannelObserver):
             real_snap,
             cyclist_vclass=self.cyclist_vclass,
         )
+        self.shadow_snapshot = shadow_snap
         obs_cfg = getattr(env, "obs_config", self.base_obs_config)
         prepared_occ = None
         if bool(getattr(obs_cfg, "cyclist_los_occlusion", False)):
@@ -1401,10 +1624,102 @@ class Phase2ShadowM1Observer(Phase1SideChannelObserver):
             rel_set = frozenset(rel_ord)
             nearest_sel_sets[aid] = near_set
             rel_sel_sets[aid] = rel_set
-            if near_ord != rel_ord:
+            order_changed = near_ord != rel_ord
+            set_changed = near_set != rel_set
+            if order_changed:
                 self._order_changed_decisions += 1
-            if near_set != rel_set:
+            if set_changed:
                 self._set_changed_decisions += 1
+
+            # Actor-vs-Shield decoupling check (shadow m1_rel and m1_row_rel with default shield nearest).
+            ds = self._decouple_stats
+            ds["decisions_checked"] += 1
+            if set_changed:
+                ds["decisions_with_set_changed"] += 1
+            if order_changed:
+                ds["decisions_with_order_changed"] += 1
+            leg_obs_shadow = self.legacy_builder.build_obs(shadow_snap, aid)
+            leg_obs_raw = self.legacy_builder.build_obs(obs_snapshot, aid)
+            if leg_obs_shadow.tobytes() != leg_obs_raw.tobytes():
+                ds["legacy_shadow_vs_obs_byte_diffs"] += 1
+                if ds["first_failure"] is None:
+                    ds["first_failure"] = {
+                        "episode_id": self._episode_id,
+                        "decision_step": int(decision_step),
+                        "av_id": aid,
+                        "reason": "legacy_shadow_vs_obs_byte_diff",
+                    }
+            sh_obs_rel = self.shadow_builder_m1_rel.build_shield_obs(shadow_snap, aid)
+            sh_obs_row_rel = self.shadow_builder_relevance.build_shield_obs(shadow_snap, aid)
+            if sh_obs_rel.tobytes() != leg_obs_shadow.tobytes():
+                ds["m1_rel_shield_obs_byte_diffs"] += 1
+                if ds["first_failure"] is None:
+                    ds["first_failure"] = {
+                        "episode_id": self._episode_id,
+                        "decision_step": int(decision_step),
+                        "av_id": aid,
+                        "reason": "m1_rel_shield_obs_byte_diff",
+                    }
+            if sh_obs_row_rel.tobytes() != leg_obs_shadow.tobytes():
+                ds["m1_row_rel_shield_obs_byte_diffs"] += 1
+                if ds["first_failure"] is None:
+                    ds["first_failure"] = {
+                        "episode_id": self._episode_id,
+                        "decision_step": int(decision_step),
+                        "av_id": aid,
+                        "reason": "m1_row_rel_shield_obs_byte_diff",
+                    }
+            if self.decoupling_shields is not None:
+                raw_mask = infos[aid].get("action_mask")
+                if raw_mask is None:
+                    env_mask = np.ones(self.decoupling_num_actions, dtype=bool)
+                else:
+                    env_mask = np.asarray(raw_mask, dtype=bool)
+                sh_leg, sh_rel, sh_row_rel = self.decoupling_shields
+                m_leg = sh_leg.get_shield_mask(
+                    leg_obs_shadow[None, :],
+                    env_mask[None, :],
+                    active_mask=np.array([True], dtype=bool),
+                    agent_ids=[aid],
+                )[0]
+                m_rel = sh_rel.get_shield_mask(
+                    sh_obs_rel[None, :],
+                    env_mask[None, :],
+                    active_mask=np.array([True], dtype=bool),
+                    agent_ids=[aid],
+                )[0]
+                m_row_rel = sh_row_rel.get_shield_mask(
+                    sh_obs_row_rel[None, :],
+                    env_mask[None, :],
+                    active_mask=np.array([True], dtype=bool),
+                    agent_ids=[aid],
+                )[0]
+                if not np.array_equal(m_leg, m_rel):
+                    ds["m1_rel_shield_mask_diffs"] += 1
+                    if set_changed:
+                        ds["m1_rel_shield_mask_diffs_on_set_changed"] += 1
+                    if order_changed:
+                        ds["m1_rel_shield_mask_diffs_on_order_changed"] += 1
+                    if ds["first_failure"] is None:
+                        ds["first_failure"] = {
+                            "episode_id": self._episode_id,
+                            "decision_step": int(decision_step),
+                            "av_id": aid,
+                            "reason": "m1_rel_shield_mask_diff",
+                        }
+                if not np.array_equal(m_leg, m_row_rel):
+                    ds["m1_row_rel_shield_mask_diffs"] += 1
+                    if set_changed:
+                        ds["m1_row_rel_shield_mask_diffs_on_set_changed"] += 1
+                    if order_changed:
+                        ds["m1_row_rel_shield_mask_diffs_on_order_changed"] += 1
+                    if ds["first_failure"] is None:
+                        ds["first_failure"] = {
+                            "episode_id": self._episode_id,
+                            "decision_step": int(decision_step),
+                            "av_id": aid,
+                            "reason": "m1_row_rel_shield_mask_diff",
+                        }
 
             if do_mutation_check:
                 for mode_name, builder in (
@@ -1596,6 +1911,7 @@ class Phase2ShadowM1Observer(Phase1SideChannelObserver):
                     self._decisions_evaluated,
                 ),
             },
+            "actor_shield_decoupling": dict(self._decouple_stats),
             "route_mutation_invariance": {
                 "checks_run": self._mutation_checks_run,
                 "checks_passed": self._mutation_checks_passed,
@@ -1856,6 +2172,8 @@ def run_phase2_m1_audit(
     row_context: Any = None,
     shadow_builder_nearest: ObservationBuilder | None = None,
     shadow_builder_relevance: ObservationBuilder | None = None,
+    shadow_builder_m1_rel: ObservationBuilder | None = None,
+    decoupling_shields: tuple[Any, Any, Any] | None = None,
     relevance_key_fn: Callable[..., tuple[Any, ...]] | None = None,
     tls_categories: Sequence[str] | None = None,
     ego_row_dim: int | None = None,
@@ -1999,6 +2317,10 @@ def run_phase2_m1_audit(
         base_obs_config=base_obs_cfg,
         shadow_builder_nearest=shadow_builder_nearest,
         shadow_builder_relevance=shadow_builder_relevance,
+        shadow_builder_m1_rel=shadow_builder_m1_rel,
+        decoupling_shields=decoupling_shields,
+        decoupling_shield_source="injected" if decoupling_shields is not None else "pending",
+        decoupling_num_actions=len(cfg.get("action", {}).get("actions", ())) or 9,
         relevance_key_fn=relevance_key_fn,
         tls_categories=tls_categories,
         ego_row_dim=ego_row_dim,
@@ -2028,6 +2350,7 @@ def run_phase2_m1_audit(
     per_ep_validity_nearest: dict[str, dict[str, Any]] = {}
     per_ep_validity_rel: dict[str, dict[str, Any]] = {}
     per_ep_sel_changes: dict[str, dict[str, Any]] = {}
+    per_ep_decouple: dict[str, dict[str, Any]] = {}
     per_ep_mutation: dict[str, dict[str, Any]] = {}
     per_ep_route_calls: dict[str, dict[str, Any]] = {}
     per_ep_probe: dict[str, dict[str, Any]] = {}
@@ -2046,6 +2369,7 @@ def run_phase2_m1_audit(
     tot_dec_cyc = 0
     tot_set_chg = 0
     tot_ord_chg = 0
+    tot_decouple = Phase2ShadowM1Observer._new_decouple_stats()
     tot_mut_run = 0
     tot_mut_pass = 0
     tot_mut_fail = 0
@@ -2057,13 +2381,40 @@ def run_phase2_m1_audit(
     observer.attach(env_on)
     try:
         pol_on = _make_policy(env_on, seed_list[0])
+        policy_audit = None
+        if policy_name == "checkpoint" and policy_factory is None:
+            from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
+
+            if not pol_on.shield.enabled:
+                raise ValueError("Phase 2 checkpoint audit requires an enabled shield")
+            probe_cfg = copy.deepcopy(cfg)
+            probe_cfg.setdefault("observation", {})["cyclist_slot_order"] = "relevance"
+            # Bind the actual M1 layout without starting a second simulator.
+            probe_env = AVCyclistParallelEnv(probe_cfg, control_mode="rl", repo_root=repo_root)
+            try:
+                policy_audit = _PolicyMaskAudit(pol_on, observer, probe_env)
+            finally:
+                probe_env.close()
+        if observer.decoupling_shields is None:
+            pol_algo_cfg = getattr(pol_on, "algo_cfg", None)
+            num_acts = int(getattr(env_on, "num_actions", len(cfg.get("action", {}).get("actions", ())) or 9))
+            sh_leg, sh_src = _make_decoupling_shield(
+                base_obs_cfg, num_actions=num_acts, algo_cfg=pol_algo_cfg, repo_root=repo_root
+            )
+            sh_rel, _ = _make_decoupling_shield(
+                base_obs_cfg, num_actions=num_acts, algo_cfg=pol_algo_cfg, repo_root=repo_root
+            )
+            sh_row_rel, _ = _make_decoupling_shield(
+                base_obs_cfg, num_actions=num_acts, algo_cfg=pol_algo_cfg, repo_root=repo_root
+            )
+            observer.set_decoupling_shields((sh_leg, sh_rel, sh_row_rel), source=sh_src)
         for idx, ep_seed in enumerate(seed_list):
             ep_id = f"ep_{idx + 1}_seed_{ep_seed}"
             if verbose:
                 print(f"[shadow ON ] seed={ep_seed} ({idx + 1}/{len(seed_list)}) ...")
             trace_on, ev_rep, exp_near, ep_int = run_single_episode_rollout(
                 env_on,
-                pol_on,
+                policy_audit or pol_on,
                 seed=ep_seed,
                 run_id=eff_run_id,
                 env_id=env_id,
@@ -2099,6 +2450,7 @@ def run_phase2_m1_audit(
             per_ep_validity_nearest[ep_id] = sd["validity_nearest"].to_dict()
             per_ep_validity_rel[ep_id] = sd["validity_relevance"].to_dict()
             per_ep_sel_changes[ep_id] = sd["selection_changes"]
+            per_ep_decouple[ep_id] = sd["actor_shield_decoupling"]
             per_ep_mutation[ep_id] = sd["route_mutation_invariance"]
             per_ep_route_calls[ep_id] = sd["traci_route_calls"]
             per_ep_probe[ep_id] = sd["m1_collect_snapshot_probe"]
@@ -2117,6 +2469,24 @@ def run_phase2_m1_audit(
             tot_dec_cyc += int(sc["decisions_with_cyclists_in_snap"])
             tot_set_chg += int(sc["set_changed_decisions"])
             tot_ord_chg += int(sc["order_changed_decisions"])
+            ep_ds = sd["actor_shield_decoupling"]
+            for dk in (
+                "decisions_checked",
+                "decisions_with_set_changed",
+                "decisions_with_order_changed",
+                "legacy_shadow_vs_obs_byte_diffs",
+                "m1_rel_shield_obs_byte_diffs",
+                "m1_row_rel_shield_obs_byte_diffs",
+                "m1_rel_shield_mask_diffs",
+                "m1_row_rel_shield_mask_diffs",
+                "m1_rel_shield_mask_diffs_on_set_changed",
+                "m1_row_rel_shield_mask_diffs_on_set_changed",
+                "m1_rel_shield_mask_diffs_on_order_changed",
+                "m1_row_rel_shield_mask_diffs_on_order_changed",
+            ):
+                tot_decouple[dk] += int(ep_ds[dk])
+            if tot_decouple["first_failure"] is None and ep_ds["first_failure"] is not None:
+                tot_decouple["first_failure"] = ep_ds["first_failure"]
             mi = sd["route_mutation_invariance"]
             tot_mut_run += int(mi["checks_run"])
             tot_mut_pass += int(mi["checks_passed"])
@@ -2228,8 +2598,14 @@ def run_phase2_m1_audit(
         "shadow_relevance_obs_version": getattr(
             observer.shadow_builder_relevance, "obs_version", "m1_row_rel"
         ),
+        "shadow_m1_rel_obs_version": getattr(
+            observer.shadow_builder_m1_rel, "obs_version", "m1_rel"
+        ),
         "legacy_obs_dim": int(observer.legacy_builder.obs_dim),
         "shadow_obs_dim": int(observer.shadow_builder_nearest.obs_dim),
+        "shadow_m1_rel_obs_dim": int(observer.shadow_builder_m1_rel.obs_dim),
+        "ego_row_dim": int(observer.ego_row_dim),
+        "cyc_row_dim": int(observer.cyc_row_dim),
         "resolved_env_config": cfg,
     }
 
@@ -2296,6 +2672,28 @@ def run_phase2_m1_audit(
                 "nearest": per_ep_validity_nearest,
                 "relevance": per_ep_validity_rel,
             },
+        },
+        "shadow_m1_actor_shield_decoupling": {
+            "is_shadow_only": True,
+            "shield_config_source": observer.decoupling_shield_source,
+            "shields_checked": observer.decoupling_shields is not None,
+            "m1_rel_actor_obs_dim": int(observer.shadow_builder_m1_rel.obs_dim),
+            "m1_row_rel_actor_obs_dim": int(observer.shadow_builder_relevance.obs_dim),
+            "legacy_obs_dim": int(observer.legacy_builder.obs_dim),
+            "checkpoint_select_actions": (
+                policy_audit.summary(tot_decouple["decisions_checked"]) if policy_audit else None
+            ),
+            "passed": bool(
+                (policy_audit is None or policy_audit.summary(tot_decouple["decisions_checked"])["passed"])
+                and tot_decouple["decisions_checked"] > 0
+                and tot_decouple["legacy_shadow_vs_obs_byte_diffs"] == 0
+                and tot_decouple["m1_rel_shield_obs_byte_diffs"] == 0
+                and tot_decouple["m1_row_rel_shield_obs_byte_diffs"] == 0
+                and tot_decouple["m1_rel_shield_mask_diffs"] == 0
+                and tot_decouple["m1_row_rel_shield_mask_diffs"] == 0
+            ),
+            **tot_decouple,
+            "per_episode": per_ep_decouple,
         },
         "leakage_audit": {
             "passed": leakage_passed,
@@ -2416,13 +2814,31 @@ def _print_compact_summary(payload: Mapping[str, Any], out_path: Path) -> None:
         f"(dec={tr['missed_decisions']}/{tr['qualifying_decisions']}, ep={tr['missed_episodes']}/{tr['qualifying_episodes']})"
     )
     vn = payload["shadow_m1_feature_validity"]["nearest"]
+    vr = payload["shadow_m1_feature_validity"]["relevance"]
     print(
         f"  [SHADOW] validity nearest : ego_dec={vn['ego_decisions']}, "
         f"query_failed={vn['query_failed_count']} ({vn['query_failed_rate']}), "
         f"no_light={vn['no_light_count']} ({vn['no_light_rate']}), "
         f"next_zone_valid={vn['next_zone_valid_count']} ({vn['next_zone_valid_rate']}), "
+        f"zone_row_valid|nz={vn['zone_row_valid_count']}/{vn['next_zone_valid_count']} ({vn['zone_row_valid_rate_given_next_zone']}), "
         f"iv0={vn['interval_valid_0_count']}/{vn['populated_cyclist_slots']} ({vn['interval_valid_0_rate']}), "
-        f"iv0|rel={vn['interval_valid_0_given_relevant_count']}/{vn['conflict_relevant_slots']} ({vn['interval_valid_0_given_relevant_rate']})"
+        f"iv0|rel={vn['interval_valid_0_given_relevant_count']}/{vn['conflict_relevant_slots']} ({vn['interval_valid_0_given_relevant_rate']}), "
+        f"prio_valid|rel={vn['priority_valid_given_relevant_count']}/{vn['conflict_relevant_slots']} ({vn['priority_valid_given_relevant_rate']})"
+    )
+    print(
+        f"  [SHADOW] validity rel     : conflict_rel={vr['conflict_relevant_slots']}/{vr['populated_cyclist_slots']}, "
+        f"iv0|rel={vr['interval_valid_0_given_relevant_count']}/{vr['conflict_relevant_slots']} ({vr['interval_valid_0_given_relevant_rate']}), "
+        f"prio_valid|rel={vr['priority_valid_given_relevant_count']}/{vr['conflict_relevant_slots']} ({vr['priority_valid_given_relevant_rate']})"
+    )
+    dc = payload["shadow_m1_actor_shield_decoupling"]
+    if dc["checkpoint_select_actions"] is not None:
+        print(f"  [SHADOW] select_actions   : {dc['checkpoint_select_actions']}")
+    print(
+        f"  [SHADOW] decoupling       : passed={dc['passed']} "
+        f"(checked={dc['decisions_checked']}, set_chg={dc['decisions_with_set_changed']}, "
+        f"ord_chg={dc['decisions_with_order_changed']}, "
+        f"obs_byte_diffs=[rel={dc['m1_rel_shield_obs_byte_diffs']}, row_rel={dc['m1_row_rel_shield_obs_byte_diffs']}, leg={dc['legacy_shadow_vs_obs_byte_diffs']}], "
+        f"mask_diffs=[rel={dc['m1_rel_shield_mask_diffs']}, row_rel={dc['m1_row_rel_shield_mask_diffs']}])"
     )
     lk = payload["leakage_audit"]
     rc = lk["traci_route_calls"]["overall"]
@@ -2481,10 +2897,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     reg = payload.get("legacy_regression_vs_phase1")
     par = payload.get("parity_verification")
     lk = payload.get("leakage_audit")
+    dc = payload.get("shadow_m1_actor_shield_decoupling")
     ok = (
         (reg is None or bool(reg.get("passed", False)))
         and (par is None or bool(par.get("verified", False)))
         and bool(lk and lk.get("passed", False))
+        and bool(dc and dc.get("passed", False))
     )
     return 0 if ok else 2
 

@@ -395,6 +395,18 @@ class AVCyclistParallelEnv(ParallelEnv):
         return self.obs_builder.obs_version
 
     @property
+    def shield_obs_dim(self) -> int:
+        return self.obs_builder.shield_obs_dim
+
+    @property
+    def shield_ego_dim(self) -> int:
+        return self.obs_builder.shield_ego_dim
+
+    @property
+    def shield_max_cyclists(self) -> int:
+        return self.obs_builder.shield_max_cyclists
+
+    @property
     def zone_center_xy(self) -> tuple[float, float]:
         return self._zone_center_xy
 
@@ -2206,6 +2218,11 @@ class AVCyclistParallelEnv(ParallelEnv):
         self.agents = list(self.possible_agents)
 
         observations = self.obs_builder.build_all_obs(initial_snap, self.agents)
+        shield_observations = (
+            observations
+            if self.obs_builder.actor_and_shield_share_obs
+            else self.obs_builder.build_all_shield_obs(initial_snap, self.agents)
+        )
         init_masks: dict[str, np.ndarray] = {
             agent: self.get_action_mask(agent, snapshot=initial_snap)
             for agent in self.agents
@@ -2214,6 +2231,7 @@ class AVCyclistParallelEnv(ParallelEnv):
         infos: dict[str, dict[str, Any]] = {
             agent: {
                 "action_mask": init_masks[agent],
+                "shield_obs": shield_observations[agent],
                 "spawned": agent in self._spawned_avs,
                 "active": agent in initial_snap.vehicles,
             }
@@ -2351,6 +2369,11 @@ class AVCyclistParallelEnv(ParallelEnv):
         # Build all step-agent observations in one pass so v2 LOS prepares the
         # motorized-occluder OBB geometry once per step (not once per agent).
         observations = self.obs_builder.build_all_obs(final_snap, step_agents)
+        shield_observations = (
+            observations
+            if self.obs_builder.actor_and_shield_share_obs
+            else self.obs_builder.build_all_shield_obs(final_snap, step_agents)
+        )
         infos: dict[str, dict[str, Any]] = {}
 
         next_action_masks: dict[str, np.ndarray] = {}
@@ -2368,6 +2391,7 @@ class AVCyclistParallelEnv(ParallelEnv):
                 next_action_masks[aid] = amask
             infos[aid] = {
                 "action_mask": amask,
+                "shield_obs": shield_observations[aid],
                 "spawned": aid in self._spawned_avs,
                 "active": (aid in final_snap.vehicles) and not is_collided,
                 "collided": is_collided,
