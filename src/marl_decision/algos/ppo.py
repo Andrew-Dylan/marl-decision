@@ -708,8 +708,8 @@ class CheckpointPolicy:
         self.shield.m2.record(env_masked_logits_t, [action], stochastic=self.stochastic)
         raw_act = int(raw_argmax_t[0].item())
         intervened = bool(self.shield.enabled and (not bool(shield_mask_np[raw_act])))
-        safety_blocked = bool(self.shield.enabled and (not bool(safety_mask_np[raw_act])))
-        recovery_blocked = bool(self.shield.enabled and bool(recovery_blocked_np[raw_act]))
+        safety_blocked = bool(intervened and (not bool(safety_mask_np[raw_act])))
+        recovery_blocked = bool(intervened and bool(recovery_blocked_np[raw_act]))
         det_changed = bool(self.shield.enabled and (det_shielded_act != raw_act))
         safety_changed = bool(det_changed and safety_blocked)
         recovery_changed = bool(det_changed and recovery_blocked)
@@ -1030,8 +1030,8 @@ class CheckpointPolicy:
         if self.shield.enabled:
             row_idx = np.arange(k)
             nominal_blocked = ~shield_mask_np[row_idx, raw_acts_arr]
-            safety_blocked = ~safety_mask_np[row_idx, raw_acts_arr]
-            recovery_blocked = recovery_blocked_np[row_idx, raw_acts_arr]
+            safety_blocked = nominal_blocked & (~safety_mask_np[row_idx, raw_acts_arr])
+            recovery_blocked = nominal_blocked & recovery_blocked_np[row_idx, raw_acts_arr]
             det_changed = det_acts_arr != raw_acts_arr
             safety_changed = det_changed & safety_blocked
             recovery_changed = det_changed & recovery_blocked

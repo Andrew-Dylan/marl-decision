@@ -172,4 +172,4 @@
 - [x] `buffer.py` + `ppo.py`：利用既有掩码在 rollout 与 `CheckpointPolicy` 中记录 $\rho_{\text{diff}}$、`M_R` 与分歧计数（零改动 M1/M2/M3 损失与执行逻辑）
 - [x] `run_baseline.py` + `train.py`：补齐 M3 + 分歧指标的单进程/并行导出与加权池化、main/drain 分离字段、真实 TTC 阈值标签、`--phase1-events` 单次闭环只读旁路采集，以及 `train.py` 的 `num_envs` / rollout 预算校验
 - [x] 新建版本化 YAML 预设（`configs/env/south_9a_{legacy_explicit,m1_legacy_explicit,m2_enforce,m1_m2_enforce,m1_m2_shadow}.yaml` 与 `configs/algo/solid_{mappo,egru_legacy_shield,m3_safety_only,m3_off,m3_legacy}.yaml`），历史配置保持不变
-- [x] 软件正确性、配置解析、统计聚合、只读旁路 OFF/ON 一致性与全量回归测试通过（`329/329` 全量通过，`git diff --check` 干净；未启动正式训练、未触碰确认集 `3000–3099`）
+- [x] 软件正确性、配置解析、统计聚合、只读旁路 OFF/ON 一致性与全量回归测试通过（Phase 4.2.2 修正 `CheckpointPolicy` 应急回退下 `raw_act == emergency_pick` 导致的 `safety_blocked` 计数越界，全量 `330/330` 通过，`git diff --check` 干净；未触碰确认集 `3000–3099`）

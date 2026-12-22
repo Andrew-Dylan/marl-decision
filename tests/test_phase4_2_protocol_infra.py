@@ -607,6 +607,123 @@ class TestM3TargetDivergenceMetrics(unittest.TestCase):
         self.assertAlmostEqual(st["recovery_excluded_prob_mass"], (2.0 / 7.0) / 2.0, places=6)
         self.assertAlmostEqual(st["recovery_excluded_prob_mass_on_divergent"], 2.0 / 7.0, places=6)
 
+    def test_emergency_fallback_matching_raw_argmax_preserves_blocked_partition(self) -> None:
+        # Phase 4.2.2 regression: when M2 emergency fallback sets shield_mask={4} while
+        # pre-emergency safety_mask is all-False AND raw_argmax==4, nominal_blocked==0 must
+        # match safety_blocked + recovery_blocked == 0 + 0 in both single-step & batch paths,
+        # while safety_empty_decision_count still records the empty safe set.
+        cfg = AlgoConfig(
+            algo="mappo",
+            use_recurrent=False,
+            use_entity_attn=False,
+            use_belief=False,
+            use_shield=True,
+            use_lagrangian=False,
+            actor_hidden_dims=(16,),
+            critic_hidden_dims=(16,),
+        )
+        layout = ObservationLayout.legacy(obs_dim=38, ego_dim=11, max_cyclists=2, max_vehicles=1)
+        net = ActorCriticPolicy(
+            obs_dim=layout.obs_dim,
+            state_dim=16,
+            num_actions=9,
+            algo_cfg=cfg,
+            ego_dim=11,
+            max_cyclists=2,
+            max_vehicles=1,
+        )
+        with torch.no_grad():
+            for p in net.actor_head.parameters():
+                p.zero_()
+            # Make action 4 (yield_stop) the strict raw argmax.
+            net.actor_head.bias[4] = 3.0
+
+        env_m = np.array([True] * 7 + [False, False], dtype=bool)
+        shield_m = np.zeros((9,), dtype=bool)
+        shield_m[4] = True  # emergency single-action support
+        safety_m = np.zeros((9,), dtype=bool)  # pre-emergency empty safe set
+        rec_blk_m = np.zeros((9,), dtype=bool)
+        ones = np.ones((9,), dtype=bool)
+
+        def _make_pol() -> CheckpointPolicy:
+            pol = CheckpointPolicy(
+                policy=net,
+                algo_cfg=cfg,
+                obs_dim=layout.obs_dim,
+                state_dim=16,
+                num_actions=9,
+                ego_dim=11,
+                max_cyclists=2,
+                max_vehicles=1,
+                obs_layout=layout,
+            )
+            pol.shield.m2.configure("enforce", pol.policy, True)
+
+            def _fake_eval(obs, env_mask, **kwargs):
+                is_batch = np.asarray(env_mask).ndim == 2
+                bsz = int(np.asarray(env_mask).shape[0]) if is_batch else 1
+                pol.shield.m2.support = np.broadcast_to(shield_m, (bsz, 9)).copy()
+                pol.shield.m2.safety = np.broadcast_to(safety_m, (bsz, 9)).copy()
+                pol.shield.m2.active = np.ones((bsz,), dtype=bool)
+                pol.shield.m2.environment = np.broadcast_to(env_m, (bsz, 9)).copy()
+                pol.shield.m2.pending = []
+                if is_batch:
+                    return {
+                        "shield_mask": np.broadcast_to(shield_m, (bsz, 9)).copy(),
+                        "visible_shield_mask": np.broadcast_to(safety_m, (bsz, 9)).copy(),
+                        "belief_shield_mask": np.broadcast_to(ones, (bsz, 9)).copy(),
+                        "safety_mask": np.broadcast_to(safety_m, (bsz, 9)).copy(),
+                        "recovery_mask": np.broadcast_to(ones, (bsz, 9)).copy(),
+                        "recovery_blocked_mask": np.broadcast_to(rec_blk_m, (bsz, 9)).copy(),
+                        "diag_safety_mask": np.broadcast_to(safety_m, (bsz, 9)).copy(),
+                        "safety_diag_available": True,
+                    }
+                return {
+                    "shield_mask": shield_m.copy(),
+                    "visible_shield_mask": safety_m.copy(),
+                    "belief_shield_mask": ones.copy(),
+                    "safety_mask": safety_m.copy(),
+                    "recovery_mask": ones.copy(),
+                    "recovery_blocked_mask": rec_blk_m.copy(),
+                    "diag_safety_mask": safety_m.copy(),
+                    "safety_diag_available": True,
+                }
+
+            pol.shield.evaluate_masks_detailed = _fake_eval  # type: ignore[method-assign]
+            pol.reset(seed=0)
+            return pol
+
+        obs = np.zeros((layout.obs_dim,), dtype=np.float32)
+
+        # Single-step path
+        p_single = _make_pol()
+        xai = p_single.explain_step(obs, env_m, agent_id="av_0")
+        st_single = p_single.get_episode_shield_stats()
+        self.assertFalse(xai["nominal_action_blocked"])
+        self.assertFalse(xai["safety_blocked"])
+        self.assertFalse(xai["recovery_blocked"])
+
+        # Batched path (official evaluation path)
+        p_batch = _make_pol()
+        p_batch.select_actions({"av_0": obs}, {"av_0": {"action_mask": env_m, "active": True}})
+        st_batch = p_batch.get_episode_shield_stats()
+
+        for st in (st_single, st_batch):
+            self.assertEqual(st["nominal_blocked_count"], 0)
+            self.assertEqual(st["safety_blocked_count"], 0)
+            self.assertEqual(st["recovery_blocked_count"], 0)
+            self.assertEqual(st["safety_nonempty_decision_count"], 0)
+            self.assertEqual(st["safety_empty_decision_count"], 1)
+            self.assertTrue(st["safety_diag_available"])
+            self.assertIsNone(st["raw_unsafe_prob_mass"])
+            # Must pass aggregate_metrics strict blocked/changed partition invariants.
+            ep_rec = _minimal_ep_record(include_m3=True, include_m3_div=True)
+            ep_rec.update(st)
+            agg = rb_mod.aggregate_metrics([ep_rec])
+            self.assertEqual(agg["nominal_blocked_count"], 0)
+            self.assertEqual(agg["safety_blocked_count"], 0)
+            self.assertEqual(agg["safety_empty_decision_count"], 1)
+
     def test_checkpoint_policy_explain_step_vs_select_actions_divergence_parity(self) -> None:
         # P1-1: Exact 7-legal-action Codex synthetic parity (F_safe=7, F_eff=3, uniform p ->
         # rho_diff=1.0, M_R=4/7) + mixed 3-agent batch with empty safe set across Shadow,
