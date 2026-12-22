@@ -204,6 +204,8 @@ def _collect_episode_frames(
                     info.get("action_mask"),
                     shield_obs=info.get("shield_obs"),
                     m2=info.get("m2"),
+                    cyclist_evidence=info.get("cyclist_evidence"),
+                    snapshot_time=info.get("snapshot_time"),
                     agent_id=aid,
                     active=active,
                     action_names=env.action_names,

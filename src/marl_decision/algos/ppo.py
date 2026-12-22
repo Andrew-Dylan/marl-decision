@@ -34,19 +34,128 @@ CHECKPOINT_SCHEMA_VERSION: int = 3
 
 def _compute_shield_imitation_loss(
     env_masked_logits: torch.Tensor,
-    eff_masks: torch.Tensor,
+    target_masks: torch.Tensor,
     valid_mask: torch.Tensor | None = None,
+    *,
+    mode: str = "legacy",
+    env_masks: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Distill the shield's safe subset back into raw actor logits (-log P_raw(a in eff_mask))."""
-    safe_m = ensure_feasible_mask_torch(eff_masks)
-    safe_only = env_masked_logits.masked_fill(~safe_m, -1e9)
-    nll = (
-        torch.logsumexp(env_masked_logits, dim=-1) - torch.logsumexp(safe_only, dim=-1)
-    ).clamp_min(0.0)
-    if valid_mask is not None:
-        vf = valid_mask.float()
-        return (nll * vf).sum() / vf.sum().clamp_min(1.0)
-    return nll.mean()
+    """Compute auxiliary shield imitation / M3 safety-internalization NLL loss.
+
+    Modes:
+    - ``"off"``: returns exact zero tensor (no auxiliary gradient).
+    - ``"legacy"``: ``-log sum_{a in F_eff} p_theta(a | s)`` over ``ensure_feasible(target_masks)``.
+    - ``"safety_only"``: ``-log sum_{a in F_safe} p_theta(a | s)`` over pre-emergency
+      ``F_safe(s) = E(s) & S(s)``; empty-safe-set (emergency) samples are excluded from
+      both loss numerator and denominator with exact zero gradient.
+    """
+    m = str(mode).strip().lower()
+    if m == "off":
+        return env_masked_logits.new_zeros(())
+    if m == "legacy":
+        safe_m = ensure_feasible_mask_torch(target_masks)
+        safe_only = env_masked_logits.masked_fill(~safe_m, -1e9)
+        nll = (
+            torch.logsumexp(env_masked_logits, dim=-1) - torch.logsumexp(safe_only, dim=-1)
+        ).clamp_min(0.0)
+        if valid_mask is not None:
+            vf = valid_mask.float()
+            return (nll * vf).sum() / vf.sum().clamp_min(1.0)
+        return nll.mean()
+    if m != "safety_only":
+        raise ValueError(f"Unsupported shield_imitation_mode '{mode}'.")
+
+    safe_m = target_masks.bool()
+    if env_masks is not None:
+        safe_m = safe_m & env_masks.bool()
+    nonempty = safe_m.any(dim=-1)
+    eff_valid = nonempty if valid_mask is None else (valid_mask.bool() & nonempty)
+    if int(eff_valid.sum().item()) == 0:
+        return env_masked_logits.sum() * 0.0
+
+    log_p = torch.log_softmax(env_masked_logits, dim=-1)
+    # Substitute all-True ONLY on excluded empty rows before logsumexp so empty rows
+    # contribute exact 0.0 value and exact 0.0 gradient without inf/NaN risk.
+    safe_for_lse = torch.where(nonempty.unsqueeze(-1), safe_m, torch.ones_like(safe_m))
+    safe_log_p = log_p.masked_fill(~safe_for_lse, -1e9)
+    nll = (-torch.logsumexp(safe_log_p, dim=-1)).clamp_min(0.0)
+    vf = eff_valid.to(nll.dtype)
+    return (nll * vf).sum() / vf.sum().clamp_min(1.0)
+
+
+@torch.no_grad()
+def _compute_step_safety_diagnostics(
+    env_masked_logits: torch.Tensor,
+    diag_safe_masks: torch.Tensor,
+    *,
+    env_masks: torch.Tensor | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute per-step sampling-time ``(raw_unsafe_prob_mass, autonomous_safe_selected, nonempty)``.
+
+    Empty-safe-set entries yield ``NaN`` for ``raw_unsafe_prob_mass`` and ``False`` for
+    ``autonomous_safe_selected`` so they are never conflated with valid ``0.0`` entries.
+    """
+    safe_m = diag_safe_masks.bool()
+    if env_masks is not None:
+        safe_m = safe_m & env_masks.bool()
+    nonempty_t = safe_m.any(dim=-1)
+    probs = torch.softmax(env_masked_logits, dim=-1)
+    p_safe = (probs * safe_m.to(probs.dtype)).sum(dim=-1).clamp(0.0, 1.0)
+    d_unsafe = (1.0 - p_safe).clamp(0.0, 1.0)
+    raw_argmax = env_masked_logits.argmax(dim=-1)
+    a_safe = safe_m.gather(-1, raw_argmax.unsqueeze(-1)).squeeze(-1) & nonempty_t
+    d_unsafe_out = torch.where(
+        nonempty_t,
+        d_unsafe,
+        torch.full_like(d_unsafe, float("nan")),
+    )
+    return (
+        d_unsafe_out.detach().cpu().numpy().astype(np.float32),
+        a_safe.detach().cpu().numpy().astype(bool),
+        nonempty_t.detach().cpu().numpy().astype(bool),
+    )
+
+
+@torch.no_grad()
+def _compute_safety_internalization_metrics(
+    env_masked_logits: torch.Tensor,
+    safe_masks: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
+    *,
+    env_masks: torch.Tensor | None = None,
+) -> tuple[float, float, int, int]:
+    """Return ``(d_unsafe_sum, a_safe_sum, nonempty_count, empty_count)`` over valid steps.
+
+    - ``D_unsafe(s) = 1 - sum_{a in F_safe(s)} p_theta(a | s)``
+    - ``A_safe(s) = 1[argmax_a p_theta(a | s) in F_safe(s)]``
+    Empty-safe-set samples (``F_safe(s) = empty``) are counted in ``empty_count`` and
+    excluded from the ``D_unsafe`` / ``A_safe`` averages.
+    """
+    safe_m = safe_masks.bool()
+    if env_masks is not None:
+        safe_m = safe_m & env_masks.bool()
+    nonempty = safe_m.any(dim=-1)
+    if valid_mask is None:
+        valid_b = torch.ones_like(nonempty, dtype=torch.bool)
+    else:
+        valid_b = valid_mask.bool()
+    eff_nonempty = valid_b & nonempty
+    eff_empty = valid_b & (~nonempty)
+    nonempty_cnt = int(eff_nonempty.sum().item())
+    empty_cnt = int(eff_empty.sum().item())
+    if nonempty_cnt == 0:
+        return 0.0, 0.0, 0, empty_cnt
+
+    probs = torch.softmax(env_masked_logits, dim=-1)
+    p_safe = (probs * safe_m.to(probs.dtype)).sum(dim=-1).clamp(0.0, 1.0)
+    d_unsafe = (1.0 - p_safe).clamp(0.0, 1.0)
+    raw_argmax = env_masked_logits.argmax(dim=-1)
+    a_safe = safe_m.gather(-1, raw_argmax.unsqueeze(-1)).squeeze(-1)
+
+    ne_f = eff_nonempty.to(probs.dtype)
+    d_unsafe_sum = float((d_unsafe * ne_f).sum().item())
+    a_safe_sum = float((a_safe.to(probs.dtype) * ne_f).sum().item())
+    return d_unsafe_sum, a_safe_sum, nonempty_cnt, empty_cnt
 
 
 def _summarize_ratio_deviations(
@@ -210,6 +319,10 @@ class CheckpointPolicy:
         self._ep_admissible_action_changed: int = 0
         self._ep_vis_shield_triggers: int = 0
         self._ep_bel_shield_triggers: int = 0
+        self._ep_safety_nonempty_decisions: int = 0
+        self._ep_safety_empty_decisions: int = 0
+        self._ep_raw_unsafe_prob_mass_sum: float = 0.0
+        self._ep_autonomous_safe_selected: int = 0
 
     @classmethod
     def from_path(
@@ -325,11 +438,17 @@ class CheckpointPolicy:
         self._ep_admissible_action_changed = 0
         self._ep_vis_shield_triggers = 0
         self._ep_bel_shield_triggers = 0
+        self._ep_safety_nonempty_decisions = 0
+        self._ep_safety_empty_decisions = 0
+        self._ep_raw_unsafe_prob_mass_sum = 0.0
+        self._ep_autonomous_safe_selected = 0
 
-    def get_episode_shield_stats(self) -> dict[str, float | int]:
+    def get_episode_shield_stats(self) -> dict[str, float | int | bool | None]:
         """Return per-episode shield intervention rates and exact raw decision counts."""
         denom = float(max(self._ep_active_decisions, 1))
         has_dec = self._ep_active_decisions > 0
+        has_safe_dec = self._ep_safety_nonempty_decisions > 0
+        diag_avail = (self._ep_safety_nonempty_decisions + self._ep_safety_empty_decisions) > 0
         nominal_blocked = (
             float(self._ep_shield_interventions) / denom if has_dec else 0.0
         )
@@ -360,6 +479,17 @@ class CheckpointPolicy:
             "belief_shield_rate": (
                 float(self._ep_bel_shield_triggers) / denom if has_dec else 0.0
             ),
+            "safety_diag_available": bool(diag_avail),
+            "raw_unsafe_prob_mass": (
+                float(self._ep_raw_unsafe_prob_mass_sum) / float(self._ep_safety_nonempty_decisions)
+                if has_safe_dec
+                else None
+            ),
+            "autonomous_safe_selection_rate": (
+                float(self._ep_autonomous_safe_selected) / float(self._ep_safety_nonempty_decisions)
+                if has_safe_dec
+                else None
+            ),
             "active_decision_count": int(self._ep_active_decisions),
             "nominal_blocked_count": int(self._ep_shield_interventions),
             "safety_blocked_count": int(self._ep_safety_blocked),
@@ -368,6 +498,8 @@ class CheckpointPolicy:
             "safety_changed_count": int(self._ep_safety_changed),
             "recovery_changed_count": int(self._ep_recovery_changed),
             "admissible_changed_count": int(self._ep_admissible_action_changed),
+            "safety_nonempty_decision_count": int(self._ep_safety_nonempty_decisions),
+            "safety_empty_decision_count": int(self._ep_safety_empty_decisions),
         }
 
     def _step_internal(
@@ -378,6 +510,8 @@ class CheckpointPolicy:
         agent_id: str = "default",
         shield_obs: np.ndarray | None = None,
         m2: tuple | None = None,
+        cyclist_evidence: tuple | None = None,
+        snapshot_time: float | None = None,
         active: bool = True,
         return_xai: bool = False,
         action_names: Sequence[str] | None = None,
@@ -426,12 +560,17 @@ class CheckpointPolicy:
             belief_probs=belief_probs_np,
             agent_ids=(agent_id,),
             candidates=[m2],
+            cyclist_evidence=[cyclist_evidence] if cyclist_evidence is not None else None,
+            snapshot_times=[snapshot_time] if snapshot_time is not None else None,
         )
         shield_mask_np = mask_info["shield_mask"]
         vis_mask_np = mask_info["visible_shield_mask"]
         bel_mask_np = mask_info["belief_shield_mask"]
         safety_mask_np = mask_info["safety_mask"]
+        recovery_mask_np = mask_info["recovery_mask"]
         recovery_blocked_np = mask_info["recovery_blocked_mask"]
+        diag_avail = bool(mask_info.get("safety_diag_available", False))
+        diag_safety_mask_np = mask_info.get("diag_safety_mask")
         env_mask_t = torch.as_tensor(env_mask_np, dtype=torch.bool, device=self.device).unsqueeze(0)
         shield_mask_t = (
             torch.as_tensor(shield_mask_np, dtype=torch.bool, device=self.device).unsqueeze(0)
@@ -485,6 +624,32 @@ class CheckpointPolicy:
         if bel_trig:
             self._ep_bel_shield_triggers += 1
 
+        raw_probs_np = torch.softmax(env_masked_logits_t[0], dim=-1).cpu().numpy()
+        safe_feas_np: np.ndarray | None
+        if diag_avail and diag_safety_mask_np is not None:
+            safe_feas_np = (
+                (env_mask_np & np.asarray(diag_safety_mask_np, dtype=bool))
+                if self.algo_cfg.use_action_mask
+                else np.asarray(diag_safety_mask_np, dtype=bool)
+            )
+            if bool(safe_feas_np.any()):
+                raw_unsafe_mass_val: float | None = float(
+                    np.clip(1.0 - float(raw_probs_np[safe_feas_np].sum()), 0.0, 1.0)
+                )
+                auto_safe_val: bool | None = bool(safe_feas_np[raw_act])
+                self._ep_safety_nonempty_decisions += 1
+                self._ep_raw_unsafe_prob_mass_sum += raw_unsafe_mass_val
+                if auto_safe_val:
+                    self._ep_autonomous_safe_selected += 1
+            else:
+                raw_unsafe_mass_val = None
+                auto_safe_val = None
+                self._ep_safety_empty_decisions += 1
+        else:
+            safe_feas_np = None
+            raw_unsafe_mass_val = None
+            auto_safe_val = None
+
         if not return_xai:
             return action, None
 
@@ -536,9 +701,25 @@ class CheckpointPolicy:
             "env_mask": env_mask_np.astype(bool).tolist(),
             "visible_shield_mask": vis_mask_np.astype(bool).tolist(),
             "belief_shield_mask": bel_mask_np.astype(bool).tolist(),
+            "safety_mask": safety_mask_np.astype(bool).tolist(),
+            "recovery_mask": recovery_mask_np.astype(bool).tolist(),
+            "safety_diag_available": bool(diag_avail and diag_safety_mask_np is not None),
+            "diag_safety_mask": (
+                np.asarray(diag_safety_mask_np, dtype=bool).tolist()
+                if (diag_avail and diag_safety_mask_np is not None)
+                else None
+            ),
+            "diag_safe_feasible_mask": (
+                safe_feas_np.astype(bool).tolist() if safe_feas_np is not None else None
+            ),
+            "safe_feasible_mask": (
+                safe_feas_np.astype(bool).tolist() if safe_feas_np is not None else None
+            ),
             "shield_mask": shield_mask_np.astype(bool).tolist(),
             "effective_mask": eff_mask_np.astype(bool).tolist(),
-            "raw_policy_probs": torch.softmax(env_masked_logits_t[0], dim=-1).cpu().numpy().tolist(),
+            "raw_unsafe_prob_mass": raw_unsafe_mass_val,
+            "autonomous_safe_selected": auto_safe_val,
+            "raw_policy_probs": raw_probs_np.tolist(),
             "shielded_policy_probs": torch.softmax(masked_logits_t[0], dim=-1).cpu().numpy().tolist(),
         }
         if self.shield.m2.mode:
@@ -555,6 +736,8 @@ class CheckpointPolicy:
         agent_id: str = "default",
         shield_obs: np.ndarray | None = None,
         m2: tuple | None = None,
+        cyclist_evidence: tuple | None = None,
+        snapshot_time: float | None = None,
         active: bool = True,
     ) -> int:
         action, _ = self._step_internal(
@@ -563,6 +746,8 @@ class CheckpointPolicy:
             agent_id=agent_id,
             shield_obs=shield_obs,
             m2=m2,
+            cyclist_evidence=cyclist_evidence,
+            snapshot_time=snapshot_time,
             active=active,
             return_xai=False,
         )
@@ -577,6 +762,8 @@ class CheckpointPolicy:
         agent_id: str = "default",
         shield_obs: np.ndarray | None = None,
         m2: tuple | None = None,
+        cyclist_evidence: tuple | None = None,
+        snapshot_time: float | None = None,
         active: bool = True,
         action_names: Sequence[str] | None = None,
     ) -> dict[str, Any]:
@@ -587,6 +774,8 @@ class CheckpointPolicy:
             agent_id=agent_id,
             shield_obs=shield_obs,
             m2=m2,
+            cyclist_evidence=cyclist_evidence,
+            snapshot_time=snapshot_time,
             active=active,
             return_xai=True,
             action_names=action_names,
@@ -660,12 +849,24 @@ class CheckpointPolicy:
             belief_probs=belief_probs_np,
             agent_ids=active_aids,
             candidates=[(infos or {}).get(a, {}).get("m2") for a in active_aids] if self.shield.m2.mode else None,
+            cyclist_evidence=(
+                [(infos or {}).get(a, {}).get("cyclist_evidence") for a in active_aids]
+                if self.shield.m2.mode
+                else None
+            ),
+            snapshot_times=(
+                [(infos or {}).get(a, {}).get("snapshot_time") for a in active_aids]
+                if self.shield.m2.mode
+                else None
+            ),
         )
         shield_mask_np = mask_info["shield_mask"]
         vis_mask_np = mask_info["visible_shield_mask"]
         bel_mask_np = mask_info["belief_shield_mask"]
         safety_mask_np = mask_info["safety_mask"]
         recovery_blocked_np = mask_info["recovery_blocked_mask"]
+        diag_avail_batch = bool(mask_info.get("safety_diag_available", False))
+        diag_safety_mask_batch = mask_info.get("diag_safety_mask")
         env_mask_t = torch.as_tensor(env_mask_batch_np, dtype=torch.bool, device=self.device)
         shield_mask_t = (
             torch.as_tensor(shield_mask_np, dtype=torch.bool, device=self.device)
@@ -714,6 +915,18 @@ class CheckpointPolicy:
             self._ep_bel_shield_triggers += int(
                 np.sum(~bel_mask_np[row_idx, raw_acts_arr])
             )
+        if diag_avail_batch and diag_safety_mask_batch is not None:
+            diag_saf_t = torch.as_tensor(diag_safety_mask_batch, dtype=torch.bool, device=self.device)
+            safe_feas_batch_t = (
+                (env_mask_t & diag_saf_t) if self.algo_cfg.use_action_mask else diag_saf_t
+            )
+            du_sum, as_sum, ne_cnt, em_cnt = _compute_safety_internalization_metrics(
+                env_logits_t, safe_feas_batch_t
+            )
+            self._ep_safety_nonempty_decisions += ne_cnt
+            self._ep_safety_empty_decisions += em_cnt
+            self._ep_raw_unsafe_prob_mass_sum += du_sum
+            self._ep_autonomous_safe_selected += int(round(as_sum))
 
         for idx, aid in enumerate(active_aids):
             actions[aid] = int(acts_arr[idx])
@@ -1077,6 +1290,27 @@ class MAPPOTrainer:
                     active_mask=was_active_flat,
                     agent_ids=flat_agent_ids,
                     candidates=getattr(vec_env, "last_m2", None),
+                    cyclist_evidence=getattr(vec_env, "last_cyclist_evidence", None),
+                    snapshot_times=getattr(vec_env, "last_snapshot_times", None),
+                )
+                safety_mask_flat = (
+                    np.asarray(self.shield.last_safety_mask, dtype=bool)
+                    if self.shield.last_safety_mask is not None
+                    else shield_mask_flat
+                )
+                recovery_mask_flat = (
+                    np.asarray(self.shield.last_recovery_mask, dtype=bool)
+                    if self.shield.last_recovery_mask is not None
+                    else np.ones_like(shield_mask_flat, dtype=bool)
+                )
+                diag_avail_flat = bool(
+                    self.shield.last_diag_available
+                    and self.shield.last_diag_safety_mask is not None
+                )
+                diag_safety_mask_flat = (
+                    np.asarray(self.shield.last_diag_safety_mask, dtype=bool)
+                    if diag_avail_flat
+                    else np.ones_like(shield_mask_flat, dtype=bool)
                 )
                 shield_mask_t = torch.as_tensor(
                     shield_mask_flat, dtype=torch.bool, device=self.device
@@ -1087,6 +1321,18 @@ class MAPPOTrainer:
                     env_mask=env_mask_t,
                     shield_mask=shield_mask_t if self.shield.enabled else None,
                 )
+                if diag_avail_flat:
+                    diag_saf_t = torch.as_tensor(
+                        diag_safety_mask_flat, dtype=torch.bool, device=self.device
+                    )
+                    raw_unsafe_flat, auto_safe_flat, _ = _compute_step_safety_diagnostics(
+                        env_logits_t,
+                        diag_saf_t,
+                        env_masks=env_mask_t if self.config.use_action_mask else None,
+                    )
+                else:
+                    raw_unsafe_flat = np.full((batch_n,), np.nan, dtype=np.float32)
+                    auto_safe_flat = np.zeros((batch_n,), dtype=bool)
                 dist = Categorical(logits=logits_t)
                 acts_t = dist.sample()
                 self.shield.m2.record(env_logits_t, acts_t, stochastic=True)
@@ -1119,6 +1365,16 @@ class MAPPOTrainer:
                 num_envs, n_ag, self.config.rnn_hidden_dim
             )
             shield_mask_e = shield_mask_flat.reshape(num_envs, n_ag, self.num_actions)
+            safety_mask_e = safety_mask_flat.reshape(num_envs, n_ag, self.num_actions)
+            recovery_mask_e = recovery_mask_flat.reshape(num_envs, n_ag, self.num_actions)
+            diag_safety_mask_e = diag_safety_mask_flat.reshape(num_envs, n_ag, self.num_actions)
+            diag_avail_e = (
+                was_active_e.copy() if diag_avail_flat else np.zeros((num_envs, n_ag), dtype=bool)
+            )
+            raw_unsafe_e = np.where(
+                diag_avail_e, raw_unsafe_flat.reshape(num_envs, n_ag), np.nan
+            ).astype(np.float32)
+            auto_safe_e = auto_safe_flat.reshape(num_envs, n_ag) & diag_avail_e
             eff_mask_e = eff_mask_t.cpu().numpy().reshape(num_envs, n_ag, self.num_actions)
             intervened_e = (
                 intervened_t.cpu().numpy().reshape(num_envs, n_ag) & was_active_e
@@ -1198,6 +1454,12 @@ class MAPPOTrainer:
                     trunc_cost_bootstrap_values=trunc_cost_boot_e[e],
                     env_action_mask=env_mask_e[e],
                     shield_mask=shield_mask_e[e],
+                    safety_mask=safety_mask_e[e],
+                    recovery_mask=recovery_mask_e[e],
+                    diag_safety_mask=diag_safety_mask_e[e],
+                    safety_diag_available=diag_avail_e[e],
+                    raw_unsafe_prob_mass=raw_unsafe_e[e],
+                    autonomous_safe_selected=auto_safe_e[e],
                     effective_mask=eff_mask_e[e],
                     shield_intervened=intervened_e[e],
                     det_action_changed=det_changed_e[e],
@@ -1425,6 +1687,35 @@ class MAPPOTrainer:
                     active_mask=was_active_arr,
                     agent_ids=self.agent_ids,
                     candidates=[self._cur_infos.get(a, {}).get("m2") for a in self.agent_ids] if self.shield.m2.mode else None,
+                    cyclist_evidence=(
+                        [self._cur_infos.get(a, {}).get("cyclist_evidence") for a in self.agent_ids]
+                        if self.shield.m2.mode
+                        else None
+                    ),
+                    snapshot_times=(
+                        [self._cur_infos.get(a, {}).get("snapshot_time") for a in self.agent_ids]
+                        if self.shield.m2.mode
+                        else None
+                    ),
+                )
+                safety_mask_arr = (
+                    np.asarray(self.shield.last_safety_mask, dtype=bool)
+                    if self.shield.last_safety_mask is not None
+                    else shield_mask_arr
+                )
+                recovery_mask_arr = (
+                    np.asarray(self.shield.last_recovery_mask, dtype=bool)
+                    if self.shield.last_recovery_mask is not None
+                    else np.ones_like(shield_mask_arr, dtype=bool)
+                )
+                diag_avail_arr_flag = bool(
+                    self.shield.last_diag_available
+                    and self.shield.last_diag_safety_mask is not None
+                )
+                diag_safety_mask_arr = (
+                    np.asarray(self.shield.last_diag_safety_mask, dtype=bool)
+                    if diag_avail_arr_flag
+                    else np.ones_like(shield_mask_arr, dtype=bool)
                 )
                 shield_mask_t = torch.as_tensor(shield_mask_arr, dtype=torch.bool, device=self.device)
                 logits_t, raw_argmax_t, eff_mask_t, env_logits_t = self.policy.logits_from_features(
@@ -1433,6 +1724,18 @@ class MAPPOTrainer:
                     env_mask=env_mask_t,
                     shield_mask=shield_mask_t if self.shield.enabled else None,
                 )
+                if diag_avail_arr_flag:
+                    diag_saf_t = torch.as_tensor(
+                        diag_safety_mask_arr, dtype=torch.bool, device=self.device
+                    )
+                    raw_unsafe_arr, auto_safe_arr, _ = _compute_step_safety_diagnostics(
+                        env_logits_t,
+                        diag_saf_t,
+                        env_masks=env_mask_t if self.config.use_action_mask else None,
+                    )
+                else:
+                    raw_unsafe_arr = np.full((self.num_agents,), np.nan, dtype=np.float32)
+                    auto_safe_arr = np.zeros((self.num_agents,), dtype=bool)
                 dist = Categorical(logits=logits_t)
                 acts_t = dist.sample()
                 self.shield.m2.record(env_logits_t, acts_t, stochastic=True)
@@ -1465,6 +1768,13 @@ class MAPPOTrainer:
             cost_val_np = cost_val_t.cpu().numpy()
             next_rnn_np = next_rnn_t.cpu().numpy()
             eff_mask_np = eff_mask_t.cpu().numpy()
+            diag_avail_np = (
+                was_active_arr.copy()
+                if diag_avail_arr_flag
+                else np.zeros((self.num_agents,), dtype=bool)
+            )
+            raw_unsafe_np = np.where(diag_avail_np, raw_unsafe_arr, np.nan).astype(np.float32)
+            auto_safe_np = auto_safe_arr & diag_avail_np
             intervened_np = intervened_t.cpu().numpy()
             det_changed_np = det_changed_t.cpu().numpy() & was_active_arr
             admissible_changed_np = admissible_changed_t.cpu().numpy() & was_active_arr
@@ -1558,6 +1868,12 @@ class MAPPOTrainer:
                 trunc_cost_bootstrap_values=trunc_cost_boot_arr,
                 env_action_mask=env_mask_arr,
                 shield_mask=shield_mask_arr,
+                safety_mask=safety_mask_arr,
+                recovery_mask=recovery_mask_arr,
+                diag_safety_mask=diag_safety_mask_arr,
+                safety_diag_available=diag_avail_np,
+                raw_unsafe_prob_mass=raw_unsafe_np,
+                autonomous_safe_selected=auto_safe_np,
                 effective_mask=eff_mask_np,
                 shield_intervened=intervened_np,
                 det_action_changed=det_changed_np,
@@ -1815,7 +2131,13 @@ class MAPPOTrainer:
                 "raw_act_dist": [0.0] * self.num_actions,
                 "raw_act_accel_frac": 0.0,
                 "raw_act_brake_frac": 0.0,
+                "shield_imitation_mode": str(self.config.shield_imitation_mode),
                 "shield_imitation_loss": 0.0,
+                "safety_diag_available": False,
+                "raw_unsafe_prob_mass": None,
+                "autonomous_safe_selection_rate": None,
+                "safety_nonempty_decision_count": 0,
+                "safety_empty_decision_count": 0,
                 "lr": cur_lr,
                 "epochs_ran": 0.0,
                 "lagrangian_lambda": float(self.lagrangian.value),
@@ -1830,6 +2152,118 @@ class MAPPOTrainer:
         pg_losses, vf_losses, cvf_losses, bel_losses, shd_imit_losses, entropies, kls, clip_fracs, g_norms = (
             [], [], [], [], [], [], [], [], []
         )
+        imit_mode = str(self.config.shield_imitation_mode)
+        imit_active = bool(
+            self.config.use_shield
+            and imit_mode != "off"
+            and self.config.shield_imitation_coef > 0.0
+        )
+
+        # Rollout-level pre-update safety internalization metrics: strictly once per active
+        # decision with available safety criterion, independent of PPO epochs / shuffle / KL stop.
+        diag_avail_buf = active_mask & buf.safety_diag_available[:t_len]
+        diag_mask_buf = (
+            buf.diag_safe_feasible_mask[:t_len]
+            if self.config.use_action_mask
+            else buf.diag_safety_mask[:t_len]
+        )
+        diag_safe_any_buf = np.any(diag_mask_buf, axis=-1)
+        diag_safe_ne_buf = diag_avail_buf & diag_safe_any_buf
+        diag_safe_em_buf = diag_avail_buf & (~diag_safe_any_buf)
+        safety_nonempty_count = int(np.sum(diag_safe_ne_buf))
+        safety_empty_count = int(np.sum(diag_safe_em_buf))
+        safety_diag_available_flag = (safety_nonempty_count + safety_empty_count) > 0
+        raw_unsafe_prob_mass: float | None = None
+        autonomous_safe_selection_rate: float | None = None
+        if safety_nonempty_count > 0:
+            stored_du = buf.raw_unsafe_prob_mass[:t_len][diag_safe_ne_buf]
+            if bool(np.isfinite(stored_du).all()):
+                raw_unsafe_prob_mass = float(np.mean(stored_du))
+                autonomous_safe_selection_rate = float(
+                    np.mean(buf.autonomous_safe_selected[:t_len][diag_safe_ne_buf])
+                )
+            else:
+                # Fallback for manually populated buffers without rollout-time metrics:
+                # single deterministic pre-update no-grad pass before any optimizer step.
+                was_training = self.policy.training
+                self.policy.eval()
+                du_pre_sum = 0.0
+                as_pre_sum = 0.0
+                ne_pre_cnt = 0
+                try:
+                    with torch.no_grad():
+                        if self.config.use_recurrent:
+                            for mb_pre in buf.iter_sequence_minibatches(
+                                seq_len=self.config.seq_len,
+                                burn_in=self.config.burn_in,
+                                num_minibatches=self.config.num_minibatches,
+                                rng=None,
+                                device=self.device,
+                            ):
+                                _, _, _, env_l_pre = self.policy.forward_actor_seq(
+                                    mb_pre["obs"],
+                                    mb_pre["init_rnn"],
+                                    eff_mask_seq=mb_pre["eff_masks"],
+                                    env_mask_seq=mb_pre.get("env_masks"),
+                                    burn_in_obs=mb_pre["burn_in_obs"],
+                                    burn_in_valid=mb_pre["burn_in_valid"],
+                                    return_belief=True,
+                                    return_raw_logits=True,
+                                )
+                                v_pre = mb_pre["valid_mask"] & mb_pre["safety_diag_available"]
+                                diag_m_pre = (
+                                    mb_pre["diag_safe_masks"]
+                                    if self.config.use_action_mask
+                                    else mb_pre["diag_safety_masks"]
+                                )
+                                du_s, as_s, ne_c, _ = _compute_safety_internalization_metrics(
+                                    env_l_pre,
+                                    diag_m_pre,
+                                    valid_mask=v_pre,
+                                    env_masks=mb_pre.get("env_masks") if self.config.use_action_mask else None,
+                                )
+                                du_pre_sum += du_s
+                                as_pre_sum += as_s
+                                ne_pre_cnt += ne_c
+                        else:
+                            for mb_pre in buf.iter_flat_minibatches(
+                                self.config.num_minibatches,
+                                None,
+                                device=self.device,
+                            ):
+                                _, _, _, _, aux_pre = self.policy.forward_actor_step(
+                                    mb_pre.obs,
+                                    env_mask=mb_pre.env_masks if mb_pre.env_masks is not None else mb_pre.eff_masks,
+                                    shield_mask=mb_pre.eff_masks,
+                                    return_aux=True,
+                                )
+                                diag_m_pre_flat = (
+                                    (
+                                        mb_pre.diag_safe_masks
+                                        if mb_pre.diag_safe_masks is not None
+                                        else mb_pre.safe_masks
+                                    )
+                                    if self.config.use_action_mask
+                                    else (
+                                        mb_pre.diag_safety_masks
+                                        if mb_pre.diag_safety_masks is not None
+                                        else mb_pre.safety_masks
+                                    )
+                                )
+                                du_s, as_s, ne_c, _ = _compute_safety_internalization_metrics(
+                                    aux_pre["env_masked_logits"],
+                                    diag_m_pre_flat,
+                                    valid_mask=mb_pre.safety_diag_available,
+                                    env_masks=mb_pre.env_masks if self.config.use_action_mask else None,
+                                )
+                                du_pre_sum += du_s
+                                as_pre_sum += as_s
+                                ne_pre_cnt += ne_c
+                finally:
+                    self.policy.train(was_training)
+                if ne_pre_cnt > 0:
+                    raw_unsafe_prob_mass = float(du_pre_sum / ne_pre_cnt)
+                    autonomous_safe_selection_rate = float(as_pre_sum / ne_pre_cnt)
         # Fail-fast pre-flight finiteness check across the entire active rollout buffer before any optimizer step.
         active_rows = np.any(active_mask, axis=1)
         buf_checks: list[tuple[str, np.ndarray]] = [
@@ -1956,14 +2390,46 @@ class MAPPOTrainer:
                         - self.config.entropy_coef * ent_loss
                     )
 
-                    if self.config.use_shield and self.config.shield_imitation_coef > 0.0:
-                        shd_loss = _compute_shield_imitation_loss(
-                            env_logits_seq,
-                            mb["eff_masks"],
-                            valid_mask=mb["valid_mask"],
-                        )
-                        loss = loss + self.config.shield_imitation_coef * shd_loss
-                        shd_imit_losses.append(float(shd_loss.item()))
+                    if imit_active:
+                        if imit_mode == "safety_only":
+                            safe_masks_seq = (
+                                mb.get("safe_masks")
+                                if self.config.use_action_mask
+                                else mb.get("safety_masks")
+                            )
+                            if safe_masks_seq is None:
+                                env_m_seq = mb.get("env_masks")
+                                safe_masks_seq = (
+                                    mb["eff_masks"] & env_m_seq
+                                    if (self.config.use_action_mask and env_m_seq is not None)
+                                    else mb["eff_masks"]
+                                )
+                            env_m_for_safe = mb.get("env_masks") if self.config.use_action_mask else None
+                            eff_safe_seq = (
+                                safe_masks_seq.bool() & env_m_for_safe.bool()
+                                if env_m_for_safe is not None
+                                else safe_masks_seq.bool()
+                            )
+                            ne_cnt = int((mb["valid_mask"].bool() & eff_safe_seq.any(dim=-1)).sum().item())
+                            shd_loss = _compute_shield_imitation_loss(
+                                env_logits_seq,
+                                safe_masks_seq,
+                                valid_mask=mb["valid_mask"],
+                                mode="safety_only",
+                                env_masks=env_m_for_safe,
+                            )
+                            loss = loss + self.config.shield_imitation_coef * shd_loss
+                            if ne_cnt > 0:
+                                shd_imit_losses.append(float(shd_loss.item()))
+                        else:
+                            shd_loss = _compute_shield_imitation_loss(
+                                env_logits_seq,
+                                mb["eff_masks"],
+                                valid_mask=mb["valid_mask"],
+                                mode="legacy",
+                            )
+                            loss = loss + self.config.shield_imitation_coef * shd_loss
+                            shd_imit_losses.append(float(shd_loss.item()))
 
                     if self.config.use_belief and b_logits_seq is not None:
                         b_loss = compute_masked_belief_loss(
@@ -2118,13 +2584,41 @@ class MAPPOTrainer:
                         - self.config.entropy_coef * entropy
                     )
 
-                    if self.config.use_shield and self.config.shield_imitation_coef > 0.0:
-                        shd_loss = _compute_shield_imitation_loss(
-                            aux["env_masked_logits"],
-                            mb.eff_masks,
-                        )
-                        loss = loss + self.config.shield_imitation_coef * shd_loss
-                        shd_imit_losses.append(float(shd_loss.item()))
+                    if imit_active:
+                        if imit_mode == "safety_only":
+                            safe_masks_mb = (
+                                mb.safe_masks if self.config.use_action_mask else mb.safety_masks
+                            )
+                            if safe_masks_mb is None:
+                                safe_masks_mb = (
+                                    mb.eff_masks & mb.env_masks
+                                    if (self.config.use_action_mask and mb.env_masks is not None)
+                                    else mb.eff_masks
+                                )
+                            env_m_for_safe_flat = mb.env_masks if self.config.use_action_mask else None
+                            eff_safe_flat = (
+                                safe_masks_mb.bool() & env_m_for_safe_flat.bool()
+                                if env_m_for_safe_flat is not None
+                                else safe_masks_mb.bool()
+                            )
+                            ne_cnt = int(eff_safe_flat.any(dim=-1).sum().item())
+                            shd_loss = _compute_shield_imitation_loss(
+                                aux["env_masked_logits"],
+                                safe_masks_mb,
+                                mode="safety_only",
+                                env_masks=env_m_for_safe_flat,
+                            )
+                            loss = loss + self.config.shield_imitation_coef * shd_loss
+                            if ne_cnt > 0:
+                                shd_imit_losses.append(float(shd_loss.item()))
+                        else:
+                            shd_loss = _compute_shield_imitation_loss(
+                                aux["env_masked_logits"],
+                                mb.eff_masks,
+                                mode="legacy",
+                            )
+                            loss = loss + self.config.shield_imitation_coef * shd_loss
+                            shd_imit_losses.append(float(shd_loss.item()))
 
                     b_logits = aux.get("belief_logits")
                     if self.config.use_belief and b_logits is not None:
@@ -2301,7 +2795,13 @@ class MAPPOTrainer:
             "raw_act_dist": raw_act_dist,
             "raw_act_accel_frac": raw_act_accel_frac,
             "raw_act_brake_frac": raw_act_brake_frac,
+            "shield_imitation_mode": imit_mode,
             "shield_imitation_loss": float(np.mean(shd_imit_losses)) if shd_imit_losses else 0.0,
+            "safety_diag_available": bool(safety_diag_available_flag),
+            "raw_unsafe_prob_mass": raw_unsafe_prob_mass,
+            "autonomous_safe_selection_rate": autonomous_safe_selection_rate,
+            "safety_nonempty_decision_count": safety_nonempty_count,
+            "safety_empty_decision_count": safety_empty_count,
             "lr": cur_lr,
             "epochs_ran": float(epochs_ran),
             "lagrangian_lambda": float(self.lagrangian.value),

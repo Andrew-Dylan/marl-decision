@@ -223,7 +223,13 @@ def _vec_worker_main(
                     share_obs=share_obs,
                 )
                 candidates = [infos_d.get(a, {}).get("m2") for a in agent_ids] if env.m2 else []
-                remote.send(("ok", (*packed, r_sh_obs, candidates)))
+                evidences = (
+                    [infos_d.get(a, {}).get("cyclist_evidence") for a in agent_ids]
+                    if env.m2
+                    else []
+                )
+                snap_times = [infos_d.get(a, {}).get("snapshot_time") for a in agent_ids]
+                remote.send(("ok", (*packed, r_sh_obs, candidates, evidences, snap_times)))
             elif cmd == "step":
                 action_vec, next_reset_seed = payload
                 step_agents = list(env.agents)
@@ -336,6 +342,10 @@ def _vec_worker_main(
                             cur_shield_obs,
                             [(r_infos_d if ep_done else next_infos_d).get(a, {}).get("m2")
                              for a in agent_ids] if env.m2 else [],
+                            [(r_infos_d if ep_done else next_infos_d).get(a, {}).get("cyclist_evidence")
+                             for a in agent_ids] if env.m2 else [],
+                            [(r_infos_d if ep_done else next_infos_d).get(a, {}).get("snapshot_time")
+                             for a in agent_ids],
                         ),
                     )
                 )
@@ -451,6 +461,8 @@ class SubprocAVCyclistVecEnv:
         self.m2_mode = meta0.get("m2_mode")
         self.m2 = meta0.get("m2")
         self.last_m2 = []
+        self.last_cyclist_evidence = []
+        self.last_snapshot_times: list[float | None] = []
 
     def _recv_checked(self, remote: Connection) -> Any:
         try:
@@ -483,6 +495,8 @@ class SubprocAVCyclistVecEnv:
         else:
             self.last_shield_obs = np.stack([res[5] for res in results], axis=0)
         self.last_m2 = [row for res in results for row in res[6]]
+        self.last_cyclist_evidence = [row for res in results for row in res[7]]
+        self.last_snapshot_times = [t for res in results for t in res[8]]
         return obs, g_states, env_masks, actives, belief_targets
 
     def step_async(
@@ -524,6 +538,8 @@ class SubprocAVCyclistVecEnv:
             cur_shield_obs = np.stack([res[15] for res in results], axis=0)
         self.last_shield_obs = cur_shield_obs
         self.last_m2 = [row for res in results for row in res[16]]
+        self.last_cyclist_evidence = [row for res in results for row in res[17]]
+        self.last_snapshot_times = [t for res in results for t in res[18]]
         return {
             "next_obs": next_obs,
             "next_global_states": next_gs,

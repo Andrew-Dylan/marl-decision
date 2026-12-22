@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
 from marl_decision.algos.shield.types import (
+    ACT_DECEL,
+    ACT_KEEP,
     ACT_LANE_LEFT,
     ACT_LANE_RIGHT,
+    ACT_MILD_DECEL,
     ACT_STRONG_ACCEL,
     CYC_HL,
     CYC_HW,
@@ -24,6 +28,381 @@ from marl_decision.algos.shield.types import (
     block_actions,
 )
 from marl_decision.envs.observation import _obb_distance_raw, _obb_ttc_raw
+from marl_decision.envs.risk_evidence import CyclistRiskEvidence, validate_slot_evidence
+
+# Fix 3.1b: Red-light sustained-braking longitudinal risk coordination bounds.
+_RED_BRAKE_MIN_DT_S: float = 0.05
+_RED_BRAKE_MAX_DT_S: float = 0.35
+_RED_BRAKE_HIST_TTL_S: float = 0.50
+_RED_BRAKE_STOP_SPEED_MPS: float = 0.15
+_RED_BRAKE_MAX_STOP_ACCEL_MPS2: float = 0.0
+_RED_BRAKE_PREV_DECEL_MPS2: float = 0.50
+_RED_BRAKE_CURR_DECEL_MPS2: float = 1.00
+_RED_BRAKE_MIN_AVG_DECEL_MPS2: float = 0.80
+_RED_BRAKE_MIN_DV_MPS: float = 0.05
+_RED_BRAKE_CAP_MPS2: float = 3.50
+_RED_BRAKE_CONS_DERATE: float = 0.85
+_RED_BRAKE_TAU_S: float = 0.10
+_RED_BRAKE_EPS_STOP_M: float = 0.30
+_RED_BRAKE_EPS_ZONE_M: float = 0.30
+_RED_BRAKE_SOFT_MIN_OBB_M: float = 2.20
+_RED_BRAKE_CLEAR_MIN_OBB_M: float = 2.80
+_RED_BRAKE_CLEAR_MIN_M_STOP_M: float = 0.20
+_RED_BRAKE_CLEAR_MIN_M_ZONE_M: float = 0.25
+_COORD_CLEAR_STATUSES: frozenset[str] = frozenset(
+    ("disjoint", "inside_clear", "clear_first", "yield_gap", "following")
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CyclistBrakeHistoryEntry:
+    """Mode-isolated per-(agent, cyclist) previous validated braking state."""
+
+    snapshot_time: float
+    speed_mps: float
+    accel_mps2: float
+    braking_streak: int
+
+
+def _update_cyclist_brake_history(
+    agent_hist: dict[str, CyclistBrakeHistoryEntry] | None,
+    aligned_ev_by_slot: dict[int, CyclistRiskEvidence],
+    expected_snapshot_time: float | None,
+) -> dict[int, tuple[bool, int, float]]:
+    """Verify multi-step sustained cyclist deceleration without future peeking.
+
+    Returns ``slot_idx -> (sustained_braking, braking_streak, b_obs_mps2)``.
+    Fails closed when history, clock, or consecutive ``dt`` is unavailable.
+    """
+    if (
+        agent_hist is None
+        or expected_snapshot_time is None
+        or not math.isfinite(float(expected_snapshot_time))
+    ):
+        return {}
+    snap_t = float(expected_snapshot_time)
+    if any(entry.snapshot_time > snap_t + 1e-6 for entry in agent_hist.values()):
+        agent_hist.clear()
+    else:
+        stale_cids = [
+            cid for cid, entry in agent_hist.items()
+            if (snap_t - entry.snapshot_time) > _RED_BRAKE_HIST_TTL_S
+        ]
+        for cid in stale_cids:
+            agent_hist.pop(cid, None)
+
+    prev_snapshot = dict(agent_hist)
+    results: dict[int, tuple[bool, int, float]] = {}
+    updates: dict[str, CyclistBrakeHistoryEntry | None] = {}
+
+    for k, ev in aligned_ev_by_slot.items():
+        cid = str(ev.cyclist_id)
+        if (
+            not ev.motion_valid
+            or ev.speed_mps is None
+            or ev.accel_mps2 is None
+            or not math.isfinite(float(ev.speed_mps))
+            or not math.isfinite(float(ev.accel_mps2))
+            or float(ev.speed_mps) < 0.0
+        ):
+            updates[cid] = None
+            results[k] = (False, 0, 0.0)
+            continue
+
+        v = float(ev.speed_mps)
+        a = float(ev.accel_mps2)
+        t = float(ev.snapshot_time)
+        prev = prev_snapshot.get(cid)
+
+        if prev is not None and abs(t - prev.snapshot_time) <= 1e-6:
+            # Duplicate same-timestamp evaluation must never fabricate a second step.
+            results[k] = (False, 0, 0.0)
+            continue
+
+        sustained = False
+        streak = 0
+        b_obs = 0.0
+
+        if prev is not None and _RED_BRAKE_MIN_DT_S <= (t - prev.snapshot_time) <= _RED_BRAKE_MAX_DT_S:
+            dt = t - prev.snapshot_time
+            dv = v - prev.speed_mps
+            avg_decel = -dv / dt
+            if v <= _RED_BRAKE_STOP_SPEED_MPS:
+                prev_braking_or_stopped = (
+                    prev.braking_streak >= 1
+                    or (
+                        prev.speed_mps <= _RED_BRAKE_STOP_SPEED_MPS
+                        and prev.accel_mps2 <= _RED_BRAKE_MAX_STOP_ACCEL_MPS2
+                    )
+                )
+                if (
+                    a <= _RED_BRAKE_MAX_STOP_ACCEL_MPS2
+                    and v <= prev.speed_mps + 1e-6
+                    and prev_braking_or_stopped
+                ):
+                    streak = max(2, prev.braking_streak + 1)
+                    sustained = True
+                    b_obs = max(1.0, min(_RED_BRAKE_CAP_MPS2, -a))
+            else:
+                if (
+                    a <= -_RED_BRAKE_CURR_DECEL_MPS2
+                    and prev.accel_mps2 <= -_RED_BRAKE_PREV_DECEL_MPS2
+                    and dv <= -_RED_BRAKE_MIN_DV_MPS
+                    and avg_decel >= _RED_BRAKE_MIN_AVG_DECEL_MPS2
+                ):
+                    streak = max(2, prev.braking_streak + 1)
+                    sustained = True
+                    b_obs = min(_RED_BRAKE_CAP_MPS2, -a, avg_decel)
+                elif a <= -_RED_BRAKE_PREV_DECEL_MPS2 and dv <= 0.0:
+                    streak = 1
+        else:
+            if (
+                (v > _RED_BRAKE_STOP_SPEED_MPS and a <= -_RED_BRAKE_PREV_DECEL_MPS2)
+                or (v <= _RED_BRAKE_STOP_SPEED_MPS and a <= _RED_BRAKE_MAX_STOP_ACCEL_MPS2)
+            ):
+                streak = 1
+
+        updates[cid] = CyclistBrakeHistoryEntry(
+            snapshot_time=t,
+            speed_mps=v,
+            accel_mps2=a,
+            braking_streak=streak,
+        )
+        results[k] = (sustained, streak, b_obs)
+
+    for cid, entry in updates.items():
+        if entry is None:
+            agent_hist.pop(cid, None)
+        else:
+            agent_hist[cid] = entry
+
+    return results
+
+
+def _candidate_unblocked_for_site(
+    cand: Any,
+    *,
+    env_allowed: bool,
+    site_id: str | None,
+) -> tuple[bool, str | None]:
+    """Check that an M2 candidate matches ``site_id`` and is unblocked by priority windows.
+
+    Explicitly separates two distinct preview semantics:
+    - ``"priority_windows_cleared"``: active priority conflict windows existed and M2
+      verified finite clearance (``inside_clear`` with finite ``leave_s``, ``clear_first``,
+      ``yield_gap``, or ``following`` with finite ``leave_s``).
+    - ``"no_active_priority_window"``: M2 had no active priority conflict window on this
+      site (``disjoint``, or ``following`` with empty ``active_windows``); note that an
+      outside non-priority red-light cyclist is filtered from M2 windows, so safety against
+      that cyclist rests conditionally on the dual stopping margins rather than an
+      independent M2 clearance time proof.
+    """
+    if not env_allowed or cand is None:
+        return False, None
+    if site_id in (None, ""):
+        return False, None
+    z_id = getattr(cand, "zone_id", None)
+    if z_id in (None, "") or str(z_id) != str(site_id):
+        return False, None
+    if bool(getattr(cand, "blocked", True)):
+        return False, None
+    status = getattr(cand, "status", None)
+    if status not in _COORD_CLEAR_STATUSES:
+        return False, None
+    fm = getattr(cand, "following_margin_m", None)
+    if fm is not None:
+        if not math.isfinite(float(fm)) or float(fm) < 0.0:
+            return False, None
+    elif status == "following":
+        return False, None
+    leave_s = getattr(cand, "leave_s", None)
+    has_finite_leave = leave_s is not None and math.isfinite(float(leave_s))
+    if status == "disjoint":
+        return True, "no_active_priority_window"
+    if status == "inside_clear":
+        return (True, "priority_windows_cleared") if has_finite_leave else (False, None)
+    if status in ("clear_first", "yield_gap"):
+        return True, "priority_windows_cleared"
+    # status == "following" (safe following_margin_m >= 0 already verified above)
+    active_wins = getattr(cand, "active_windows", ()) or ()
+    if not active_wins:
+        return True, "no_active_priority_window"
+    if has_finite_leave:
+        return True, "priority_windows_cleared"
+    return False, None
+
+
+def _assess_red_braking_coordination(
+    ev: CyclistRiskEvidence | None,
+    *,
+    braking_info: tuple[bool, int, float] | None,
+    m2_candidates: Sequence[Any] | None,
+    env_mask_row: np.ndarray | None,
+    num_actions: int,
+    in_junc: bool,
+    d_obb: float,
+    ttc_c: float,
+    c_long: float,
+    c_lat: float,
+    c_dist: float,
+    c_spd: float,
+    ego_speed: float,
+    dist_junc: float,
+    slot_idx: int,
+    suppressed_rules: tuple[str, ...],
+) -> tuple[str, dict[str, Any] | None]:
+    """Per-cyclist Fix 3.1b risk coordination for red-light sustained-braking cyclists.
+
+    Safety against the target outside non-priority red-light cyclist is conditional on
+    sustained multi-step braking and positive dual stopping margins (``M_stop``, ``M_zone``);
+    M2 preview additionally verifies exact ``site_id`` consistency, actuator feasibility,
+    same-lane following margin, and absence of conflicting priority windows.
+
+    Returns ``(tier, coord_meta)`` where ``tier`` is one of:
+    - ``"hard"``: fail-closed, keep original ``forward_longitudinal_mod/hard``
+    - ``"soft_decel"``: downgrade to ``acts.gentle_mod`` (``[3, 4, 8]`` / ``[3, 4]``)
+    - ``"stable_clear"``: allow ``[0, 3, 4, 8]`` / ``[0, 3, 4]`` while keeping accel & lane-change blocked
+    """
+    if (
+        ev is None
+        or braking_info is None
+        or m2_candidates is None
+        or env_mask_row is None
+        or len(m2_candidates) != num_actions
+        or len(env_mask_row) != num_actions
+    ):
+        return "hard", None
+    if d_obb < _RED_BRAKE_SOFT_MIN_OBB_M:
+        return "hard", None
+    if not (
+        ev.evidence_valid
+        and ev.site_valid
+        and ev.site_id not in (None, "")
+        and ev.topology_valid
+        and ev.topology_unambiguous
+        and (not ev.risk_ambiguous)
+        and ev.conflict_relevant
+        and (not ev.inside_zone)
+        and ev.tls_valid
+        and ev.tls_state == "r"
+        and ev.priority_valid
+        and (not ev.has_priority)
+        and ev.motion_valid
+    ):
+        return "hard", None
+    if (
+        ev.dist_stopline_m is None
+        or ev.dist_zone_entry_m is None
+        or ev.speed_mps is None
+        or ev.accel_mps2 is None
+        or not math.isfinite(float(ev.dist_stopline_m))
+        or not math.isfinite(float(ev.dist_zone_entry_m))
+        or not math.isfinite(float(ev.speed_mps))
+        or not math.isfinite(float(ev.accel_mps2))
+    ):
+        return "hard", None
+
+    d_stop = float(ev.dist_stopline_m)
+    d_zone = float(ev.dist_zone_entry_m)
+    v_b = float(ev.speed_mps)
+    a_b = float(ev.accel_mps2)
+    if d_stop < _RED_BRAKE_EPS_STOP_M or d_zone < _RED_BRAKE_EPS_ZONE_M or v_b < 0.0:
+        return "hard", None
+
+    sustained, streak, b_obs = braking_info
+    if (not sustained) or streak < 2 or b_obs <= 0.0:
+        return "hard", None
+
+    m_stop = d_stop - (v_b * v_b) / (2.0 * b_obs) - _RED_BRAKE_EPS_STOP_M
+    b_cons = _RED_BRAKE_CONS_DERATE * b_obs
+    m_zone = d_zone - v_b * _RED_BRAKE_TAU_S - (v_b * v_b) / (2.0 * b_cons) - _RED_BRAKE_EPS_ZONE_M
+    if m_stop < 0.0 or m_zone < 0.0:
+        return "hard", None
+
+    soft_decel_acts = (ACT_DECEL, ACT_MILD_DECEL) if num_actions >= 9 else (ACT_DECEL,)
+    legal_soft = [a for a in soft_decel_acts if a < num_actions and bool(env_mask_row[a])]
+    if not legal_soft:
+        return "hard", None
+    soft_bases: list[str] = []
+    for a in legal_soft:
+        ok_a, basis_a = _candidate_unblocked_for_site(
+            m2_candidates[a],
+            env_allowed=True,
+            site_id=ev.site_id,
+        )
+        if not ok_a or basis_a is None:
+            return "hard", None
+        soft_bases.append(basis_a)
+
+    tier = "soft_decel"
+    m2_preview_basis = (
+        "no_active_priority_window"
+        if "no_active_priority_window" in soft_bases
+        else "priority_windows_cleared"
+    )
+    m2_keep_status: str | None = None
+    m2_keep_leave_s: float | None = None
+    if (
+        in_junc
+        and ev.ego_inside_zone
+        and d_obb >= _RED_BRAKE_CLEAR_MIN_OBB_M
+        and m_stop >= _RED_BRAKE_CLEAR_MIN_M_STOP_M
+        and m_zone >= _RED_BRAKE_CLEAR_MIN_M_ZONE_M
+        and ACT_KEEP < num_actions
+    ):
+        cand_keep = m2_candidates[ACT_KEEP]
+        ok_k, basis_k = _candidate_unblocked_for_site(
+            cand_keep,
+            env_allowed=bool(env_mask_row[ACT_KEEP]),
+            site_id=ev.site_id,
+        )
+        cmds_k = getattr(cand_keep, "commands", ()) if cand_keep is not None else ()
+        keep_advancing = bool(cmds_k) and float(cmds_k[-1].speed) > 0.0
+        if (
+            ok_k
+            and basis_k is not None
+            and bool(getattr(cand_keep, "zone_inside", False))
+            and keep_advancing
+        ):
+            tier = "stable_clear"
+            m2_preview_basis = basis_k
+            m2_keep_status = str(getattr(cand_keep, "status", ""))
+            lv_k = getattr(cand_keep, "leave_s", None)
+            m2_keep_leave_s = float(lv_k) if (lv_k is not None and math.isfinite(float(lv_k))) else None
+
+    meta = {
+        "obj_type": "cyclist",
+        "slot": f"cyc_slot_{slot_idx}",
+        "slot_idx": int(slot_idx),
+        "cyclist_id": str(ev.cyclist_id),
+        "site_id": str(ev.site_id),
+        "tier": tier,
+        "m2_preview_basis": m2_preview_basis,
+        "m2_keep_status": m2_keep_status,
+        "m2_keep_leave_s": m2_keep_leave_s,
+        "target_cyclist_safety_basis": "dual_stopping_margin_red_braking",
+        "suppressed_rules": suppressed_rules,
+        "tls_state": str(ev.tls_state),
+        "long_m": float(c_long),
+        "lat_m": float(c_lat),
+        "dist_m": float(c_dist),
+        "d_obb_m": float(d_obb),
+        "ttc_s": float(ttc_c),
+        "obj_speed_mps": float(c_spd),
+        "ev_speed_mps": v_b,
+        "ev_accel_mps2": a_b,
+        "b_obs_mps2": float(b_obs),
+        "braking_streak": int(streak),
+        "dist_stopline_m": d_stop,
+        "dist_zone_entry_m": d_zone,
+        "m_stop_m": float(m_stop),
+        "m_zone_m": float(m_zone),
+        "ego_speed_mps": float(ego_speed),
+        "dist_junc_m": float(dist_junc),
+        "in_junc": bool(in_junc),
+        "ego_inside_zone": bool(ev.ego_inside_zone),
+    }
+    return tier, meta
 
 
 def _block_with_audit(
@@ -66,8 +445,181 @@ def evaluate_visible_cyclist_risk(
     num_actions: int,
     early_smooth_yield: bool,
     audit_events: list[dict[str, Any]] | None = None,
+    cyclist_evidence: Sequence[Any] | None = None,
+    evidence_audit_out: list[dict[str, Any]] | None = None,
+    expected_snapshot_time: float | None = None,
+    require_evidence_audit: bool = False,
+    require_snapshot_time: bool = False,
+    evidence_batch_error: str | None = None,
+    snapshot_time_batch_error: str | None = None,
+    env_mask_row: np.ndarray | None = None,
+    m2_candidates: Sequence[Any] | None = None,
+    brake_history: dict[str, CyclistBrakeHistoryEntry] | None = None,
+    coord_enabled: bool = False,
+    coord_audit_out: list[dict[str, Any]] | None = None,
 ) -> None:
     """Apply all Layer 1a visible-cyclist safety restrictions to ``vis_mask_row`` in place."""
+    aligned_ev_by_slot: dict[int, CyclistRiskEvidence] = {}
+    need_evidence_pass = (
+        (evidence_audit_out is not None or coord_enabled)
+        and (
+            require_evidence_audit
+            or coord_enabled
+            or cyclist_evidence is not None
+            or evidence_batch_error is not None
+            or snapshot_time_batch_error is not None
+        )
+    )
+    if need_evidence_pass:
+        if evidence_batch_error is not None:
+            if evidence_audit_out is not None:
+                for k in range(max_cyclists):
+                    base = cyc_start + k * slot_dim
+                    if base + 6 > obs_dim:
+                        break
+                    if float(row[base]) > 0.05:
+                        evidence_audit_out.append({
+                            "slot_idx": k,
+                            "obs_present": True,
+                            "aligned": False,
+                            "reject_reason": evidence_batch_error,
+                            "evidence": None,
+                        })
+                if not evidence_audit_out:
+                    evidence_audit_out.append({
+                        "slot_idx": -1,
+                        "obs_present": False,
+                        "aligned": False,
+                        "reject_reason": evidence_batch_error,
+                        "evidence": None,
+                    })
+        elif cyclist_evidence is None:
+            # Whole-row cyclist_evidence missing under M2 shadow/enforce: audit every
+            # populated observation slot as missing_evidence; ignore truly empty slots.
+            if evidence_audit_out is not None:
+                for k in range(max_cyclists):
+                    base = cyc_start + k * slot_dim
+                    if base + 6 > obs_dim:
+                        break
+                    if float(row[base]) > 0.05:
+                        evidence_audit_out.append({
+                            "slot_idx": k,
+                            "obs_present": True,
+                            "aligned": False,
+                            "reject_reason": "missing_evidence",
+                            "evidence": None,
+                        })
+        elif snapshot_time_batch_error is not None:
+            if evidence_audit_out is not None:
+                for k in range(max_cyclists):
+                    base = cyc_start + k * slot_dim
+                    if base + 6 > obs_dim:
+                        break
+                    obs_present = float(row[base]) > 0.05
+                    ev_raw = cyclist_evidence[k] if k < len(cyclist_evidence) else None
+                    if obs_present or ev_raw is not None:
+                        evidence_audit_out.append({
+                            "slot_idx": k,
+                            "obs_present": obs_present,
+                            "aligned": False,
+                            "reject_reason": snapshot_time_batch_error,
+                            "evidence": ev_raw.to_dict() if isinstance(ev_raw, CyclistRiskEvidence) else None,
+                        })
+                if not evidence_audit_out:
+                    evidence_audit_out.append({
+                        "slot_idx": -1,
+                        "obs_present": False,
+                        "aligned": False,
+                        "reject_reason": snapshot_time_batch_error,
+                        "evidence": None,
+                    })
+        else:
+            ev_len_ok = isinstance(cyclist_evidence, (list, tuple)) and len(cyclist_evidence) == max_cyclists
+            valid_times = (
+                [
+                    float(ev.snapshot_time)
+                    for ev in cyclist_evidence
+                    if isinstance(ev, CyclistRiskEvidence) and math.isfinite(float(ev.snapshot_time))
+                ]
+                if isinstance(cyclist_evidence, (list, tuple))
+                else []
+            )
+            mixed_snap_time = bool(valid_times) and any(
+                abs(t - valid_times[0]) > 1e-6 for t in valid_times[1:]
+            )
+            for k in range(max_cyclists):
+                base = cyc_start + k * slot_dim
+                if base + 6 > obs_dim:
+                    break
+                obs_present = float(row[base]) > 0.05
+                ev_raw = (
+                    cyclist_evidence[k]
+                    if (isinstance(cyclist_evidence, (list, tuple)) and k < len(cyclist_evidence))
+                    else None
+                )
+                if not ev_len_ok:
+                    if evidence_audit_out is not None and (obs_present or ev_raw is not None):
+                        evidence_audit_out.append({
+                            "slot_idx": k,
+                            "obs_present": obs_present,
+                            "aligned": False,
+                            "reject_reason": "slot_count_mismatch",
+                            "evidence": ev_raw.to_dict() if isinstance(ev_raw, CyclistRiskEvidence) else None,
+                        })
+                    continue
+                if not obs_present and ev_raw is None:
+                    continue
+                c_long_chk = float(row[base + 1]) * perception_range if obs_present else 0.0
+                c_lat_chk = float(row[base + 2]) * perception_range if obs_present else 0.0
+                ok, reason = validate_slot_evidence(
+                    ev_raw,
+                    slot_idx=k,
+                    obs_present=obs_present,
+                    obs_long_m=c_long_chk,
+                    obs_lat_m=c_lat_chk,
+                    expected_snapshot_time=expected_snapshot_time,
+                    require_snapshot_time=require_snapshot_time or coord_enabled,
+                )
+                if ok and mixed_snap_time:
+                    ok = False
+                    reason = "mixed_snapshot_time"
+                if ok and obs_present and isinstance(ev_raw, CyclistRiskEvidence):
+                    aligned_ev_by_slot[k] = ev_raw
+                if evidence_audit_out is not None:
+                    evidence_audit_out.append({
+                        "slot_idx": k,
+                        "obs_present": obs_present,
+                        "aligned": ok,
+                        "reject_reason": reason,
+                        "evidence": ev_raw.to_dict() if isinstance(ev_raw, CyclistRiskEvidence) else None,
+                    })
+            if (
+                evidence_audit_out is not None
+                and not ev_len_ok
+                and not evidence_audit_out
+                and (
+                    not isinstance(cyclist_evidence, (list, tuple))
+                    or any(x is not None for x in cyclist_evidence)
+                )
+            ):
+                evidence_audit_out.append({
+                    "slot_idx": -1,
+                    "obs_present": False,
+                    "aligned": False,
+                    "reject_reason": "slot_count_mismatch",
+                    "evidence": None,
+                })
+
+    braking_by_slot = (
+        _update_cyclist_brake_history(
+            brake_history,
+            aligned_ev_by_slot,
+            expected_snapshot_time,
+        )
+        if coord_enabled
+        else {}
+    )
+
     ego_speed = ctx.ego_speed
     dist_junc = ctx.dist_junc
     in_junc = ctx.in_junc
@@ -332,96 +884,155 @@ def evaluate_visible_cyclist_risk(
                      "ttc_s": ttc_c, "ttc_strong_s": ttc_sa, "obj_speed_mps": c_spd}
                     if audit_events is not None else None,
                 )
-            if ego_speed > 0.02 and (
-                standstill_blocked
-                or ttc_c < t_mod
-                or (
-                    ego_speed > 2.5
-                    and ttc_c < 3.25
-                    and (in_junc or c_long <= (dist_junc + 6.0) or c_dist <= 18.0)
-                )
-            ):
-                if audit_events is not None:
-                    reasons = []
-                    if standstill_blocked:
-                        reasons.append("standstill_blocked")
-                    if ttc_c < t_mod:
-                        reasons.append(f"ttc_c<t_mod({t_mod:.3f})")
-                    if (
+            mod_triggered = bool(
+                ego_speed > 0.02
+                and (
+                    standstill_blocked
+                    or ttc_c < t_mod
+                    or (
                         ego_speed > 2.5
                         and ttc_c < 3.25
                         and (in_junc or c_long <= (dist_junc + 6.0) or c_dist <= 18.0)
-                    ):
-                        reasons.append("near_junc_ttc_c<3.25")
-                    _meta = {
-                        "obj_type": "cyclist", "slot": f"cyc_slot_{k}", "slot_idx": k,
-                        "long_m": c_long, "lat_m": c_lat, "dist_m": c_dist, "d_obb_m": d_obb,
-                        "ttc_s": ttc_c, "t_mod_s": t_mod, "obj_speed_mps": c_spd,
-                        "ego_speed_mps": ego_speed, "dist_junc_m": dist_junc, "in_junc": in_junc,
-                        "reasons": tuple(reasons),
-                    }
-                else:
-                    _meta = None
-                _block_with_audit(
-                    vis_mask_row, acts.mod, num_actions, audit_events,
-                    "cyclist_risk.forward_longitudinal_mod", _meta,
+                    )
                 )
-            elif (
-                early_smooth_yield
-                and ego_speed > 3.0
-                and cyc_conflict_relevant
-                and (not cyc_parallel_adjacent)
+            )
+            close_obb_hard = bool(
+                d_obb < 1.8
                 and (not cyc_stopped_side_clear)
-                and not (c_spd < 1.5 and c_dist > 8.0)
-                and (
-                    (ego_turning_toward_cyc and c_dist <= 18.0 and c_spd > 0.5)
-                    or (c_dist <= 22.0 and (ttc_c < 3.8 or ttc_s < 3.4))
-                )
+                and (not cyc_parallel_adjacent)
+                and (not (cyc_parallel_lane_clear and not in_junc and dist_junc > 3.0))
+                and (not (cyc_narrow_contraflow and ego_speed <= 5.8))
+            )
+            ttc_hard = bool(ttc_c < t_hard and not (cyc_narrow_contraflow and ego_speed <= 5.8))
+            hard_triggered = bool(ego_speed > 0.35 and (close_obb_hard or ttc_hard))
+
+            coord_tier = "hard"
+            coord_meta: dict[str, Any] | None = None
+            if (
+                coord_enabled
+                and (mod_triggered or hard_triggered)
+                and (not standstill_blocked)
+                and (not close_obb_hard)
+                and (not cyc_narrow_contraflow)
             ):
-                _block_with_audit(
-                    vis_mask_row, acts.gentle_mod, num_actions, audit_events,
-                    "cyclist_risk.forward_early_smooth_gentle_mod",
-                    {"obj_type": "cyclist", "slot": f"cyc_slot_{k}", "slot_idx": k,
-                     "long_m": c_long, "lat_m": c_lat, "dist_m": c_dist, "d_obb_m": d_obb,
-                     "ttc_s": ttc_c, "ttc_surge_s": ttc_s, "obj_speed_mps": c_spd,
-                     "ego_speed_mps": ego_speed} if audit_events is not None else None,
+                suppressed: list[str] = []
+                if mod_triggered:
+                    suppressed.append("cyclist_risk.forward_longitudinal_mod")
+                if hard_triggered:
+                    suppressed.append("cyclist_risk.forward_longitudinal_hard")
+                coord_tier, coord_meta = _assess_red_braking_coordination(
+                    aligned_ev_by_slot.get(k),
+                    braking_info=braking_by_slot.get(k),
+                    m2_candidates=m2_candidates,
+                    env_mask_row=env_mask_row,
+                    num_actions=num_actions,
+                    in_junc=in_junc,
+                    d_obb=d_obb,
+                    ttc_c=ttc_c,
+                    c_long=c_long,
+                    c_lat=c_lat,
+                    c_dist=c_dist,
+                    c_spd=c_spd,
+                    ego_speed=ego_speed,
+                    dist_junc=dist_junc,
+                    slot_idx=k,
+                    suppressed_rules=tuple(suppressed),
                 )
-            if ego_speed > 0.35 and (
-                (
-                    d_obb < 1.8
-                    and (not cyc_stopped_side_clear)
+
+            coord_effective = (
+                coord_tier == "stable_clear"
+                or (coord_tier == "soft_decel" and (hard_triggered or num_actions >= 9))
+            )
+            if coord_effective:
+                coord_block = (
+                    acts.gentle_mod
+                    if coord_tier == "soft_decel"
+                    else acts.accel + (ACT_LANE_LEFT, ACT_LANE_RIGHT)
+                )
+                _block_with_audit(
+                    vis_mask_row,
+                    coord_block,
+                    num_actions,
+                    audit_events,
+                    "cyclist_risk.forward_longitudinal_coordinated",
+                    coord_meta if audit_events is not None else None,
+                )
+                if coord_audit_out is not None and coord_meta is not None:
+                    coord_audit_out.append({
+                        **coord_meta,
+                        "suppressed_rules": list(coord_meta["suppressed_rules"]),
+                        "blocked_actions": [
+                            int(a) for a in coord_block if 0 <= a < num_actions
+                        ],
+                    })
+            else:
+                if mod_triggered:
+                    if audit_events is not None:
+                        reasons = []
+                        if standstill_blocked:
+                            reasons.append("standstill_blocked")
+                        if ttc_c < t_mod:
+                            reasons.append(f"ttc_c<t_mod({t_mod:.3f})")
+                        if (
+                            ego_speed > 2.5
+                            and ttc_c < 3.25
+                            and (in_junc or c_long <= (dist_junc + 6.0) or c_dist <= 18.0)
+                        ):
+                            reasons.append("near_junc_ttc_c<3.25")
+                        _meta = {
+                            "obj_type": "cyclist", "slot": f"cyc_slot_{k}", "slot_idx": k,
+                            "long_m": c_long, "lat_m": c_lat, "dist_m": c_dist, "d_obb_m": d_obb,
+                            "ttc_s": ttc_c, "t_mod_s": t_mod, "obj_speed_mps": c_spd,
+                            "ego_speed_mps": ego_speed, "dist_junc_m": dist_junc, "in_junc": in_junc,
+                            "reasons": tuple(reasons),
+                        }
+                    else:
+                        _meta = None
+                    _block_with_audit(
+                        vis_mask_row, acts.mod, num_actions, audit_events,
+                        "cyclist_risk.forward_longitudinal_mod", _meta,
+                    )
+                elif (
+                    early_smooth_yield
+                    and ego_speed > 3.0
+                    and cyc_conflict_relevant
                     and (not cyc_parallel_adjacent)
-                    and (not (cyc_parallel_lane_clear and not in_junc and dist_junc > 3.0))
-                    and (not (cyc_narrow_contraflow and ego_speed <= 5.8))
-                )
-                or (ttc_c < t_hard and not (cyc_narrow_contraflow and ego_speed <= 5.8))
-            ):
-                if audit_events is not None:
-                    reasons = []
-                    if (
-                        d_obb < 1.8
-                        and (not cyc_stopped_side_clear)
-                        and (not cyc_parallel_adjacent)
-                        and (not (cyc_parallel_lane_clear and not in_junc and dist_junc > 3.0))
-                        and (not (cyc_narrow_contraflow and ego_speed <= 5.8))
-                    ):
-                        reasons.append("d_obb<1.8")
-                    if ttc_c < t_hard and not (cyc_narrow_contraflow and ego_speed <= 5.8):
-                        reasons.append(f"ttc_c<t_hard({t_hard:.3f})")
-                    _meta = {
-                        "obj_type": "cyclist", "slot": f"cyc_slot_{k}", "slot_idx": k,
-                        "long_m": c_long, "lat_m": c_lat, "dist_m": c_dist, "d_obb_m": d_obb,
-                        "ttc_s": ttc_c, "t_hard_s": t_hard, "ttc_cyc_obs_s": ttc_cyc,
-                        "obj_speed_mps": c_spd, "ego_speed_mps": ego_speed,
-                        "dist_junc_m": dist_junc, "in_junc": in_junc,
-                        "reasons": tuple(reasons),
-                    }
-                else:
-                    _meta = None
-                _block_with_audit(
-                    vis_mask_row, acts.hard, num_actions, audit_events,
-                    "cyclist_risk.forward_longitudinal_hard", _meta,
-                )
+                    and (not cyc_stopped_side_clear)
+                    and not (c_spd < 1.5 and c_dist > 8.0)
+                    and (
+                        (ego_turning_toward_cyc and c_dist <= 18.0 and c_spd > 0.5)
+                        or (c_dist <= 22.0 and (ttc_c < 3.8 or ttc_s < 3.4))
+                    )
+                ):
+                    _block_with_audit(
+                        vis_mask_row, acts.gentle_mod, num_actions, audit_events,
+                        "cyclist_risk.forward_early_smooth_gentle_mod",
+                        {"obj_type": "cyclist", "slot": f"cyc_slot_{k}", "slot_idx": k,
+                         "long_m": c_long, "lat_m": c_lat, "dist_m": c_dist, "d_obb_m": d_obb,
+                         "ttc_s": ttc_c, "ttc_surge_s": ttc_s, "obj_speed_mps": c_spd,
+                         "ego_speed_mps": ego_speed} if audit_events is not None else None,
+                    )
+                if hard_triggered:
+                    if audit_events is not None:
+                        reasons = []
+                        if close_obb_hard:
+                            reasons.append("d_obb<1.8")
+                        if ttc_hard:
+                            reasons.append(f"ttc_c<t_hard({t_hard:.3f})")
+                        _meta = {
+                            "obj_type": "cyclist", "slot": f"cyc_slot_{k}", "slot_idx": k,
+                            "long_m": c_long, "lat_m": c_lat, "dist_m": c_dist, "d_obb_m": d_obb,
+                            "ttc_s": ttc_c, "t_hard_s": t_hard, "ttc_cyc_obs_s": ttc_cyc,
+                            "obj_speed_mps": c_spd, "ego_speed_mps": ego_speed,
+                            "dist_junc_m": dist_junc, "in_junc": in_junc,
+                            "reasons": tuple(reasons),
+                        }
+                    else:
+                        _meta = None
+                    _block_with_audit(
+                        vis_mask_row, acts.hard, num_actions, audit_events,
+                        "cyclist_risk.forward_longitudinal_hard", _meta,
+                    )
 
         # 2D Closest-Point-of-Approach (CPA) proactive moderation
         if (

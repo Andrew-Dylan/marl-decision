@@ -18,6 +18,7 @@ import sumolib
 
 from marl_decision.envs.actuator import FOLLOW_COMFORT_DECEL, Actuator, MotorLimits
 from marl_decision.envs.preview import ACTIONS, M2Config, parallel_through_links, planned_links, preview_actions
+from marl_decision.envs.risk_evidence import build_cyclist_risk_evidence
 from marl_decision.envs.metrics import EpisodeMetrics, MetricsTracker
 from marl_decision.envs.observation import (
     ObservationBuilder,
@@ -375,9 +376,20 @@ class AVCyclistParallelEnv(ParallelEnv):
 
     def _add_previews(self, infos: dict[str, dict[str, Any]], snap: SimSnapshot) -> None:
         if self.m2_mode in ("shadow", "enforce") and self.control_mode == "rl":
+            prepared_occ = None
+            if self.obs_builder.config.cyclist_los_occlusion and snap.vehicles:
+                from marl_decision.envs.observation import prepare_occluders
+
+                prepared_occ = prepare_occluders(
+                    snap.vehicles.values(),
+                    cyclist_vclass=self.obs_builder.config.cyclist_vclass,
+                )
             for aid in self.agents:
                 if infos[aid]["active"]:
                     infos[aid]["m2"] = preview_actions(self, snap, aid, infos[aid]["action_mask"])
+                    infos[aid]["cyclist_evidence"] = build_cyclist_risk_evidence(
+                        self, snap, aid, _prepared_occluders=prepared_occ
+                    )
 
     def _ensure_row_context_loaded(self, *, required: bool = True) -> None:
         """Build ``RowContext`` once from the resolved SUMO net file when M1 switches are enabled."""
@@ -2608,6 +2620,7 @@ class AVCyclistParallelEnv(ParallelEnv):
             agent: {
                 "action_mask": init_masks[agent],
                 "shield_obs": shield_observations[agent],
+                "snapshot_time": float(initial_snap.sim_time),
                 "spawned": agent in self._spawned_avs,
                 "active": agent in initial_snap.vehicles,
             }
@@ -2782,6 +2795,7 @@ class AVCyclistParallelEnv(ParallelEnv):
             infos[aid] = {
                 "action_mask": amask,
                 "shield_obs": shield_observations[aid],
+                "snapshot_time": float(final_snap.sim_time),
                 "spawned": aid in self._spawned_avs,
                 "active": (aid in final_snap.vehicles) and not is_collided,
                 "collided": is_collided,

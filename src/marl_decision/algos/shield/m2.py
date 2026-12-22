@@ -741,6 +741,8 @@ class M2Runtime:
         self.shadow_hold = {}
         self.yield_hold: dict[str, YieldHoldState] = {}
         self.shadow_yield_hold: dict[str, YieldHoldState] = {}
+        self.cyc_brake_hist: dict[str, dict[str, Any]] = {}
+        self.shadow_cyc_brake_hist: dict[str, dict[str, Any]] = {}
         self.preview_s: float = 5.0
         self.clearance_s: float = 0.5
         self.reaction_s: float = 0.1
@@ -752,12 +754,16 @@ class M2Runtime:
             self.shadow_hold.clear()
             self.yield_hold.clear()
             self.shadow_yield_hold.clear()
+            self.cyc_brake_hist.clear()
+            self.shadow_cyc_brake_hist.clear()
         else:
             for aid in agent_ids:
                 key = str(aid)
                 self.shadow_hold.pop(key, None)
                 self.yield_hold.pop(key, None)
                 self.shadow_yield_hold.pop(key, None)
+                self.cyc_brake_hist.pop(key, None)
+                self.shadow_cyc_brake_hist.pop(key, None)
 
     def reset_stats(self) -> None:
         self.last = []
@@ -788,7 +794,10 @@ class M2Runtime:
         self.mode = policy.m2_mode = mode
         self.reset_stats()
 
-    def resolve(self, shield, obs, env_mask, rows, *, active_mask, agent_ids, belief_probs):
+    def resolve(
+        self, shield, obs, env_mask, rows, *,
+        active_mask, agent_ids, belief_probs, cyclist_evidence=None, snapshot_times=None,
+    ):
         env = np.atleast_2d(env_mask).astype(bool)
         active = np.ones(len(env), bool) if active_mask is None else np.asarray(active_mask).reshape(-1)
         if not env[active].any(axis=1).all():
@@ -802,13 +811,27 @@ class M2Runtime:
             if rows is None or len(rows) != len(env):
                 raise ValueError("M2: expected candidate rows for each agent")
             audit_rows: list[dict[str, Any] | None] = []
+            brake_hist_store = (
+                self.shadow_cyc_brake_hist if self.mode == "shadow" else self.cyc_brake_hist
+            )
+            if agent_ids is not None:
+                for i in np.flatnonzero(~active):
+                    if i < len(agent_ids):
+                        brake_hist_store.pop(str(agent_ids[i]), None)
             original = shield._hyst_state
             if self.mode == "shadow":
                 shield._hyst_state = self.shadow_hold
             try:
                 _, visible, belief = shield._legacy_masks(
-                    obs, env_mask, active_mask=active_mask, agent_ids=agent_ids, belief_probs=belief_probs,
+                    obs, env_mask,
+                    cyclist_evidence=cyclist_evidence,
+                    snapshot_times=snapshot_times,
+                    active_mask=active_mask, agent_ids=agent_ids, belief_probs=belief_probs,
                     _audit_out=audit_rows,
+                    _require_evidence_audit=True,
+                    _m2_candidates=rows,
+                    _brake_history=brake_hist_store,
+                    _coord_enabled=True,
                 )
                 hold = dict(shield._hyst_state)
             finally:
@@ -900,16 +923,30 @@ class M2Runtime:
             self.safety = safety
             self.recovery_blocked = blocked
             self.audit_rows = audit_rows
+            shape = np.shape(env_mask)
             if self.mode == "enforce":
-                shape = np.shape(env_mask)
                 shield.last_safety_mask = safety.reshape(shape)
                 shield.last_recovery_blocked_mask = blocked.reshape(shape)
                 shield.last_recovery_mask = ~shield.last_recovery_blocked_mask
+                shield.last_diag_safety_mask = safety.reshape(shape).copy()
+                shield.last_diag_available = True
                 return mask.reshape(shape), visible, belief
 
+            # Shadow mode: execution masks stay all-True (zero execution change vs off),
+            # while diagnostic safety mask exposes the real shadow pre-emergency safety set.
+            shield.last_safety_mask = ones.copy()
+            shield.last_recovery_mask = ones.copy()
+            shield.last_recovery_blocked_mask = ~ones
+            shield.last_diag_safety_mask = safety.reshape(shape).copy()
+            shield.last_diag_available = True
+            return ones, ones.copy(), ones.copy()
+
+        # M2 off mode: no active safety criterion.
         shield.last_safety_mask = ones.copy()
         shield.last_recovery_mask = ones.copy()
         shield.last_recovery_blocked_mask = ~ones
+        shield.last_diag_safety_mask = None
+        shield.last_diag_available = False
         return ones, ones.copy(), ones.copy()
 
     @torch.no_grad()
@@ -965,11 +1002,50 @@ class M2Runtime:
                 emergency=emergency,
                 stochastic=stochastic,
             )
+            ev_audit_i = audit_i.get("cyclist_evidence") if audit_i is not None else None
+            ev_seen = len(ev_audit_i) if ev_audit_i is not None else 0
+            ev_aligned = sum(1 for item in ev_audit_i if item.get("aligned")) if ev_audit_i is not None else 0
+            ev_rejected = ev_seen - ev_aligned
+            coord_audit_i = audit_i.get("cyclist_coordination") if audit_i is not None else None
+            coord_soft = (
+                sum(1 for item in coord_audit_i if item.get("tier") == "soft_decel")
+                if coord_audit_i is not None
+                else 0
+            )
+            coord_clear = (
+                sum(1 for item in coord_audit_i if item.get("tier") == "stable_clear")
+                if coord_audit_i is not None
+                else 0
+            )
+            safe_feas_i = self.environment[i] & self.safety[i]
+            if bool(safe_feas_i.any()):
+                raw_unsafe_mass_i: float | None = float(
+                    np.clip(1.0 - float(p[i][safe_feas_i].sum()), 0.0, 1.0)
+                )
+                auto_safe_i: bool | None = bool(safe_feas_i[raw])
+                self.counts.update(
+                    safety_diag_available_decisions=1,
+                    safety_nonempty_decisions=1,
+                    autonomous_safe_selected=int(auto_safe_i),
+                    sum_raw_unsafe_prob_mass=raw_unsafe_mass_i,
+                )
+            else:
+                raw_unsafe_mass_i = None
+                auto_safe_i = None
+                self.counts.update(
+                    safety_diag_available_decisions=1,
+                    safety_empty_decisions=1,
+                )
             self.counts.update(raw_preview_blocked=int(row[raw].blocked),
                                yield_hold_active=int(yh_info["state"] == "yielding"),
                                yield_hold_blocked_raw=int(yh_blk_raw),
                                comfort_warning_active=int(bool(yh_info.get("comfort_warning_active", False))),
                                comfort_warning_blocked_raw=int(cw_blk_raw),
+                               evidence_slots_seen=int(ev_seen),
+                               evidence_slots_aligned=int(ev_aligned),
+                               evidence_slots_rejected=int(ev_rejected),
+                               coord_red_braking_soft=int(coord_soft),
+                               coord_red_braking_clear=int(coord_clear),
                                emergency=int(emergency), greedy_blocked=int(blocked),
                                admissible_flip=int(changed and not blocked), greedy_changed=int(changed),
                                recovery_blocked=int(self.recovery_blocked[i, raw]),
@@ -1038,6 +1114,12 @@ class M2Runtime:
                 hyst_before_tier=int(h_rec["pre_tier"]) if h_rec is not None else None,
                 hyst_after_tier=int(h_rec["post_tier"]) if h_rec is not None else None,
                 attribution=attribution,
+                cyclist_evidence_audit=ev_audit_i,
+                cyclist_coordination=_json_safe_value(coord_audit_i),
+                safety_diag_available=True,
+                diag_safe_feasible_mask=safe_feas_i.copy(),
+                raw_unsafe_prob_mass=raw_unsafe_mass_i,
+                autonomous_safe_selected=auto_safe_i,
                 candidates=row,
                 action=executed,
                 stochastic=stochastic,

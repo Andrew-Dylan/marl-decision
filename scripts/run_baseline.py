@@ -1259,6 +1259,8 @@ def evaluate_baseline(
                                 a_info.get("action_mask"),
                                 shield_obs=a_info.get("shield_obs"),
                                 m2=a_info.get("m2"),
+                                cyclist_evidence=a_info.get("cyclist_evidence"),
+                                snapshot_time=a_info.get("snapshot_time"),
                                 agent_id=aid,
                                 active=a_active,
                                 action_names=env.action_names,
@@ -1272,6 +1274,8 @@ def evaluate_baseline(
                                 a_info.get("action_mask"),
                                 shield_obs=a_info.get("shield_obs"),
                                 m2=a_info.get("m2"),
+                                cyclist_evidence=a_info.get("cyclist_evidence"),
+                                snapshot_time=a_info.get("snapshot_time"),
                                 agent_id=aid,
                                 active=a_active,
                             )

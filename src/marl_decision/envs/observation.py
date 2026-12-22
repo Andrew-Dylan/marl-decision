@@ -2065,6 +2065,33 @@ class ObservationBuilder:
             _prepared_occluders=_prepared_occluders,
         )
 
+    def get_shield_cyclist_slots(
+        self,
+        snapshot: SimSnapshot,
+        agent_id: str,
+        *,
+        _prepared_occluders: tuple[PreparedOccluder, ...] | None = None,
+    ) -> tuple[tuple[int, VehicleState], ...]:
+        """Return ``(slot_idx, cyclist_state)`` pairs matching ``build_shield_obs`` order."""
+        if agent_id not in snapshot.vehicles:
+            return ()
+        if self.actor_and_shield_share_obs:
+            slot_order = self.config.cyclist_slot_order
+            max_cyclists = int(self.config.max_cyclists)
+        else:
+            slot_order = self.config.shield_cyclist_slot_order
+            max_cyclists = int(self.shield_max_cyclists)
+        cyclist_candidates, _ = self._local_candidates(
+            snapshot,
+            agent_id,
+            slot_order=slot_order,
+            _prepared_occluders=_prepared_occluders,
+        )
+        return tuple(
+            (slot_idx, item[2])
+            for slot_idx, item in enumerate(cyclist_candidates[:max_cyclists])
+        )
+
     def build_shield_obs(
         self,
         snapshot: SimSnapshot,

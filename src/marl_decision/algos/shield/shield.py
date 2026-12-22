@@ -107,6 +107,8 @@ class PreSamplingShield:
         self.last_safety_mask: np.ndarray | None = None
         self.last_recovery_mask: np.ndarray | None = None
         self.last_recovery_blocked_mask: np.ndarray | None = None
+        self.last_diag_safety_mask: np.ndarray | None = None
+        self.last_diag_available: bool = False
 
         # Isolated legacy belief gate: skips polar-grid allocation when use_belief=False
         self._belief_gate = BeliefConformalGate(
@@ -192,25 +194,43 @@ class PreSamplingShield:
         env_mask: np.ndarray,
         *,
         candidates=None,
+        cyclist_evidence=None,
+        snapshot_times=None,
         belief_probs: np.ndarray | None = None,
         active_mask: np.ndarray | None = None,
         agent_ids: Sequence[str] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if self.m2.mode is not None:
-            return self.m2.resolve(self, obs, env_mask, candidates, belief_probs=belief_probs,
-                                   active_mask=active_mask, agent_ids=agent_ids)
-        return self._legacy_masks(obs, env_mask, belief_probs=belief_probs,
-                                  active_mask=active_mask, agent_ids=agent_ids)
+            return self.m2.resolve(
+                self, obs, env_mask, candidates,
+                cyclist_evidence=cyclist_evidence,
+                snapshot_times=snapshot_times,
+                belief_probs=belief_probs,
+                active_mask=active_mask, agent_ids=agent_ids,
+            )
+        return self._legacy_masks(
+            obs, env_mask,
+            cyclist_evidence=cyclist_evidence,
+            snapshot_times=snapshot_times,
+            belief_probs=belief_probs,
+            active_mask=active_mask, agent_ids=agent_ids,
+        )
 
     def _legacy_masks(
         self,
         obs: np.ndarray,
         env_mask: np.ndarray,
         *,
+        cyclist_evidence=None,
+        snapshot_times=None,
         belief_probs: np.ndarray | None = None,
         active_mask: np.ndarray | None = None,
         agent_ids: Sequence[str] | None = None,
         _audit_out: list[dict[str, Any] | None] | None = None,
+        _require_evidence_audit: bool = False,
+        _m2_candidates: Sequence[Any] | None = None,
+        _brake_history: dict[str, dict[str, Any]] | None = None,
+        _coord_enabled: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return ``(shield_mask, visible_shield_mask, belief_shield_mask)`` boolean arrays."""
         env_b = np.asarray(env_mask, dtype=bool)
@@ -219,6 +239,8 @@ class PreSamplingShield:
             self.last_safety_mask = ones.copy()
             self.last_recovery_mask = ones.copy()
             self.last_recovery_blocked_mask = np.zeros_like(env_b, dtype=bool)
+            self.last_diag_safety_mask = None
+            self.last_diag_available = False
             return ones, ones.copy(), ones.copy()
 
         obs_arr = np.asarray(obs, dtype=np.float32)
@@ -246,6 +268,48 @@ class PreSamplingShield:
         row_events_by_idx: list[list[dict[str, Any]] | None] = (
             [None] * bsz if _audit_out is not None else []
         )
+        row_ev_audit_by_idx: list[list[dict[str, Any]] | None] = (
+            [None] * bsz if _audit_out is not None else []
+        )
+        row_coord_audit_by_idx: list[list[dict[str, Any]] | None] = (
+            [None] * bsz if _audit_out is not None else []
+        )
+        ev_rows: list[Any] | None = None
+        ev_batch_error: str | None = None
+        if cyclist_evidence is not None:
+            if is_1d and isinstance(cyclist_evidence, (list, tuple)):
+                first_non_none = next((x for x in cyclist_evidence if x is not None), None)
+                if isinstance(first_non_none, (list, tuple)):
+                    if len(cyclist_evidence) == 1:
+                        ev_rows = list(cyclist_evidence)
+                    else:
+                        ev_batch_error = "batch_length_mismatch"
+                        ev_rows = [None] * bsz
+                elif len(cyclist_evidence) == 1 and first_non_none is None:
+                    ev_rows = [None]
+                else:
+                    ev_rows = [cyclist_evidence]
+            elif isinstance(cyclist_evidence, (list, tuple)) and len(cyclist_evidence) == bsz:
+                ev_rows = list(cyclist_evidence)
+            else:
+                ev_batch_error = "batch_length_mismatch"
+                ev_rows = [None] * bsz
+
+        snap_time_rows: list[float | None] | None = None
+        snap_time_batch_error: str | None = None
+        if snapshot_times is not None:
+            if is_1d and isinstance(snapshot_times, (int, float, np.floating)):
+                snap_time_rows = [float(snapshot_times)]
+            elif (
+                isinstance(snapshot_times, (list, tuple))
+                or (isinstance(snapshot_times, np.ndarray) and snapshot_times.ndim == 1)
+            ) and len(snapshot_times) == bsz:
+                snap_time_rows = [
+                    None if t is None else float(t) for t in snapshot_times
+                ]
+            else:
+                snap_time_batch_error = "snapshot_time_batch_mismatch"
+                snap_time_rows = [None] * bsz
 
         cyc_start = self.ego_dim
         veh_start = self.ego_dim + self.max_cyclists * self.slot_dim
@@ -271,6 +335,37 @@ class PreSamplingShield:
 
             flags = RiskFlags()
             audit_events: list[dict[str, Any]] | None = [] if _audit_out is not None else None
+            ev_row_i = ev_rows[i] if ev_rows is not None else None
+            exp_snap_t_i = snap_time_rows[i] if snap_time_rows is not None else None
+            ev_audit_i: list[dict[str, Any]] | None = (
+                []
+                if (
+                    _audit_out is not None
+                    and (
+                        _require_evidence_audit
+                        or ev_row_i is not None
+                        or ev_batch_error is not None
+                        or snap_time_batch_error is not None
+                    )
+                )
+                else None
+            )
+            coord_audit_i: list[dict[str, Any]] | None = [] if _audit_out is not None else None
+            cand_row_i = (
+                _m2_candidates[i]
+                if (_m2_candidates is not None and i < len(_m2_candidates))
+                else None
+            )
+            aid_i = (
+                str(agent_ids[i])
+                if (agent_ids is not None and i < len(agent_ids))
+                else None
+            )
+            agent_brake_hist_i = (
+                _brake_history.setdefault(aid_i, {})
+                if (_brake_history is not None and aid_i is not None)
+                else None
+            )
 
             # Layer 1a: Visible cyclists
             evaluate_visible_cyclist_risk(
@@ -287,6 +382,18 @@ class PreSamplingShield:
                 num_actions=self.num_actions,
                 early_smooth_yield=self.early_smooth_yield,
                 audit_events=audit_events,
+                cyclist_evidence=ev_row_i,
+                evidence_audit_out=ev_audit_i,
+                expected_snapshot_time=exp_snap_t_i,
+                require_evidence_audit=_require_evidence_audit,
+                require_snapshot_time=_require_evidence_audit,
+                evidence_batch_error=ev_batch_error,
+                snapshot_time_batch_error=snap_time_batch_error,
+                env_mask_row=env_2d[i],
+                m2_candidates=cand_row_i,
+                brake_history=agent_brake_hist_i,
+                coord_enabled=_coord_enabled,
+                coord_audit_out=coord_audit_i,
             )
 
             # Layer 1b: Visible motorized vehicles + junction-entry speed cap
@@ -344,6 +451,8 @@ class PreSamplingShield:
                 midblock_stall_flags[i] = True
             if _audit_out is not None:
                 row_events_by_idx[i] = audit_events
+                row_ev_audit_by_idx[i] = ev_audit_i
+                row_coord_audit_by_idx[i] = coord_audit_i
 
         comb_mask = vis_mask & bel_mask
         hyst_records: list[dict[str, Any] | None] | None = (
@@ -421,16 +530,22 @@ class PreSamplingShield:
                     "events": events_i,
                     "hyst": h_rec,
                     "recovery_blocked_actions": rec_blk_i,
+                    "cyclist_evidence": row_ev_audit_by_idx[i],
+                    "cyclist_coordination": row_coord_audit_by_idx[i],
                 })
 
         if is_1d:
             self.last_safety_mask = safety_mask[0]
             self.last_recovery_mask = recovery_mask[0]
             self.last_recovery_blocked_mask = recovery_blocked_mask[0]
+            self.last_diag_safety_mask = safety_mask[0].copy()
+            self.last_diag_available = True
             return comb_mask[0], vis_mask[0], bel_mask[0]
         self.last_safety_mask = safety_mask
         self.last_recovery_mask = recovery_mask
         self.last_recovery_blocked_mask = recovery_blocked_mask
+        self.last_diag_safety_mask = safety_mask.copy()
+        self.last_diag_available = True
         return comb_mask, vis_mask, bel_mask
 
     def evaluate_masks_detailed(
@@ -439,10 +554,12 @@ class PreSamplingShield:
         env_mask: np.ndarray,
         *,
         candidates=None,
+        cyclist_evidence=None,
+        snapshot_times=None,
         belief_probs: np.ndarray | None = None,
         active_mask: np.ndarray | None = None,
         agent_ids: Sequence[str] | None = None,
-    ) -> dict[str, np.ndarray]:
+    ) -> dict[str, Any]:
         """Return combined, layer-specific safety, and Layer 3 recovery masks."""
         comb_mask, vis_mask, bel_mask = self.evaluate_masks(
             obs,
@@ -451,6 +568,8 @@ class PreSamplingShield:
             active_mask=active_mask,
             agent_ids=agent_ids,
             candidates=candidates,
+            cyclist_evidence=cyclist_evidence,
+            snapshot_times=snapshot_times,
         )
         assert self.last_safety_mask is not None
         assert self.last_recovery_mask is not None
@@ -462,6 +581,8 @@ class PreSamplingShield:
             "safety_mask": self.last_safety_mask,
             "recovery_mask": self.last_recovery_mask,
             "recovery_blocked_mask": self.last_recovery_blocked_mask,
+            "diag_safety_mask": self.last_diag_safety_mask,
+            "safety_diag_available": bool(self.last_diag_available),
         }
 
     def get_shield_mask(
@@ -470,6 +591,8 @@ class PreSamplingShield:
         env_mask: np.ndarray,
         *,
         candidates=None,
+        cyclist_evidence=None,
+        snapshot_times=None,
         belief_probs: np.ndarray | None = None,
         active_mask: np.ndarray | None = None,
         agent_ids: Sequence[str] | None = None,
@@ -482,6 +605,8 @@ class PreSamplingShield:
             active_mask=active_mask,
             agent_ids=agent_ids,
             candidates=candidates,
+            cyclist_evidence=cyclist_evidence,
+            snapshot_times=snapshot_times,
         )
         return comb_mask
 

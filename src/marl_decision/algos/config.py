@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+import math
 from typing import Any
 
 SCHEMA_VERSION: str = "mdp_v2_2.0"
 COMPATIBLE_SCHEMA_VERSIONS: frozenset[str] = frozenset({"mdp_v2_1.0", "mdp_v2_2.0"})
+VALID_SHIELD_IMITATION_MODES: frozenset[str] = frozenset({"off", "legacy", "safety_only"})
 
 
 @dataclass
@@ -42,6 +44,7 @@ class AlgoConfig:
     shield_static_calib: bool = False
     shield_ordered_projection: bool = True
     shield_imitation_coef: float = 0.0
+    shield_imitation_mode: str = "legacy"
     shield_motor_vehicle_gating: bool = True
     shield_hysteresis_steps: int = 2
     shield_early_smooth_yield: bool = False
@@ -99,6 +102,17 @@ class AlgoConfig:
         if int(self.belief_dim) not in (18, 24):
             raise ValueError(f"Unsupported belief_dim={self.belief_dim}; expected 18 or 24.")
         self.belief_dim = int(self.belief_dim)
+        self.shield_imitation_coef = float(self.shield_imitation_coef)
+        if not math.isfinite(self.shield_imitation_coef) or self.shield_imitation_coef < 0.0:
+            raise ValueError(
+                f"Invalid shield_imitation_coef={self.shield_imitation_coef}; expected finite value >= 0."
+            )
+        self.shield_imitation_mode = str(self.shield_imitation_mode).strip().lower()
+        if self.shield_imitation_mode not in VALID_SHIELD_IMITATION_MODES:
+            raise ValueError(
+                f"Unsupported shield_imitation_mode '{self.shield_imitation_mode}'. "
+                f"Expected one of {sorted(VALID_SHIELD_IMITATION_MODES)}."
+            )
         if self.target_kl is not None:
             self.target_kl = float(self.target_kl)
         if self.ratio_check_tol is not None:
@@ -150,6 +164,7 @@ class AlgoConfig:
             shield_static_calib=bool(cfg.get("shield_static_calib", False)),
             shield_ordered_projection=bool(cfg.get("shield_ordered_projection", True)),
             shield_imitation_coef=float(cfg.get("shield_imitation_coef", 0.0)),
+            shield_imitation_mode=str(cfg.get("shield_imitation_mode", "legacy")),
             shield_motor_vehicle_gating=bool(cfg.get("shield_motor_vehicle_gating", True)),
             shield_hysteresis_steps=int(cfg.get("shield_hysteresis_steps", 2)),
             shield_early_smooth_yield=bool(cfg.get("shield_early_smooth_yield", False)),
