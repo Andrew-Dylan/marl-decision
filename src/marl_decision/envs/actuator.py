@@ -231,6 +231,91 @@ class Actuator:
             target_speed = min(cap_up, smoothed_v)
         return target_speed
 
+    def comfort_stopping_distance(
+        self,
+        v0: float,
+        prev_accel: float | None,
+        reaction_s: float = 0.0,
+        action: str = "decel",
+    ) -> float:
+        """Exact free-road discrete stopping distance under jerk-limited gentle braking.
+
+        Mirrors ``Actuator.step`` for ``action`` (default ``"decel"``) with no external
+        caps so M2 comfort-margin warnings match real actuator deceleration trajectories.
+        """
+        dt = self.dt
+        v = max(0.0, float(v0))
+        if v <= 1e-9 or dt <= 1e-6:
+            return 0.0
+        a_cmd = float(getattr(self, action + "_delta"))
+        if not math.isfinite(a_cmd) or a_cmd >= 0.0:
+            return math.inf
+        delay = math.ceil(max(0.0, float(reaction_s)) / dt)
+        dist = 0.0
+        for _ in range(delay):
+            dist += v * dt
+        prev_a: float | None = None if prev_accel is None else float(prev_accel)
+        gentle = action in ("mild_decel", "decel")
+        use_smooth = (
+            self.smooth_accel_alpha < 1.0 - 1e-9
+            or self.max_jerk_mps3 > 0.0
+        )
+        # Derive a kinematic step bound from (v, a_cmd, dt, jerk, alpha) instead of a fixed cap.
+        kinematic_steps = math.ceil(v / (abs(a_cmd) * dt))
+        jerk_steps = (
+            math.ceil((abs(prev_a or 0.0) + abs(a_cmd)) / (self.max_jerk_mps3 * dt))
+            if self.max_jerk_mps3 > 1e-9
+            else 0
+        )
+        filter_steps = (
+            math.ceil(10.0 / self.smooth_accel_alpha)
+            if 1e-6 < self.smooth_accel_alpha < 1.0 - 1e-9
+            else 0
+        )
+        max_steps = max(400, 2 * (kinematic_steps + jerk_steps + filter_steps) + 64)
+        for _ in range(max_steps):
+            if v <= 1e-9:
+                break
+            raw_target = max(0.0, v + a_cmd * dt)
+            target = raw_target
+            if use_smooth:
+                a_raw = (raw_target - v) / dt
+                pa = a_raw if prev_a is None else prev_a
+                a_smooth = self.smooth_accel_alpha * a_raw + (1.0 - self.smooth_accel_alpha) * pa
+                a_eff = max(a_raw, a_smooth) if (self.smooth_red_light and gentle) else min(a_raw, a_smooth)
+                target = (
+                    max(0.0, v + a_eff * dt)
+                    if (self.smooth_red_light and gentle)
+                    else min(raw_target, max(0.0, v + a_eff * dt))
+                )
+            if self.bounds is not None:
+                target = min(target, v)
+            cap_up = v if self.bounds is not None else max(v, target)
+            target = self._apply_jerk_smoothing(v, dt, target, prev_a, yielding=False, cap_up=cap_up)
+            if self.bounds is not None:
+                accel_b, brake_b = self.bounds
+                target = max(0.0, min(v, float(target)))
+                target = max(max(0.0, v - brake_b * dt), min(v + accel_b * dt, target))
+            else:
+                target = max(0.0, float(target))
+            if target >= v - 1e-12:
+                if prev_a is None or prev_a <= 1e-12:
+                    # No-progress guard: never return partial distance while still moving.
+                    dist += stopping_distance(v, abs(a_cmd), dt, 0.0)
+                    v = 0.0
+                    break
+                # Positive prev_a drops to 0.0 on this substep (no_accel clamp) and brakes next substep.
+                prev_a = 0.0
+                dist += v * dt
+                continue
+            prev_a = (target - v) / dt
+            v = target
+            dist += v * dt
+        if v > 1e-9:
+            # Never return an under-counted partial distance if not yet at rest.
+            dist += stopping_distance(v, abs(a_cmd), dt, 0.0)
+        return dist
+
     def step(
         self, veh: VehicleState, action: str, prev_accel: float | None,
         lane_cap: float, motor_cap: float | MotorLimits | None = None,

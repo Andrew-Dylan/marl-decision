@@ -174,11 +174,11 @@ class PreSamplingShield:
         """Clear per-agent longitudinal mask hysteresis state at episode boundaries."""
         if agent_ids is None:
             self._hyst_state.clear()
-            self.m2.shadow_hold.clear()
+            self.m2.reset_state()
         else:
             for aid in agent_ids:
                 self._hyst_state.pop(str(aid), None)
-                self.m2.shadow_hold.pop(str(aid), None)
+            self.m2.reset_state(agent_ids)
 
     def _longitudinal_tier(self, mask_row: np.ndarray) -> int:
         return longitudinal_tier(mask_row, self.num_actions)

@@ -56,6 +56,7 @@ class Window:
     dist_entry_m: float | None = None
     dist_exit_m: float | None = None
     interval_valid: bool | None = None
+    stopped_outside: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +65,7 @@ class Zone:
     exit_m: float  # includes the AV length
     inside: bool
     windows: tuple[Window, ...]
+    site_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,9 +76,17 @@ class Candidate:
     stop_margin_m: float | None
     blocked: bool
     following_margin_m: float | None = None
+    entry_s: float | None = None
     leave_s: float | None = None
     block_reason: str | None = None
     blocking_windows: tuple[dict[str, object], ...] = ()
+    zone_id: str | None = None
+    zone_inside: bool = False
+    zone_entry_m: float | None = None
+    zone_exit_m: float | None = None
+    active_windows: tuple[dict[str, object], ...] = ()
+    comfort_stop_margin_m: float | None = None
+    conflict_windows: tuple[dict[str, object], ...] = ()
 
 
 def _finite_or_none(value: float | None) -> float | None:
@@ -112,19 +122,60 @@ def _arrival(distance: float, commands: tuple[SpeedCommand, ...], dt: float) -> 
     return len(commands) * dt + distance / speed if speed > 0 else math.inf
 
 
+def _conflict_window_entries(
+    unknown_windows: list[Window],
+    overlap_windows: list[Window],
+) -> tuple[dict[str, object], ...]:
+    return tuple(
+        {
+            "cyclist_id": w.cyclist_id,
+            "start_s": _finite_or_none(w.start),
+            "end_s": _finite_or_none(w.end),
+            "interval_valid": w.interval_valid,
+            "stopped_outside": bool(w.stopped_outside),
+        }
+        for w in (*unknown_windows, *overlap_windows)
+    )
+
+
+def _zone_context(zone: Zone | None) -> dict[str, object]:
+    if zone is None:
+        return {}
+    return {
+        "zone_id": "" if zone.site_id is None else str(zone.site_id),
+        "zone_inside": bool(zone.inside),
+        "zone_entry_m": _finite_or_none(zone.entry_m),
+        "zone_exit_m": _finite_or_none(zone.exit_m),
+        "active_windows": tuple(
+            {
+                "cyclist_id": w.cyclist_id,
+                "start_s": _finite_or_none(w.start),
+                "end_s": _finite_or_none(w.end),
+                "interval_valid": w.interval_valid,
+                "stopped_outside": bool(w.stopped_outside),
+            }
+            for w in zone.windows
+        ),
+    }
+
+
 def assess(cfg: M2Config, dt: float, commands: tuple[SpeedCommand, ...],
            zone: Zone | None, lateral_ok: bool = True, *,
-           backup_brake: float | None = None) -> Candidate:
+           backup_brake: float | None = None,
+           comfort_stop_fn=None,
+           initial_speed: float | None = None) -> Candidate:
     """Screen the most restrictive window. A negative margin is a forecast, not PET."""
+    zctx = _zone_context(zone)
     if not lateral_ok:
-        return Candidate(commands, "lateral", None, None, True, block_reason="lateral")
+        return Candidate(commands, "lateral", None, None, True, block_reason="lateral", **zctx)
     if any(not c.feasible for c in commands):
-        return Candidate(commands, "infeasible", None, None, True, block_reason="infeasible")
+        return Candidate(commands, "infeasible", None, None, True, block_reason="infeasible", **zctx)
     if zone is None or not zone.windows:
-        return Candidate(commands, "disjoint", None, None, False)
+        return Candidate(commands, "disjoint", None, None, False, **zctx)
 
     entry = _arrival(zone.entry_m, commands, dt)
     leave = _arrival(zone.exit_m, commands, dt)
+    entry_s = _finite_or_none(entry)
     leave_s = _finite_or_none(leave)
     # Verify a braking continuation after each prefix, including a stationary terminal.
     brake = cfg.max_decel_mps2 if backup_brake is None else min(backup_brake, cfg.max_decel_mps2)
@@ -134,6 +185,17 @@ def assess(cfg: M2Config, dt: float, commands: tuple[SpeedCommand, ...],
         remaining -= c.speed * dt
         spare.append(remaining - stopping_distance(c.speed, brake, dt, cfg.reaction_s))
     stop = min(spare)
+    comfort_stop: float | None = None
+    if comfort_stop_fn is not None and not zone.inside:
+        c_rem = zone.entry_m
+        c_prev_v = commands[0].speed if initial_speed is None else float(initial_speed)
+        c_spare = []
+        for c in commands:
+            c_rem -= c.speed * dt
+            a_step = (c.speed - c_prev_v) / dt if dt > 1e-6 else 0.0
+            c_spare.append(c_rem - float(comfort_stop_fn(c.speed, a_step, cfg.reaction_s)))
+            c_prev_v = c.speed
+        comfort_stop = _finite_or_none(min(c_spare))
     gaps = []
     unknown = False
     unknown_windows: list[Window] = []
@@ -165,7 +227,7 @@ def assess(cfg: M2Config, dt: float, commands: tuple[SpeedCommand, ...],
             )
             return Candidate(
                 commands, "inside_unknown_exit", None, None, True,
-                leave_s=leave_s, block_reason="inside_unknown_exit", blocking_windows=bw,
+                leave_s=leave_s, block_reason="inside_unknown_exit", blocking_windows=bw, **zctx,
             )
         if gap < 0:
             bw = tuple(
@@ -174,7 +236,7 @@ def assess(cfg: M2Config, dt: float, commands: tuple[SpeedCommand, ...],
             )
             return Candidate(
                 commands, "inside_overlap", None, None, True,
-                leave_s=leave_s, block_reason="inside_overlap", blocking_windows=bw,
+                leave_s=leave_s, block_reason="inside_overlap", blocking_windows=bw, **zctx,
             )
         if leave > cfg.preview_s:
             bw = tuple(
@@ -183,11 +245,14 @@ def assess(cfg: M2Config, dt: float, commands: tuple[SpeedCommand, ...],
             )
             return Candidate(
                 commands, "inside_beyond_preview", None, None, False,
-                leave_s=leave_s, block_reason=None, blocking_windows=bw,
+                leave_s=leave_s, block_reason=None, blocking_windows=bw, **zctx,
             )
-        return Candidate(commands, "inside_clear", None, None, False, leave_s=leave_s)
+        return Candidate(commands, "inside_clear", None, None, False, leave_s=leave_s, **zctx)
     if not gaps and not unknown:
-        return Candidate(commands, "clear_first", None, stop, False, leave_s=leave_s)
+        return Candidate(
+            commands, "clear_first", None, stop, False, entry_s=entry_s, leave_s=leave_s,
+            comfort_stop_margin_m=comfort_stop, **zctx,
+        )
     if entry > cfg.preview_s:
         status = "unknown_exit" if unknown else "beyond_preview"
         blocked = stop < 0
@@ -196,10 +261,12 @@ def assess(cfg: M2Config, dt: float, commands: tuple[SpeedCommand, ...],
             + tuple(_window_evidence(w, leave, cfg.clearance_s, "beyond_preview") for w in overlap_windows)
             if blocked else ()
         )
+        cw = _conflict_window_entries(unknown_windows, overlap_windows)
         return Candidate(
             commands, status, margin, stop, blocked,
-            leave_s=leave_s, block_reason="stop_margin_neg" if blocked else None,
-            blocking_windows=bw,
+            entry_s=entry_s, leave_s=leave_s, block_reason="stop_margin_neg" if blocked else None,
+            blocking_windows=bw, comfort_stop_margin_m=comfort_stop,
+            conflict_windows=cw, **zctx,
         )
     if unknown or gap < 0:
         # A conflict several seconds away is not an immediate prohibition if we can
@@ -212,13 +279,18 @@ def assess(cfg: M2Config, dt: float, commands: tuple[SpeedCommand, ...],
             + tuple(_window_evidence(w, leave, cfg.clearance_s, "overlap") for w in overlap_windows)
             if blocked else ()
         )
+        cw = _conflict_window_entries(unknown_windows, overlap_windows)
         return Candidate(
             commands, status, margin, stop, blocked,
-            leave_s=leave_s,
+            entry_s=entry_s, leave_s=leave_s,
             block_reason=("entry_within_hold" if entry_in_hold else "stop_margin_neg") if blocked else None,
-            blocking_windows=bw,
+            blocking_windows=bw, comfort_stop_margin_m=comfort_stop,
+            conflict_windows=cw, **zctx,
         )
-    return Candidate(commands, "yield_gap", margin, stop, False, leave_s=leave_s)
+    return Candidate(
+        commands, "yield_gap", margin, stop, False, entry_s=entry_s, leave_s=leave_s,
+        comfort_stop_margin_m=comfort_stop, **zctx,
+    )
 
 
 def _yield_brake(kernel: Actuator) -> float:
@@ -266,7 +338,8 @@ def _zone(env: AVCyclistParallelEnv, snap: SimSnapshot, ego: VehicleState, cfg: 
     site = _find_ego_next_site(ctx, ego)
     if site is None:
         return None
-    _, entry, leave, inside = site
+    site_obj, entry, leave, inside = site
+    site_id = site_obj.site_id if hasattr(site_obj, "site_id") else str(site_obj)
     windows = []
     for bike in bikes:
         ev = _evaluate_cyclist_row(ctx, ego, bike, snap.tls_link_states, horizon_s=cfg.preview_s)
@@ -281,6 +354,11 @@ def _zone(env: AVCyclistParallelEnv, snap: SimSnapshot, ego: VehicleState, cfg: 
             if bike.speed > 0:
                 start = min(start, ev.min_dist_entry_m / bike.speed)
             end = None
+        stopped_outside = bool(
+            (not ev.inside_zone)
+            and float(bike.speed) < 0.15
+            and float(ev.min_dist_entry_m) >= 0.5
+        )
         windows.append(Window(
             max(0.0, start - cfg.timing_error_s),
             end,
@@ -288,8 +366,9 @@ def _zone(env: AVCyclistParallelEnv, snap: SimSnapshot, ego: VehicleState, cfg: 
             dist_entry_m=_finite_or_none(ev.min_dist_entry_m),
             dist_exit_m=_finite_or_none(ev.max_dist_exit_m),
             interval_valid=bool(ev.interval_valid),
+            stopped_outside=stopped_outside,
         ))
-    return Zone(entry, leave + ego.length, inside, tuple(windows))
+    return Zone(entry, leave + ego.length, inside, tuple(windows), site_id=site_id)
 
 
 def lane_sweep_clear(ego: VehicleState, others: list[VehicleState], target: str,
@@ -468,7 +547,12 @@ def preview_actions(env: AVCyclistParallelEnv, snap: SimSnapshot, aid: str,
                         action_leaders = leaders + target_leaders
         commands = preview_commands(kernel, ego, action, env._prev_cmd_accel.get(aid),
                                     lane_cap, motor_cap, env.action_repeat)
-        candidate = assess(cfg, kernel.dt, commands, zone, lateral_ok, backup_brake=yield_brake)
+        candidate = assess(
+            cfg, kernel.dt, commands, zone, lateral_ok,
+            backup_brake=yield_brake,
+            comfort_stop_fn=kernel.comfort_stopping_distance,
+            initial_speed=ego.speed,
+        )
         if action_leaders:
             margin = min(following_margin(cfg, kernel, commands, gap, v) for gap, v in action_leaders)
             status = candidate.status

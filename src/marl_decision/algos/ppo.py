@@ -298,7 +298,12 @@ class CheckpointPolicy:
         layout = env.obs_builder.obs_layout
         self.obs_layout.check_compatible(layout, allow_slot_order_change=allow_slot_order_change)
         self._runtime_layout = layout
-        self.shield.m2.configure(getattr(env, "m2_mode", None), self.policy, self.shield.enabled)
+        self.shield.m2.configure(
+            getattr(env, "m2_mode", None),
+            self.policy,
+            self.shield.enabled,
+            m2_config=getattr(env, "m2", None),
+        )
         self.shield.max_speed = float(getattr(env, "max_speed", self.shield.max_speed))
         self.shield.perception_range = float(env.obs_config.perception_range)
         self.shield.ttc_horizon = float(env.obs_config.ttc_horizon)
@@ -1006,7 +1011,12 @@ class MAPPOTrainer:
         self._rollout_ep_coll_costs = []
 
         self.obs_layout.check_compatible(vec_env.obs_layout)
-        self.shield.m2.configure(getattr(vec_env, "m2_mode", None), self.policy, self.shield.enabled)
+        self.shield.m2.configure(
+            getattr(vec_env, "m2_mode", None),
+            self.policy,
+            self.shield.enabled,
+            m2_config=getattr(vec_env, "m2", None),
+        )
         self.shield.max_speed = float(getattr(vec_env, "max_speed", self.shield.max_speed))
         self.shield.perception_range = float(
             getattr(vec_env, "perception_range", self.shield.perception_range)
@@ -1343,7 +1353,12 @@ class MAPPOTrainer:
         self.shield.ttc_horizon = float(env.obs_config.ttc_horizon)
 
         self.obs_layout.check_compatible(env.obs_builder.obs_layout)
-        self.shield.m2.configure(getattr(env, "m2_mode", None), self.policy, self.shield.enabled)
+        self.shield.m2.configure(
+            getattr(env, "m2_mode", None),
+            self.policy,
+            self.shield.enabled,
+            m2_config=getattr(env, "m2", None),
+        )
         if self._cur_obs is None or not env.agents:
             self._start_episode(env)
 

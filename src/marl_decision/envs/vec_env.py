@@ -189,6 +189,7 @@ def _vec_worker_main(
             "obs_layout": env.obs_builder.obs_layout,
             "shield_obs_dim": shield_obs_dim,
             "m2_mode": env.m2_mode,
+            "m2": env.m2,
             "shield_ego_dim": int(env.shield_ego_dim),
             "shield_max_cyclists": int(env.shield_max_cyclists),
             "actor_and_shield_share_obs": share_obs,
@@ -448,6 +449,7 @@ class SubprocAVCyclistVecEnv:
         )
         self.last_shield_obs: np.ndarray | None = None
         self.m2_mode = meta0.get("m2_mode")
+        self.m2 = meta0.get("m2")
         self.last_m2 = []
 
     def _recv_checked(self, remote: Connection) -> Any:
