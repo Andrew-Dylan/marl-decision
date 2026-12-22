@@ -1,0 +1,7 @@
+# Versioned SOLID Phase 4.1+ preset: M1 (224-dim RoW + relevance) + legacy actuator/shield.
+# Explicitly records occ_stationary_ttc_speed_mps=2.5 (2034 regression fix) for provenance.
+# Used by: A2-legacy (Legacy Safety System ablation for C2).
+inherits: south_9a_m1_row_rel.yaml
+
+action:
+  occ_stationary_ttc_speed_mps: 2.5

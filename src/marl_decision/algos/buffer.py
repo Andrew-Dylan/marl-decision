@@ -46,6 +46,7 @@ class RolloutBatch:
     recovery_masks: torch.Tensor | None = None
     diag_safety_masks: torch.Tensor | None = None
     diag_safe_masks: torch.Tensor | None = None
+    diag_eff_masks: torch.Tensor | None = None
     safety_diag_available: torch.Tensor | None = None
 
 
@@ -100,9 +101,13 @@ class RolloutBuffer:
         self.recovery_mask = np.ones((t_max, n_ag, self.num_actions), dtype=bool)
         self.diag_safety_mask = np.ones((t_max, n_ag, self.num_actions), dtype=bool)
         self.diag_safe_feasible_mask = np.ones((t_max, n_ag, self.num_actions), dtype=bool)
+        self.diag_effective_mask = np.ones((t_max, n_ag, self.num_actions), dtype=bool)
+        self.has_diag_effective_mask = np.zeros((t_max, n_ag), dtype=bool)
         self.safety_diag_available = np.zeros((t_max, n_ag), dtype=bool)
         self.raw_unsafe_prob_mass = np.full((t_max, n_ag), np.nan, dtype=np.float32)
         self.autonomous_safe_selected = np.zeros((t_max, n_ag), dtype=bool)
+        self.m3_target_diverged = np.zeros((t_max, n_ag), dtype=bool)
+        self.recovery_excluded_prob_mass = np.full((t_max, n_ag), np.nan, dtype=np.float32)
         self.effective_mask = np.ones((t_max, n_ag, self.num_actions), dtype=bool)
         self.shield_intervened = np.zeros((t_max, n_ag), dtype=bool)
         self.det_action_changed = np.zeros((t_max, n_ag), dtype=bool)
@@ -169,9 +174,12 @@ class RolloutBuffer:
         safety_mask: np.ndarray | None = None,
         recovery_mask: np.ndarray | None = None,
         diag_safety_mask: np.ndarray | None = None,
+        diag_effective_mask: np.ndarray | None = None,
         safety_diag_available: np.ndarray | None = None,
         raw_unsafe_prob_mass: np.ndarray | None = None,
         autonomous_safe_selected: np.ndarray | None = None,
+        m3_target_diverged: np.ndarray | None = None,
+        recovery_excluded_prob_mass: np.ndarray | None = None,
     ) -> None:
         """Write one transition directly at slot ``index`` (used by vectorized rollouts)."""
         t = int(index)
@@ -209,6 +217,12 @@ class RolloutBuffer:
         diag_saf = saf_m if diag_safety_mask is None else diag_safety_mask
         self.diag_safety_mask[t] = diag_saf
         self.diag_safe_feasible_mask[t] = env_b & np.asarray(diag_saf, dtype=bool)
+        if diag_effective_mask is not None:
+            self.diag_effective_mask[t] = diag_effective_mask
+            self.has_diag_effective_mask[t].fill(True)
+        else:
+            self.diag_effective_mask[t] = effective_mask
+            self.has_diag_effective_mask[t].fill(False)
         if safety_diag_available is not None:
             self.safety_diag_available[t] = safety_diag_available
         else:
@@ -223,6 +237,14 @@ class RolloutBuffer:
             self.autonomous_safe_selected[t] = autonomous_safe_selected
         else:
             self.autonomous_safe_selected[t].fill(False)
+        if m3_target_diverged is not None:
+            self.m3_target_diverged[t] = m3_target_diverged
+        else:
+            self.m3_target_diverged[t].fill(False)
+        if recovery_excluded_prob_mass is not None:
+            self.recovery_excluded_prob_mass[t] = recovery_excluded_prob_mass
+        else:
+            self.recovery_excluded_prob_mass[t].fill(np.nan)
         self.effective_mask[t] = effective_mask
         self.shield_intervened[t] = shield_intervened
         if det_action_changed is not None:
@@ -280,9 +302,12 @@ class RolloutBuffer:
         safety_mask: np.ndarray | None = None,
         recovery_mask: np.ndarray | None = None,
         diag_safety_mask: np.ndarray | None = None,
+        diag_effective_mask: np.ndarray | None = None,
         safety_diag_available: np.ndarray | None = None,
         raw_unsafe_prob_mass: np.ndarray | None = None,
         autonomous_safe_selected: np.ndarray | None = None,
+        m3_target_diverged: np.ndarray | None = None,
+        recovery_excluded_prob_mass: np.ndarray | None = None,
     ) -> None:
         if self.ptr >= self.rollout_steps:
             raise IndexError(f"RolloutBuffer is full ({self.rollout_steps} steps).")
@@ -318,9 +343,12 @@ class RolloutBuffer:
             safety_mask=safety_mask,
             recovery_mask=recovery_mask,
             diag_safety_mask=diag_safety_mask,
+            diag_effective_mask=diag_effective_mask,
             safety_diag_available=safety_diag_available,
             raw_unsafe_prob_mass=raw_unsafe_prob_mass,
             autonomous_safe_selected=autonomous_safe_selected,
+            m3_target_diverged=m3_target_diverged,
+            recovery_excluded_prob_mass=recovery_excluded_prob_mass,
         )
         self.ptr += 1
 
@@ -487,6 +515,9 @@ class RolloutBuffer:
                 diag_safe_masks=torch.as_tensor(
                     self.diag_safe_feasible_mask[ts, ags], dtype=torch.bool, device=device
                 ),
+                diag_eff_masks=torch.as_tensor(
+                    self.diag_effective_mask[ts, ags], dtype=torch.bool, device=device
+                ),
                 safety_diag_available=torch.as_tensor(
                     self.safety_diag_available[ts, ags], dtype=torch.bool, device=device
                 ),
@@ -576,6 +607,7 @@ class RolloutBuffer:
             recovery_mask_b = np.ones((bsz, s_len, self.num_actions), dtype=bool)
             diag_safety_mask_b = np.ones((bsz, s_len, self.num_actions), dtype=bool)
             diag_safe_mask_b = np.ones((bsz, s_len, self.num_actions), dtype=bool)
+            diag_eff_mask_b = np.ones((bsz, s_len, self.num_actions), dtype=bool)
             diag_avail_b = np.zeros((bsz, s_len), dtype=bool)
             valid_b = np.zeros((bsz, s_len), dtype=bool)
             init_rnn_b = np.zeros((bsz, self.rnn_hidden_dim), dtype=np.float32)
@@ -605,6 +637,7 @@ class RolloutBuffer:
                 recovery_mask_b[bi, :chunk_k] = self.recovery_mask[c_start:c_end, ag]
                 diag_safety_mask_b[bi, :chunk_k] = self.diag_safety_mask[c_start:c_end, ag]
                 diag_safe_mask_b[bi, :chunk_k] = self.diag_safe_feasible_mask[c_start:c_end, ag]
+                diag_eff_mask_b[bi, :chunk_k] = self.diag_effective_mask[c_start:c_end, ag]
                 diag_avail_b[bi, :chunk_k] = self.safety_diag_available[c_start:c_end, ag]
                 valid_b[bi, :chunk_k] = True
 
@@ -643,6 +676,7 @@ class RolloutBuffer:
                 "recovery_masks": torch.as_tensor(recovery_mask_b, dtype=torch.bool, device=device),
                 "diag_safety_masks": torch.as_tensor(diag_safety_mask_b, dtype=torch.bool, device=device),
                 "diag_safe_masks": torch.as_tensor(diag_safe_mask_b, dtype=torch.bool, device=device),
+                "diag_eff_masks": torch.as_tensor(diag_eff_mask_b, dtype=torch.bool, device=device),
                 "safety_diag_available": torch.as_tensor(diag_avail_b, dtype=torch.bool, device=device),
                 "valid_mask": torch.as_tensor(valid_b, dtype=torch.bool, device=device),
                 "init_rnn": torch.as_tensor(init_rnn_b, dtype=torch.float32, device=device),

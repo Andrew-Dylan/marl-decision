@@ -1,0 +1,6 @@
+# Versioned SOLID Phase 4.1+ preset: M3 effective-mask imitation ablation (A3-legacy).
+# Differs from solid_m3_safety_only.yaml ONLY in shield_imitation_mode ("legacy"), keeping coef=0.008.
+inherits: solid_m3_safety_only.yaml
+
+shield_imitation_mode: "legacy"
+shield_imitation_coef: 0.008

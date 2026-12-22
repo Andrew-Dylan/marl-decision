@@ -1,0 +1,11 @@
+# Versioned SOLID Phase 4.1+ preset: No-M1 (110-dim nearest) + M2 predictive ordered shield (enforce).
+# Used by: A1-none (w/o M1 ablation for C1).
+inherits: south_9a_m2.yaml
+
+observation:
+  row_features: false
+  cyclist_slot_order: nearest
+
+action:
+  m2:
+    mode: enforce

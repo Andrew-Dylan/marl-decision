@@ -11,24 +11,81 @@ from typing import Any
 
 
 class ExperimentSplit(str, Enum):
-    """Typed CLI split enum enforcing Screening vs. Confirmation seed separation."""
+    """Typed CLI split enum enforcing Screening, Regression, and Confirmation seed separation."""
 
     SCREENING = "screening"
+    REGRESSION = "regression"
     CONFIRM = "confirm"
 
 
 SCREENING_TRAIN_SEEDS: frozenset[int] = frozenset({1000, 1001, 1002})
 CONFIRM_TRAIN_SEEDS: frozenset[int] = frozenset({0, 1, 2})
-SCREENING_EVAL_SEEDS: frozenset[int] = frozenset({1000, 2000})
-CONFIRM_EVAL_SEEDS: frozenset[int] = frozenset({0, 2000})
+SCREENING_EVAL_SEEDS: frozenset[int] = frozenset({1000})
+SCREENING_EVAL_SEED_RANGE: tuple[int, int] = (1000, 1099)
+DEV_REGRESSION_EVAL_SEEDS: frozenset[int] = frozenset({2000})
+DEV_REGRESSION_EVAL_SEED_RANGE: tuple[int, int] = (2000, 2099)
+VALIDATION_EVAL_SEEDS: frozenset[int] = frozenset({10000})
+# Untouched 100-episode confirmation holdout seed block (3000..3099) for SOLID Phase 4.1+.
+# Historical 2000..2099 seeds are contaminated by development/debugging and restricted to regression.
+CONFIRM_EVAL_SEEDS: frozenset[int] = frozenset({3000})
+CONFIRM_EVAL_SEED_RANGE: tuple[int, int] = (3000, 3099)
+LEGACY_CONFIRM_EVAL_SEEDS: frozenset[int] = frozenset({0, 2000})
+
+# Inclusive [lo, hi] episode-seed blocks reserved for validation, regression, and holdout confirmation.
+# Random training episode seeds must never fall inside any of these intervals.
+RESERVED_EVAL_SEED_RANGES: tuple[tuple[int, int], ...] = (
+    (0, 99),
+    (1000, 1099),
+    (2000, 2099),
+    (3000, 3099),
+    (10000, 10099),
+)
+
+# Frozen Phase 4.1+ formal training budget contract.
+FORMAL_TOTAL_TIMESTEPS: int = 614_400
+FORMAL_ROLLOUT_STEPS: int = 2048
+FORMAL_NUM_ENVS: int = 8
+FORMAL_VALIDATION_EPISODES: int = 20
+FORMAL_VALIDATION_SEED: int = 10000
+FORMAL_CONFIRM_EPISODES: int = 100
 
 # Frozen Stage-3 hard-exit gate thresholds (shared across training & paper tables).
+# NOTE: CYC_TTC_RISK_GATE_PCT gates legacy ``av_cyclist_ttc_risk_rate_pct``, which uses the
+# environment's configured ``reward.ttc_threshold`` (2.0 s in south_base.yaml), NOT a fixed 3.0 s
+# threshold. Decoupled <2.0 s and <3.0 s TTC rates are produced exclusively by Phase 1 ``events.py``.
 AV_MOTOR_PER_100_GATE: float = 1.0
 AV_PASS_GATE_PCT: float = 90.0
 AV_TIMEOUT_GATE_PCT: float = 32.0
 IN_JUNC_STOP_GATE_S: float = 5.0
-CYC_TTC3_GATE_PCT: float = 7.0
+CYC_TTC_RISK_GATE_PCT: float = 7.0
+CYC_TTC3_GATE_PCT: float = CYC_TTC_RISK_GATE_PCT  # Deprecated compatibility alias
 CYC_DRAC_GATE_MPS2: float = 8.0
+
+
+def is_reserved_eval_seed(seed: int) -> bool:
+    """Return True if ``seed`` falls inside any reserved validation/regression/confirm range."""
+    s = int(seed)
+    return any(lo <= s <= hi for lo, hi in RESERVED_EVAL_SEED_RANGES)
+
+
+def sample_isolated_training_seed(
+    rng: Any,
+    *,
+    low: int = 0,
+    high: int = 2**31 - 1,
+) -> int:
+    """Draw a random episode seed guaranteed to stay disjoint from ``RESERVED_EVAL_SEED_RANGES``."""
+    lo = int(low)
+    hi = int(high)
+    if hi <= lo:
+        raise ValueError(f"Invalid training seed bounds: [{lo}, {hi}).")
+    for _ in range(1024):
+        cand = int(rng.integers(lo, hi))
+        if not is_reserved_eval_seed(cand):
+            return cand
+    raise RuntimeError(
+        f"Failed to sample a non-reserved training seed from [{lo}, {hi}) after 1024 attempts."
+    )
 
 
 def _coerce_split(split: ExperimentSplit | str | None) -> ExperimentSplit | None:
@@ -58,6 +115,10 @@ def validate_train_split(
             f"Protocol violation (--split {sp.value}): training on OOD env '{env_config_path}' is forbidden."
         )
     s = int(seed)
+    if sp is ExperimentSplit.REGRESSION:
+        raise ValueError(
+            "Protocol violation (--split regression): 'regression' split is evaluation-only."
+        )
     if sp is ExperimentSplit.SCREENING and s not in SCREENING_TRAIN_SEEDS:
         raise ValueError(
             f"Protocol violation (--split screening): train --seed={s} not in allowed screening seeds "
@@ -77,32 +138,49 @@ def validate_eval_split(
     env_config_path: str | Path,
     episodes: int,
 ) -> None:
-    """Enforce anti-leakage seed, episode-count & OOD rules during evaluation."""
+    """Enforce anti-leakage closed seed-interval ``[seed, seed + episodes - 1]``, episode-count & OOD rules."""
     sp = _coerce_split(split)
     if sp is None:
         return
     s = int(seed)
     ep = int(episodes)
+    if ep <= 0:
+        raise ValueError(
+            f"Protocol violation (--split {sp.value}): --episodes must be > 0 (got {ep})."
+        )
+    end_seed = s + ep - 1
     if sp is ExperimentSplit.SCREENING:
         if _is_ood_env(env_config_path):
             raise ValueError(
                 f"Protocol violation (--split screening): evaluating on OOD env '{env_config_path}' "
                 "is forbidden during screening (prevents OOD leakage)."
             )
-        if s not in SCREENING_EVAL_SEEDS:
+        lo, hi = SCREENING_EVAL_SEED_RANGE
+        if s < lo or end_seed > hi:
             raise ValueError(
-                f"Protocol violation (--split screening): eval --seed={s} not in allowed screening eval seeds "
-                f"{sorted(SCREENING_EVAL_SEEDS)} (Confirmation seed=0 is off-limits during tuning)."
+                f"Protocol violation (--split screening): eval seed interval [{s}, {end_seed}] "
+                f"(seed={s}, episodes={ep}) must lie within [{lo}, {hi}] "
+                "(dev-regression 2000..2099 and confirmation 3000..3099 are off-limits during screening)."
+            )
+    elif sp is ExperimentSplit.REGRESSION:
+        lo, hi = DEV_REGRESSION_EVAL_SEED_RANGE
+        if s < lo or end_seed > hi:
+            raise ValueError(
+                f"Protocol violation (--split regression): eval seed interval [{s}, {end_seed}] "
+                f"(seed={s}, episodes={ep}) must lie within [{lo}, {hi}]."
             )
     elif sp is ExperimentSplit.CONFIRM:
-        if ep != 100:
+        lo, hi = CONFIRM_EVAL_SEED_RANGE
+        if ep != FORMAL_CONFIRM_EPISODES:
             raise ValueError(
-                f"Protocol violation (--split confirm): official confirmation eval requires --episodes 100 (got {ep})."
+                f"Protocol violation (--split confirm): official confirmation eval requires "
+                f"--episodes {FORMAL_CONFIRM_EPISODES} (got {ep})."
             )
-        if s not in CONFIRM_EVAL_SEEDS:
+        if s != lo or end_seed != hi:
             raise ValueError(
-                f"Protocol violation (--split confirm): eval --seed={s} not in allowed confirmation eval seeds "
-                f"{sorted(CONFIRM_EVAL_SEEDS)}."
+                f"Protocol violation (--split confirm): eval seed interval [{s}, {end_seed}] "
+                f"(seed={s}, episodes={ep}) must equal exact confirmation block [{lo}, {hi}] "
+                "(2000..2099 is restricted to --split regression)."
             )
 
 
@@ -191,7 +269,7 @@ def check_stage3_gates(
     4. AVPass >= 90.0%
     5. Timeout <= 32.0%
     6. InJStop <= 5.0 s
-    7. CycTTC<3s <= 7.0%
+    7. CycTTCRisk (at env ``reward.ttc_threshold``, 2.0 s in south_base.yaml) <= 7.0%
     8. CycDRAC mean < 8.0 m/s^2 AND CycDRAC p95 < 8.0 m/s^2
     """
     invalid: list[str] = []
@@ -241,7 +319,7 @@ def check_stage3_gates(
         min_val=0.0,
         invalid_reasons=invalid,
     )
-    cyc_ttc3 = _extract_required_finite(
+    cyc_ttc_risk = _extract_required_finite(
         eval_summary,
         "av_cyclist_ttc_risk_rate_pct",
         min_val=0.0,
@@ -319,7 +397,8 @@ def check_stage3_gates(
         "av_pass": av_pass,
         "timeout": timeout,
         "in_junc_stop": in_junc_stop,
-        "cyc_ttc3": cyc_ttc3,
+        "cyc_ttc_risk": cyc_ttc_risk,
+        "cyc_ttc3": cyc_ttc_risk,  # Deprecated alias; reflects env reward.ttc_threshold
         "cyc_drac_mean": cyc_drac_mean,
         "cyc_drac_p95": cyc_drac_p95,
         "n_eps": float(n_eps),
@@ -349,8 +428,8 @@ def check_stage3_gates(
         failed.append(f"TO={timeout:.1f}%>{AV_TIMEOUT_GATE_PCT:g}%")
     if in_junc_stop > IN_JUNC_STOP_GATE_S + 1e-9:
         failed.append(f"InJStop={in_junc_stop:.2f}s>{IN_JUNC_STOP_GATE_S:g}s")
-    if cyc_ttc3 > CYC_TTC3_GATE_PCT + 1e-9:
-        failed.append(f"CycTTC3={cyc_ttc3:.2f}%>{CYC_TTC3_GATE_PCT:g}%")
+    if cyc_ttc_risk > CYC_TTC_RISK_GATE_PCT + 1e-9:
+        failed.append(f"CycTTCRisk={cyc_ttc_risk:.2f}%>{CYC_TTC_RISK_GATE_PCT:g}%")
     drac_failed = False
     if cyc_drac_mean >= CYC_DRAC_GATE_MPS2:
         failed.append(f"CycDRAC={cyc_drac_mean:.2f}>={CYC_DRAC_GATE_MPS2:g}")
@@ -384,6 +463,11 @@ def compute_composite_selection_score(
 ) -> tuple[tuple[int, float] | None, Stage3GateReport]:
     """Compute lexicographic model-selection key ``(int(feasible), composite_score)``.
 
+    Note on reward coupling: ``composite_score`` includes ``mean_av_return`` alongside
+    efficiency and safety penalty terms. It is a shared checkpoint-selection criterion valid
+    for cross-arm comparison when all RL arms use identical reward weights (not a purely
+    reward-independent external metric).
+
     Returns ``(None, report)`` whenever ``eval_summary`` is ``INVALID_DATA`` or has a missing /
     non-finite ``mean_av_return`` so corrupt evaluations can NEVER win model selection.
     """
@@ -416,7 +500,7 @@ def compute_composite_selection_score(
     pass_shortfall = max(0.0, AV_PASS_GATE_PCT - m["av_pass"])
     to_excess = max(0.0, m["timeout"] - AV_TIMEOUT_GATE_PCT)
     inj_excess = max(0.0, m["in_junc_stop"] - IN_JUNC_STOP_GATE_S)
-    cycttc_excess = max(0.0, m["cyc_ttc3"] - CYC_TTC3_GATE_PCT)
+    cycttc_excess = max(0.0, m["cyc_ttc_risk"] - CYC_TTC_RISK_GATE_PCT)
     av_motor_excess = max(0.0, m["av_motor_per_100"] - AV_MOTOR_PER_100_GATE)
     cyc_drac_excess = max(0.0, m["cyc_drac_mean"] - CYC_DRAC_GATE_MPS2) + max(
         0.0, m["cyc_drac_p95"] - CYC_DRAC_GATE_MPS2

@@ -27,6 +27,7 @@ from marl_decision.algos.networks import ActorCriticPolicy, ensure_feasible_mask
 from marl_decision.algos.shield import LagrangianMultiplier, PreSamplingShield
 from marl_decision.algos.stubs import ensure_feasible_mask_np
 from marl_decision.envs.observation import ObservationLayout
+from marl_decision.protocol import sample_isolated_training_seed
 from marl_decision.provenance import compute_config_hash, get_git_provenance
 
 CHECKPOINT_SCHEMA_VERSION: int = 3
@@ -114,6 +115,96 @@ def _compute_step_safety_diagnostics(
         a_safe.detach().cpu().numpy().astype(bool),
         nonempty_t.detach().cpu().numpy().astype(bool),
     )
+
+
+@torch.no_grad()
+def _compute_step_m3_target_divergence(
+    env_masked_logits: torch.Tensor,
+    diag_safe_masks: torch.Tensor,
+    diag_eff_masks: torch.Tensor,
+    *,
+    env_masks: torch.Tensor | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute per-step M3 supervision divergence ``(diverged, recovery_excluded_mass, nonempty)``.
+
+    For each nonempty-safe decision (``F_safe != empty``):
+    - ``diverged = 1[F_safe != F_eff]``
+    - ``recovery_excluded_mass = sum_{a in F_safe \\ F_eff} p_theta(a | s)``
+    Empty-safe-set (emergency) entries yield ``diverged=False`` and ``recovery_excluded_mass=NaN``
+    so emergency fallback is counted separately in ``safety_empty_decision_count``.
+    """
+    safe_m = diag_safe_masks.bool()
+    eff_m = diag_eff_masks.bool()
+    if env_masks is not None:
+        env_b = env_masks.bool()
+        safe_m = safe_m & env_b
+        eff_m = eff_m & env_b
+    nonempty_t = safe_m.any(dim=-1)
+    diverged_t = (safe_m != eff_m).any(dim=-1) & nonempty_t
+    rec_excl_m = safe_m & (~eff_m)
+    probs = torch.softmax(env_masked_logits, dim=-1)
+    mr_t = (probs * rec_excl_m.to(probs.dtype)).sum(dim=-1).clamp(0.0, 1.0)
+    mr_out = torch.where(
+        nonempty_t,
+        mr_t,
+        torch.full_like(mr_t, float("nan")),
+    )
+    return (
+        diverged_t.detach().cpu().numpy().astype(bool),
+        mr_out.detach().cpu().numpy().astype(np.float32),
+        nonempty_t.detach().cpu().numpy().astype(bool),
+    )
+
+
+@torch.no_grad()
+def _compute_m3_target_divergence_metrics(
+    env_masked_logits: torch.Tensor,
+    safe_masks: torch.Tensor,
+    eff_masks: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
+    *,
+    env_masks: torch.Tensor | None = None,
+) -> tuple[int, float, int]:
+    """Return ``(diverged_count, mr_sum, nonempty_count)`` over valid nonempty-safe steps."""
+    safe_m = safe_masks.bool()
+    eff_m = eff_masks.bool()
+    if env_masks is not None:
+        env_b = env_masks.bool()
+        safe_m = safe_m & env_b
+        eff_m = eff_m & env_b
+    nonempty = safe_m.any(dim=-1)
+    valid_b = torch.ones_like(nonempty, dtype=torch.bool) if valid_mask is None else valid_mask.bool()
+    eff_nonempty = valid_b & nonempty
+    ne_cnt = int(eff_nonempty.sum().item())
+    if ne_cnt == 0:
+        return 0, 0.0, 0
+    diverged = eff_nonempty & (safe_m != eff_m).any(dim=-1)
+    rec_excl = safe_m & (~eff_m)
+    probs = torch.softmax(env_masked_logits, dim=-1)
+    mr = (probs * rec_excl.to(probs.dtype)).sum(dim=-1).clamp(0.0, 1.0)
+    mr_sum = float((mr * eff_nonempty.to(probs.dtype)).sum().item())
+    return int(diverged.sum().item()), mr_sum, ne_cnt
+
+
+def _resolve_diag_eff_mask_np(
+    shield: PreSamplingShield,
+    eff_mask_np: np.ndarray,
+    env_mask_np: np.ndarray,
+    *,
+    use_action_mask: bool,
+) -> np.ndarray:
+    """Resolve diagnostic effective mask ``F_eff`` without mutating execution behavior.
+
+    In M2 ``shadow`` mode, execution ``eff_mask_np`` is unshielded ``env_mask_np``; the real
+    shadow effective support already computed by ``M2Runtime`` lives in ``shield.m2.support``.
+    In ``enforce`` and legacy shield modes, ``eff_mask_np`` is already the effective mask.
+    """
+    if getattr(shield.m2, "mode", None) == "shadow" and getattr(shield.m2, "support", None) is not None:
+        supp = np.asarray(shield.m2.support, dtype=bool)
+        if supp.shape != eff_mask_np.shape:
+            supp = supp.reshape(eff_mask_np.shape)
+        return (env_mask_np & supp) if use_action_mask else supp
+    return np.asarray(eff_mask_np, dtype=bool)
 
 
 @torch.no_grad()
@@ -323,6 +414,8 @@ class CheckpointPolicy:
         self._ep_safety_empty_decisions: int = 0
         self._ep_raw_unsafe_prob_mass_sum: float = 0.0
         self._ep_autonomous_safe_selected: int = 0
+        self._ep_m3_target_diverged: int = 0
+        self._ep_recovery_excluded_prob_mass_sum: float = 0.0
 
     @classmethod
     def from_path(
@@ -442,6 +535,8 @@ class CheckpointPolicy:
         self._ep_safety_empty_decisions = 0
         self._ep_raw_unsafe_prob_mass_sum = 0.0
         self._ep_autonomous_safe_selected = 0
+        self._ep_m3_target_diverged = 0
+        self._ep_recovery_excluded_prob_mass_sum = 0.0
 
     def get_episode_shield_stats(self) -> dict[str, float | int | bool | None]:
         """Return per-episode shield intervention rates and exact raw decision counts."""
@@ -452,6 +547,7 @@ class CheckpointPolicy:
         nominal_blocked = (
             float(self._ep_shield_interventions) / denom if has_dec else 0.0
         )
+        has_div = self._ep_m3_target_diverged > 0
         return {
             "shield_intervention_rate": nominal_blocked,
             "nominal_action_blocked_rate": nominal_blocked,
@@ -488,6 +584,23 @@ class CheckpointPolicy:
             "autonomous_safe_selection_rate": (
                 float(self._ep_autonomous_safe_selected) / float(self._ep_safety_nonempty_decisions)
                 if has_safe_dec
+                else None
+            ),
+            "m3_target_divergence_count": int(self._ep_m3_target_diverged),
+            "m3_target_divergence_rate": (
+                float(self._ep_m3_target_diverged) / float(self._ep_safety_nonempty_decisions)
+                if has_safe_dec
+                else None
+            ),
+            "recovery_excluded_prob_mass": (
+                float(self._ep_recovery_excluded_prob_mass_sum)
+                / float(self._ep_safety_nonempty_decisions)
+                if has_safe_dec
+                else None
+            ),
+            "recovery_excluded_prob_mass_on_divergent": (
+                float(self._ep_recovery_excluded_prob_mass_sum) / float(self._ep_m3_target_diverged)
+                if has_div
                 else None
             ),
             "active_decision_count": int(self._ep_active_decisions),
@@ -625,7 +738,16 @@ class CheckpointPolicy:
             self._ep_bel_shield_triggers += 1
 
         raw_probs_np = torch.softmax(env_masked_logits_t[0], dim=-1).cpu().numpy()
+        eff_mask_np = eff_mask_t[0].cpu().numpy().astype(bool)
+        diag_eff_mask_np = _resolve_diag_eff_mask_np(
+            self.shield,
+            eff_mask_np,
+            env_mask_np,
+            use_action_mask=bool(self.algo_cfg.use_action_mask),
+        )
         safe_feas_np: np.ndarray | None
+        m3_target_div_val: bool | None
+        rec_excl_mass_val: float | None
         if diag_avail and diag_safety_mask_np is not None:
             safe_feas_np = (
                 (env_mask_np & np.asarray(diag_safety_mask_np, dtype=bool))
@@ -637,23 +759,33 @@ class CheckpointPolicy:
                     np.clip(1.0 - float(raw_probs_np[safe_feas_np].sum()), 0.0, 1.0)
                 )
                 auto_safe_val: bool | None = bool(safe_feas_np[raw_act])
+                m3_target_div_val = bool(np.any(safe_feas_np != diag_eff_mask_np))
+                rec_excl_mask_np = safe_feas_np & (~diag_eff_mask_np)
+                rec_excl_mass_val = float(
+                    np.clip(float(raw_probs_np[rec_excl_mask_np].sum()), 0.0, 1.0)
+                )
                 self._ep_safety_nonempty_decisions += 1
                 self._ep_raw_unsafe_prob_mass_sum += raw_unsafe_mass_val
                 if auto_safe_val:
                     self._ep_autonomous_safe_selected += 1
+                if m3_target_div_val:
+                    self._ep_m3_target_diverged += 1
+                self._ep_recovery_excluded_prob_mass_sum += rec_excl_mass_val
             else:
                 raw_unsafe_mass_val = None
                 auto_safe_val = None
+                m3_target_div_val = None
+                rec_excl_mass_val = None
                 self._ep_safety_empty_decisions += 1
         else:
             safe_feas_np = None
             raw_unsafe_mass_val = None
             auto_safe_val = None
+            m3_target_div_val = None
+            rec_excl_mass_val = None
 
         if not return_xai:
             return action, None
-
-        eff_mask_np = eff_mask_t[0].cpu().numpy()
         if vis_trig and bel_trig:
             reason = "both"
         elif vis_trig:
@@ -719,6 +851,8 @@ class CheckpointPolicy:
             "effective_mask": eff_mask_np.astype(bool).tolist(),
             "raw_unsafe_prob_mass": raw_unsafe_mass_val,
             "autonomous_safe_selected": auto_safe_val,
+            "m3_target_diverged": m3_target_div_val,
+            "recovery_excluded_prob_mass": rec_excl_mass_val,
             "raw_policy_probs": raw_probs_np.tolist(),
             "shielded_policy_probs": torch.softmax(masked_logits_t[0], dim=-1).cpu().numpy().tolist(),
         }
@@ -873,7 +1007,7 @@ class CheckpointPolicy:
             if self.shield.enabled
             else None
         )
-        masked_logits_t, raw_argmax_t, _, env_logits_t = self.policy.logits_from_features(
+        masked_logits_t, raw_argmax_t, eff_mask_batch_t, env_logits_t = self.policy.logits_from_features(
             feat_t,
             b_logits_t,
             env_mask=env_mask_t,
@@ -917,16 +1051,35 @@ class CheckpointPolicy:
             )
         if diag_avail_batch and diag_safety_mask_batch is not None:
             diag_saf_t = torch.as_tensor(diag_safety_mask_batch, dtype=torch.bool, device=self.device)
+            if diag_saf_t.shape != env_mask_t.shape:
+                diag_saf_t = diag_saf_t.reshape(env_mask_t.shape)
             safe_feas_batch_t = (
                 (env_mask_t & diag_saf_t) if self.algo_cfg.use_action_mask else diag_saf_t
             )
             du_sum, as_sum, ne_cnt, em_cnt = _compute_safety_internalization_metrics(
                 env_logits_t, safe_feas_batch_t
             )
+            diag_eff_batch_np = _resolve_diag_eff_mask_np(
+                self.shield,
+                eff_mask_batch_t.cpu().numpy(),
+                env_mask_batch_np,
+                use_action_mask=bool(self.algo_cfg.use_action_mask),
+            )
+            diag_eff_batch_t = torch.as_tensor(
+                diag_eff_batch_np, dtype=torch.bool, device=self.device
+            )
+            div_cnt, mr_sum, _ = _compute_m3_target_divergence_metrics(
+                env_logits_t,
+                diag_saf_t,
+                diag_eff_batch_t,
+                env_masks=env_mask_t if self.algo_cfg.use_action_mask else None,
+            )
             self._ep_safety_nonempty_decisions += ne_cnt
             self._ep_safety_empty_decisions += em_cnt
             self._ep_raw_unsafe_prob_mass_sum += du_sum
             self._ep_autonomous_safe_selected += int(round(as_sum))
+            self._ep_m3_target_diverged += div_cnt
+            self._ep_recovery_excluded_prob_mass_sum += mr_sum
 
         for idx, aid in enumerate(active_aids):
             actions[aid] = int(acts_arr[idx])
@@ -1173,7 +1326,7 @@ class MAPPOTrainer:
     def _init_vec_cursors(self, vec_env: Any) -> None:
         num_envs = int(vec_env.num_envs)
         self.shield.reset_hysteresis()
-        init_seeds = [int(self.rng.integers(0, 2**31 - 1)) for _ in range(num_envs)]
+        init_seeds = [sample_isolated_training_seed(self.rng) for _ in range(num_envs)]
         obs, g_states, env_masks, actives, belief_targets = vec_env.reset(init_seeds)
         self._vec_num_envs = num_envs
         self._vec_obs = obs
@@ -1325,14 +1478,32 @@ class MAPPOTrainer:
                     diag_saf_t = torch.as_tensor(
                         diag_safety_mask_flat, dtype=torch.bool, device=self.device
                     )
+                    diag_eff_flat_np = _resolve_diag_eff_mask_np(
+                        self.shield,
+                        eff_mask_t.cpu().numpy(),
+                        env_mask_flat,
+                        use_action_mask=bool(self.config.use_action_mask),
+                    )
+                    diag_eff_t = torch.as_tensor(
+                        diag_eff_flat_np, dtype=torch.bool, device=self.device
+                    )
                     raw_unsafe_flat, auto_safe_flat, _ = _compute_step_safety_diagnostics(
                         env_logits_t,
                         diag_saf_t,
                         env_masks=env_mask_t if self.config.use_action_mask else None,
                     )
+                    m3_div_flat, rec_excl_flat, _ = _compute_step_m3_target_divergence(
+                        env_logits_t,
+                        diag_saf_t,
+                        diag_eff_t,
+                        env_masks=env_mask_t if self.config.use_action_mask else None,
+                    )
                 else:
+                    diag_eff_flat_np = None
                     raw_unsafe_flat = np.full((batch_n,), np.nan, dtype=np.float32)
                     auto_safe_flat = np.zeros((batch_n,), dtype=bool)
+                    m3_div_flat = np.zeros((batch_n,), dtype=bool)
+                    rec_excl_flat = np.full((batch_n,), np.nan, dtype=np.float32)
                 dist = Categorical(logits=logits_t)
                 acts_t = dist.sample()
                 self.shield.m2.record(env_logits_t, acts_t, stochastic=True)
@@ -1368,6 +1539,11 @@ class MAPPOTrainer:
             safety_mask_e = safety_mask_flat.reshape(num_envs, n_ag, self.num_actions)
             recovery_mask_e = recovery_mask_flat.reshape(num_envs, n_ag, self.num_actions)
             diag_safety_mask_e = diag_safety_mask_flat.reshape(num_envs, n_ag, self.num_actions)
+            diag_eff_e = (
+                diag_eff_flat_np.reshape(num_envs, n_ag, self.num_actions)
+                if diag_eff_flat_np is not None
+                else None
+            )
             diag_avail_e = (
                 was_active_e.copy() if diag_avail_flat else np.zeros((num_envs, n_ag), dtype=bool)
             )
@@ -1375,6 +1551,10 @@ class MAPPOTrainer:
                 diag_avail_e, raw_unsafe_flat.reshape(num_envs, n_ag), np.nan
             ).astype(np.float32)
             auto_safe_e = auto_safe_flat.reshape(num_envs, n_ag) & diag_avail_e
+            m3_div_e = m3_div_flat.reshape(num_envs, n_ag) & diag_avail_e
+            rec_excl_e = np.where(
+                diag_avail_e, rec_excl_flat.reshape(num_envs, n_ag), np.nan
+            ).astype(np.float32)
             eff_mask_e = eff_mask_t.cpu().numpy().reshape(num_envs, n_ag, self.num_actions)
             intervened_e = (
                 intervened_t.cpu().numpy().reshape(num_envs, n_ag) & was_active_e
@@ -1387,7 +1567,7 @@ class MAPPOTrainer:
             )
             belief_probs_e = belief_probs_flat.reshape(num_envs, n_ag, self.config.belief_dim)
 
-            next_reset_seeds = [int(self.rng.integers(0, 2**31 - 1)) for _ in range(num_envs)]
+            next_reset_seeds = [sample_isolated_training_seed(self.rng) for _ in range(num_envs)]
             step_out = vec_env.step(acts_e, next_reset_seeds)
 
             next_obs_e = step_out["next_obs"]
@@ -1457,9 +1637,12 @@ class MAPPOTrainer:
                     safety_mask=safety_mask_e[e],
                     recovery_mask=recovery_mask_e[e],
                     diag_safety_mask=diag_safety_mask_e[e],
+                    diag_effective_mask=diag_eff_e[e] if diag_eff_e is not None else None,
                     safety_diag_available=diag_avail_e[e],
                     raw_unsafe_prob_mass=raw_unsafe_e[e],
                     autonomous_safe_selected=auto_safe_e[e],
+                    m3_target_diverged=m3_div_e[e],
+                    recovery_excluded_prob_mass=rec_excl_e[e],
                     effective_mask=eff_mask_e[e],
                     shield_intervened=intervened_e[e],
                     det_action_changed=det_changed_e[e],
@@ -1588,7 +1771,7 @@ class MAPPOTrainer:
     def _start_episode(self, env: Any) -> None:
         self._clear_belief_episode_buffers()
         self.shield.reset_hysteresis()
-        ep_seed = int(self.rng.integers(0, 2**31 - 1))
+        ep_seed = sample_isolated_training_seed(self.rng)
         obs, infos = env.reset(seed=ep_seed)
         self._cur_obs = obs
         self._cur_infos = infos
@@ -1728,14 +1911,32 @@ class MAPPOTrainer:
                     diag_saf_t = torch.as_tensor(
                         diag_safety_mask_arr, dtype=torch.bool, device=self.device
                     )
+                    diag_eff_arr_np = _resolve_diag_eff_mask_np(
+                        self.shield,
+                        eff_mask_t.cpu().numpy(),
+                        env_mask_arr,
+                        use_action_mask=bool(self.config.use_action_mask),
+                    )
+                    diag_eff_t = torch.as_tensor(
+                        diag_eff_arr_np, dtype=torch.bool, device=self.device
+                    )
                     raw_unsafe_arr, auto_safe_arr, _ = _compute_step_safety_diagnostics(
                         env_logits_t,
                         diag_saf_t,
                         env_masks=env_mask_t if self.config.use_action_mask else None,
                     )
+                    m3_div_arr, rec_excl_arr, _ = _compute_step_m3_target_divergence(
+                        env_logits_t,
+                        diag_saf_t,
+                        diag_eff_t,
+                        env_masks=env_mask_t if self.config.use_action_mask else None,
+                    )
                 else:
+                    diag_eff_arr_np = None
                     raw_unsafe_arr = np.full((self.num_agents,), np.nan, dtype=np.float32)
                     auto_safe_arr = np.zeros((self.num_agents,), dtype=bool)
+                    m3_div_arr = np.zeros((self.num_agents,), dtype=bool)
+                    rec_excl_arr = np.full((self.num_agents,), np.nan, dtype=np.float32)
                 dist = Categorical(logits=logits_t)
                 acts_t = dist.sample()
                 self.shield.m2.record(env_logits_t, acts_t, stochastic=True)
@@ -1775,6 +1976,8 @@ class MAPPOTrainer:
             )
             raw_unsafe_np = np.where(diag_avail_np, raw_unsafe_arr, np.nan).astype(np.float32)
             auto_safe_np = auto_safe_arr & diag_avail_np
+            m3_div_np = m3_div_arr & diag_avail_np
+            rec_excl_np = np.where(diag_avail_np, rec_excl_arr, np.nan).astype(np.float32)
             intervened_np = intervened_t.cpu().numpy()
             det_changed_np = det_changed_t.cpu().numpy() & was_active_arr
             admissible_changed_np = admissible_changed_t.cpu().numpy() & was_active_arr
@@ -1871,9 +2074,12 @@ class MAPPOTrainer:
                 safety_mask=safety_mask_arr,
                 recovery_mask=recovery_mask_arr,
                 diag_safety_mask=diag_safety_mask_arr,
+                diag_effective_mask=diag_eff_arr_np,
                 safety_diag_available=diag_avail_np,
                 raw_unsafe_prob_mass=raw_unsafe_np,
                 autonomous_safe_selected=auto_safe_np,
+                m3_target_diverged=m3_div_np,
+                recovery_excluded_prob_mass=rec_excl_np,
                 effective_mask=eff_mask_np,
                 shield_intervened=intervened_np,
                 det_action_changed=det_changed_np,
@@ -2138,6 +2344,10 @@ class MAPPOTrainer:
                 "autonomous_safe_selection_rate": None,
                 "safety_nonempty_decision_count": 0,
                 "safety_empty_decision_count": 0,
+                "m3_target_divergence_count": 0,
+                "m3_target_divergence_rate": None,
+                "recovery_excluded_prob_mass": None,
+                "recovery_excluded_prob_mass_on_divergent": None,
                 "lr": cur_lr,
                 "epochs_ran": 0.0,
                 "lagrangian_lambda": float(self.lagrangian.value),
@@ -2175,21 +2385,53 @@ class MAPPOTrainer:
         safety_diag_available_flag = (safety_nonempty_count + safety_empty_count) > 0
         raw_unsafe_prob_mass: float | None = None
         autonomous_safe_selection_rate: float | None = None
+        m3_target_divergence_count = 0
+        m3_target_divergence_rate: float | None = None
+        recovery_excluded_prob_mass: float | None = None
+        recovery_excluded_prob_mass_on_divergent: float | None = None
         if safety_nonempty_count > 0:
             stored_du = buf.raw_unsafe_prob_mass[:t_len][diag_safe_ne_buf]
-            if bool(np.isfinite(stored_du).all()):
+            stored_mr = buf.recovery_excluded_prob_mass[:t_len][diag_safe_ne_buf]
+            has_stored_du = bool(np.isfinite(stored_du).all())
+            has_stored_mr = bool(np.isfinite(stored_mr).all())
+            if has_stored_du:
                 raw_unsafe_prob_mass = float(np.mean(stored_du))
                 autonomous_safe_selection_rate = float(
                     np.mean(buf.autonomous_safe_selected[:t_len][diag_safe_ne_buf])
                 )
-            else:
-                # Fallback for manually populated buffers without rollout-time metrics:
+            if has_stored_mr:
+                m3_target_divergence_count = int(
+                    np.sum(buf.m3_target_diverged[:t_len][diag_safe_ne_buf])
+                )
+                m3_target_divergence_rate = float(m3_target_divergence_count) / float(
+                    safety_nonempty_count
+                )
+                recovery_excluded_prob_mass = float(np.mean(stored_mr))
+                if m3_target_divergence_count > 0:
+                    recovery_excluded_prob_mass_on_divergent = float(
+                        np.sum(stored_mr) / float(m3_target_divergence_count)
+                    )
+            has_diag_eff_arr = getattr(buf, "has_diag_effective_mask", None)
+            has_diag_eff = (
+                bool(has_diag_eff_arr[:t_len][diag_safe_ne_buf].all())
+                if has_diag_eff_arr is not None
+                else False
+            )
+            is_shadow_mode = (
+                getattr(self.shield.m2, "mode", None) == "shadow"
+                or getattr(self.policy, "m2_mode", None) == "shadow"
+            )
+            can_fallback_mr = (not has_stored_mr) and (has_diag_eff or (not is_shadow_mode))
+            if (not has_stored_du) or can_fallback_mr:
+                # Fallback for manually populated buffers missing rollout-time metrics:
                 # single deterministic pre-update no-grad pass before any optimizer step.
                 was_training = self.policy.training
                 self.policy.eval()
                 du_pre_sum = 0.0
                 as_pre_sum = 0.0
                 ne_pre_cnt = 0
+                div_pre_cnt = 0
+                mr_pre_sum = 0.0
                 try:
                     with torch.no_grad():
                         if self.config.use_recurrent:
@@ -2216,15 +2458,31 @@ class MAPPOTrainer:
                                     if self.config.use_action_mask
                                     else mb_pre["diag_safety_masks"]
                                 )
+                                env_m_pre = mb_pre.get("env_masks") if self.config.use_action_mask else None
                                 du_s, as_s, ne_c, _ = _compute_safety_internalization_metrics(
                                     env_l_pre,
                                     diag_m_pre,
                                     valid_mask=v_pre,
-                                    env_masks=mb_pre.get("env_masks") if self.config.use_action_mask else None,
+                                    env_masks=env_m_pre,
                                 )
                                 du_pre_sum += du_s
                                 as_pre_sum += as_s
                                 ne_pre_cnt += ne_c
+                                if can_fallback_mr:
+                                    eff_m_for_div = (
+                                        mb_pre["diag_eff_masks"]
+                                        if (has_diag_eff and "diag_eff_masks" in mb_pre)
+                                        else mb_pre["eff_masks"]
+                                    )
+                                    div_c, mr_s, _ = _compute_m3_target_divergence_metrics(
+                                        env_l_pre,
+                                        diag_m_pre,
+                                        eff_m_for_div,
+                                        valid_mask=v_pre,
+                                        env_masks=env_m_pre,
+                                    )
+                                    div_pre_cnt += div_c
+                                    mr_pre_sum += mr_s
                         else:
                             for mb_pre in buf.iter_flat_minibatches(
                                 self.config.num_minibatches,
@@ -2250,20 +2508,43 @@ class MAPPOTrainer:
                                         else mb_pre.safety_masks
                                     )
                                 )
+                                env_m_pre_flat = mb_pre.env_masks if self.config.use_action_mask else None
                                 du_s, as_s, ne_c, _ = _compute_safety_internalization_metrics(
                                     aux_pre["env_masked_logits"],
                                     diag_m_pre_flat,
                                     valid_mask=mb_pre.safety_diag_available,
-                                    env_masks=mb_pre.env_masks if self.config.use_action_mask else None,
+                                    env_masks=env_m_pre_flat,
                                 )
                                 du_pre_sum += du_s
                                 as_pre_sum += as_s
                                 ne_pre_cnt += ne_c
+                                if can_fallback_mr:
+                                    eff_m_for_div_flat = (
+                                        mb_pre.diag_eff_masks
+                                        if (has_diag_eff and mb_pre.diag_eff_masks is not None)
+                                        else mb_pre.eff_masks
+                                    )
+                                    div_c, mr_s, _ = _compute_m3_target_divergence_metrics(
+                                        aux_pre["env_masked_logits"],
+                                        diag_m_pre_flat,
+                                        eff_m_for_div_flat,
+                                        valid_mask=mb_pre.safety_diag_available,
+                                        env_masks=env_m_pre_flat,
+                                    )
+                                    div_pre_cnt += div_c
+                                    mr_pre_sum += mr_s
                 finally:
                     self.policy.train(was_training)
                 if ne_pre_cnt > 0:
-                    raw_unsafe_prob_mass = float(du_pre_sum / ne_pre_cnt)
-                    autonomous_safe_selection_rate = float(as_pre_sum / ne_pre_cnt)
+                    if not has_stored_du:
+                        raw_unsafe_prob_mass = float(du_pre_sum / ne_pre_cnt)
+                        autonomous_safe_selection_rate = float(as_pre_sum / ne_pre_cnt)
+                    if can_fallback_mr:
+                        m3_target_divergence_count = int(div_pre_cnt)
+                        m3_target_divergence_rate = float(div_pre_cnt / ne_pre_cnt)
+                        recovery_excluded_prob_mass = float(mr_pre_sum / ne_pre_cnt)
+                        if div_pre_cnt > 0:
+                            recovery_excluded_prob_mass_on_divergent = float(mr_pre_sum / div_pre_cnt)
         # Fail-fast pre-flight finiteness check across the entire active rollout buffer before any optimizer step.
         active_rows = np.any(active_mask, axis=1)
         buf_checks: list[tuple[str, np.ndarray]] = [
@@ -2802,6 +3083,10 @@ class MAPPOTrainer:
             "autonomous_safe_selection_rate": autonomous_safe_selection_rate,
             "safety_nonempty_decision_count": safety_nonempty_count,
             "safety_empty_decision_count": safety_empty_count,
+            "m3_target_divergence_count": m3_target_divergence_count,
+            "m3_target_divergence_rate": m3_target_divergence_rate,
+            "recovery_excluded_prob_mass": recovery_excluded_prob_mass,
+            "recovery_excluded_prob_mass_on_divergent": recovery_excluded_prob_mass_on_divergent,
             "lr": cur_lr,
             "epochs_ran": float(epochs_ran),
             "lagrangian_lambda": float(self.lagrangian.value),

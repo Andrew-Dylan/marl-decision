@@ -1,0 +1,23 @@
+# Versioned SOLID Phase 4.1+ preset: Standard CTDE MAPPO baseline (B2).
+# Aligned strictly to the frozen 614,400-step / 2048-rollout / 20-ep validation (seed 10000) budget.
+# Retains legacy mappo.yaml untouched for backward compatibility.
+inherits: mappo.yaml
+
+use_recurrent: false
+use_entity_attn: false
+use_shield: false
+shield_imitation_mode: "off"
+shield_imitation_coef: 0.0
+use_lagrangian: false
+use_belief: false
+belief_loss_coef: 0.0
+
+lr_anneal: true
+target_kl: 0.025
+total_timesteps: 614400
+rollout_steps: 2048
+eval_interval_updates: 30
+eval_episodes: 20
+eval_seed: 10000
+eval_min_steps: 40000
+save_interval_updates: 10

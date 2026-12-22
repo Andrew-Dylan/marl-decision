@@ -1,0 +1,11 @@
+# Versioned SOLID Phase 4.1+ preset: M1 (224-dim RoW + relevance) + M2 predictive ordered shield (enforce).
+# Used by: S0 (SOLID Full), A3-off, A3-legacy, and Table 3 Enforce evaluation.
+inherits: south_9a_m2.yaml
+
+observation:
+  row_features: true
+  cyclist_slot_order: relevance
+
+action:
+  m2:
+    mode: enforce

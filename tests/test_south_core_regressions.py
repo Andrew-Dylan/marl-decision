@@ -103,7 +103,7 @@ class TestSouthCoreRegressions(unittest.TestCase):
         self.assertAlmostEqual(float(cfg_9a["action"]["brake_release_jerk_mps3"]), 1.75)
 
         algo_files = sorted(glob.glob(str(REPO_ROOT / "configs/algo/**/*.yaml"), recursive=True))
-        self.assertEqual(len(algo_files), 10)
+        self.assertEqual(len(algo_files), 15)
         for path in algo_files:
             ac = AlgoConfig.from_dict(load_config(path))
             self.assertFalse(ac.use_belief)

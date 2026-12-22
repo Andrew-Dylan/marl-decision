@@ -1,0 +1,6 @@
+# Versioned SOLID Phase 4.1+ preset: M3 internalization disabled (A3-off).
+# Differs from solid_m3_safety_only.yaml ONLY in shield_imitation_mode ("off") and coef (0.0).
+inherits: solid_m3_safety_only.yaml
+
+shield_imitation_mode: "off"
+shield_imitation_coef: 0.0

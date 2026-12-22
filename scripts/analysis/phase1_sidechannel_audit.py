@@ -39,6 +39,7 @@ import os
 from pathlib import Path
 import sys
 import time
+from types import SimpleNamespace
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -670,22 +671,70 @@ def collect_real_substep_snapshot(
     )
 
 
+def _make_readonly_obs_snapshot(snapshot: Any) -> Any:
+    """Return a shallow read-only view/copy of ``snapshot`` with fresh private caches.
+
+    ``ObservationBuilder._local_candidates()`` writes visibility results into
+    ``snapshot._cyc_vis_cache`` when ``cyclist_los_occlusion=True``. Replacing private
+    cache dicts on a shallow copy guarantees zero mutation to ``env._last_snapshot``.
+    """
+    if hasattr(snapshot, "_cyc_vis_cache"):
+        try:
+            snap_copy = copy.copy(snapshot)
+            snap_copy._cyc_vis_cache = {}
+            if hasattr(snap_copy, "_av_ttc_cache"):
+                snap_copy._av_ttc_cache = {}
+            return snap_copy
+        except Exception:
+            pass
+    return SimpleNamespace(
+        vehicles=getattr(snapshot, "vehicles", {}),
+        tls_link_states=getattr(snapshot, "tls_link_states", {}),
+        _cyc_vis_cache={},
+        _av_ttc_cache={},
+    )
+
+
 def compute_selected_cyclist_ids(
     snapshot: Any,
     agent_id: str,
-    obs_config: Any,
+    obs_config: Any = None,
     *,
     prepared_occluders: Any = None,
+    obs_builder: Any = None,
 ) -> frozenset[str]:
-    """Read-only replica of ``ObservationBuilder.build_obs`` cyclist slot selection.
+    """Read-only determination of the cyclist IDs selected into the Actor's observation slots.
 
-    Matches ``src/marl_decision/envs/observation.py`` lines 1480-1522 exactly without
-    mutating ``snapshot`` (never writes ``_cyc_vis_cache``) or altering any observation
-    tensor.
+    When ``obs_builder`` is provided, delegates to ``obs_builder.select_visible_cyclists(...)``
+    using the Actor's exact ``cyclist_slot_order`` (e.g. M1 ``"relevance"`` or ``"nearest"``)
+    and ``max_cyclists`` — never substituting the shield's nearest-ordered slots — on a
+    cache-isolated shallow copy of ``snapshot`` so ``env._last_snapshot`` (including
+    ``_cyc_vis_cache``) and ``obs_builder`` are strictly unmutated.
+
+    When ``obs_builder`` is ``None``, preserves backward-compatible nearest-distance selection
+    using ``obs_config`` without mutating ``snapshot``.
     """
     vehicles = getattr(snapshot, "vehicles", None)
     if not vehicles or agent_id not in vehicles:
         return frozenset()
+
+    if obs_builder is not None and callable(getattr(obs_builder, "select_visible_cyclists", None)):
+        builder_cfg = getattr(obs_builder, "config", None)
+        eff_cfg = builder_cfg if builder_cfg is not None else obs_config
+        actor_slot_order = str(getattr(eff_cfg, "cyclist_slot_order", "nearest"))
+        actor_max_cyclists = int(getattr(eff_cfg, "max_cyclists", 6))
+        if actor_max_cyclists <= 0:
+            return frozenset()
+        ro_snapshot = _make_readonly_obs_snapshot(snapshot)
+        selected = obs_builder.select_visible_cyclists(
+            ro_snapshot,
+            agent_id,
+            slot_order=actor_slot_order,
+            max_cyclists=actor_max_cyclists,
+            _prepared_occluders=prepared_occluders,
+        )
+        return frozenset(str(vid) for _, vid, _, _ in selected)
+
     ego = vehicles[agent_id]
     ego_x = getattr(ego, "x", None)
     ego_y = getattr(ego, "y", None)
@@ -698,6 +747,8 @@ def compute_selected_cyclist_ids(
     r_sq = r_range * r_range
     cyc_vclass = str(getattr(obs_config, "cyclist_vclass", "bicycle"))
     max_cyclists = int(getattr(obs_config, "max_cyclists", 6))
+    if max_cyclists <= 0:
+        return frozenset()
     use_los = bool(getattr(obs_config, "cyclist_los_occlusion", False))
 
     prep = prepared_occluders
@@ -2624,9 +2675,26 @@ class Phase1SideChannelObserver:
         if snap is None or not self.conflicts:
             return
 
+        obs_builder = getattr(env, "obs_builder", None)
         obs_config = getattr(env, "obs_config", None)
+        if obs_config is None and obs_builder is not None:
+            obs_config = getattr(obs_builder, "config", None)
         obs_snapshot = getattr(env, "_last_snapshot", None)
         sel_source = obs_snapshot if obs_snapshot is not None else snap
+        use_obs_builder = (
+            obs_builder
+            if (
+                obs_builder is not None
+                and obs_snapshot is not None
+                and callable(getattr(obs_builder, "select_visible_cyclists", None))
+            )
+            else None
+        )
+        eff_obs_cfg = (
+            getattr(use_obs_builder, "config", None) or obs_config
+            if use_obs_builder is not None
+            else obs_config
+        )
 
         active_decision_avs = [
             aid
@@ -2637,23 +2705,24 @@ class Phase1SideChannelObserver:
             return
 
         prepared_occ = None
-        if obs_config is not None and bool(getattr(obs_config, "cyclist_los_occlusion", False)):
+        if eff_obs_cfg is not None and bool(getattr(eff_obs_cfg, "cyclist_los_occlusion", False)):
             from marl_decision.envs.visibility import prepare_occluders
 
             src_vehicles = getattr(sel_source, "vehicles", {})
             prepared_occ = prepare_occluders(
                 src_vehicles.values(),
-                cyclist_vclass=str(getattr(obs_config, "cyclist_vclass", self.cyclist_vclass)),
+                cyclist_vclass=str(getattr(eff_obs_cfg, "cyclist_vclass", self.cyclist_vclass)),
             )
 
         selected_by_av: dict[str, frozenset[str]] = {}
         for aid in active_decision_avs:
-            if obs_config is not None:
+            if eff_obs_cfg is not None or use_obs_builder is not None:
                 selected_by_av[aid] = compute_selected_cyclist_ids(
                     sel_source,
                     aid,
-                    obs_config,
+                    eff_obs_cfg,
                     prepared_occluders=prepared_occ,
+                    obs_builder=use_obs_builder,
                 )
             else:
                 selected_by_av[aid] = frozenset(snap.active_cyclist_ids)

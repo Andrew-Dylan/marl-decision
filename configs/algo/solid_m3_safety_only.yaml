@@ -1,0 +1,15 @@
+# Versioned SOLID Phase 4.1+ preset: EntityAttn-GRU + M3 safety-only internalization (coef=0.008).
+# Aligned strictly to the frozen 614,400-step / 2048-rollout / 20-ep validation (seed 10000) budget.
+# Used by: S0 (SOLID Full), A1-none (w/o M1), and A2-legacy (Legacy Safety System).
+inherits: ours_south_nolag.yaml
+
+shield_imitation_mode: "safety_only"
+shield_imitation_coef: 0.008
+
+total_timesteps: 614400
+rollout_steps: 2048
+eval_interval_updates: 30
+eval_episodes: 20
+eval_seed: 10000
+eval_min_steps: 40000
+save_interval_updates: 10

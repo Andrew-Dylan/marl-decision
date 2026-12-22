@@ -1,0 +1,8 @@
+# Versioned SOLID Phase 4.1+ preset: M1 (224-dim RoW + relevance) + M2 shadow diagnostic mode.
+# Executes unshielded nominal policy on the identical M2 bounded actuator while computing M2 safety diagnostics.
+# Used by: Table 3 Shadow evaluation (S0, A3-off, A3-legacy) and C2 online intervention analysis.
+inherits: south_9a_m1_m2_enforce.yaml
+
+action:
+  m2:
+    mode: shadow

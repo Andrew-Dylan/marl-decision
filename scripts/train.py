@@ -29,7 +29,12 @@ from marl_decision.protocol import (
     AV_PASS_GATE_PCT,
     AV_TIMEOUT_GATE_PCT,
     CYC_DRAC_GATE_MPS2,
-    CYC_TTC3_GATE_PCT,
+    CYC_TTC_RISK_GATE_PCT,
+    FORMAL_NUM_ENVS,
+    FORMAL_ROLLOUT_STEPS,
+    FORMAL_TOTAL_TIMESTEPS,
+    FORMAL_VALIDATION_EPISODES,
+    FORMAL_VALIDATION_SEED,
     IN_JUNC_STOP_GATE_S,
     GateStatus,
     Stage3GateReport,
@@ -237,6 +242,39 @@ def train(argv: Sequence[str] | None = None) -> Path:
     eval_workers = (
         max(1, int(args.eval_workers)) if args.eval_workers is not None else num_envs
     )
+    steps_per_env = max(1, (int(algo_cfg.rollout_steps) + num_envs - 1) // num_envs)
+    effective_rollout_steps = steps_per_env * num_envs
+    if args.split == "confirm":
+        if int(algo_cfg.rollout_steps) % num_envs != 0:
+            raise ValueError(
+                f"Protocol violation (--split confirm): rollout_steps={algo_cfg.rollout_steps} "
+                f"must be evenly divisible by --num-envs={num_envs} to keep effective rollout budget exact."
+            )
+        if int(num_envs) != FORMAL_NUM_ENVS:
+            raise ValueError(
+                f"Protocol violation (--split confirm): formal confirmation requires "
+                f"--num-envs {FORMAL_NUM_ENVS} (got {num_envs}) so rollout batch structure matches across arms."
+            )
+        if int(algo_cfg.total_timesteps) != FORMAL_TOTAL_TIMESTEPS:
+            raise ValueError(
+                f"Protocol violation (--split confirm): formal confirmation requires "
+                f"total_timesteps={FORMAL_TOTAL_TIMESTEPS} (got {algo_cfg.total_timesteps})."
+            )
+        if int(algo_cfg.rollout_steps) != FORMAL_ROLLOUT_STEPS:
+            raise ValueError(
+                f"Protocol violation (--split confirm): formal confirmation requires "
+                f"rollout_steps={FORMAL_ROLLOUT_STEPS} (got {algo_cfg.rollout_steps})."
+            )
+        if int(algo_cfg.eval_episodes) != FORMAL_VALIDATION_EPISODES:
+            raise ValueError(
+                f"Protocol violation (--split confirm): formal confirmation requires "
+                f"eval_episodes={FORMAL_VALIDATION_EPISODES} (got {algo_cfg.eval_episodes})."
+            )
+        if algo_cfg.eval_seed is None or int(algo_cfg.eval_seed) != FORMAL_VALIDATION_SEED:
+            raise ValueError(
+                f"Protocol violation (--split confirm): formal confirmation requires "
+                f"fixed eval_seed={FORMAL_VALIDATION_SEED} (got {algo_cfg.eval_seed})."
+            )
     scenario_name = str(env_cfg.get("scenario", {}).get("name", "utbm"))
     default_run_dir = Path("outputs/runs") / f"{algo_cfg.algo}_{scenario_name}_s{args.seed}"
     run_dir = Path(args.run_dir) if args.run_dir is not None else default_run_dir
@@ -356,6 +394,8 @@ def train(argv: Sequence[str] | None = None) -> Path:
         "seed": int(args.seed),
         "backend": str(args.backend),
         "num_envs": num_envs,
+        "steps_per_env": steps_per_env,
+        "effective_rollout_steps": effective_rollout_steps,
         "eval_workers": eval_workers,
         "resume": args.resume,
         "init_weights": args.init_weights,
@@ -762,6 +802,7 @@ def train(argv: Sequence[str] | None = None) -> Path:
                     else "INVALID"
                 )
                 score_str = f"{eval_score:.2f}" if math.isfinite(eval_score) else "INVALID"
+                ttc_thr_label = float(env_cfg.get("reward", {}).get("ttc_threshold", 3.0))
                 eval_msg = (
                     f"[eval @ {trainer.total_env_steps}/{algo_cfg.total_timesteps} | {algo_cfg.eval_episodes}ep s={eval_seed}] "
                     f"AVPass={_fmt_eval_stat(eval_summary, 'av_passing_rate_pct', fmt='.1f', suffix='%')} "
@@ -770,7 +811,7 @@ def train(argv: Sequence[str] | None = None) -> Path:
                     f"CycC={_fmt_eval_stat(eval_summary, 'cyclist_collision_rate_pct', fmt='.1f', suffix='%')} "
                     f"CycDRAC(m/p95)={_fmt_eval_stat(eval_summary, 'av_cyclist_max_drac_mps2', 'mean', fmt='.2f')}/"
                     f"{_fmt_eval_stat(eval_summary, 'av_cyclist_max_drac_mps2', 'p95', fmt='.2f')} "
-                    f"CycTTC3={_fmt_eval_stat(eval_summary, 'av_cyclist_ttc_risk_rate_pct', fmt='.2f', suffix='%')} "
+                    f"CycTTC<{ttc_thr_label:g}s={_fmt_eval_stat(eval_summary, 'av_cyclist_ttc_risk_rate_pct', fmt='.2f', suffix='%')} "
                     f"InJ={_fmt_eval_stat(eval_summary, 'av_in_junction_stop_time_s', fmt='.2f', suffix='s')} "
                     f"DRAC(med/cap)={_fmt_eval_stat(eval_summary, 'max_drac_mps2', 'p50', fmt='.2f')}/"
                     f"{_fmt_eval_stat(eval_summary, 'max_drac_mps2', 'cap_share_pct', fmt='.0f', suffix='%')} "

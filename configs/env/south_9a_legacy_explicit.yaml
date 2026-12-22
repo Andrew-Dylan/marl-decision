@@ -1,0 +1,11 @@
+# Versioned SOLID Phase 4.1+ preset: Legacy 110-dim nearest obs + legacy actuator/shield.
+# Explicitly records occ_stationary_ttc_speed_mps=2.5 (2034 regression fix) for provenance.
+# Used by: B0 (IDM), B2 (MAPPO), B3 (Legacy-Shield EGRU).
+inherits: south_9a.yaml
+
+observation:
+  row_features: false
+  cyclist_slot_order: nearest
+
+action:
+  occ_stationary_ttc_speed_mps: 2.5

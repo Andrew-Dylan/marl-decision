@@ -188,9 +188,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--split",
         type=str,
-        choices=("screening", "confirm"),
+        choices=("screening", "regression", "confirm"),
         default=None,
-        help="Optional anti-leakage protocol split guard ('screening' blocks Confirmation seed=0 & OOD; 'confirm' requires 100 ep).",
+        help=(
+            "Optional anti-leakage protocol split guard ('screening' guards 1000..1099; "
+            "'regression' guards 2000..2099 dev-regression; 'confirm' enforces untouched 3000..3099, 100 ep)."
+        ),
+    )
+    parser.add_argument(
+        "--phase1-events",
+        action="store_true",
+        help=(
+            "Attach read-only Phase 1 side-channel observer in the same closed-loop run to export "
+            "event-level PET (main/drain/cross_phase), decoupled TTC (<2s/<3s), substep P99/near-junction "
+            "jerk, post-clearance launch delay, g/G exposure/missed-selection, and completeness invariants."
+        ),
     )
     parser.add_argument(
         "--num-workers",
@@ -371,6 +383,281 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
 
     has_split_rates = _check_schema_group(split_rate_keys, "safety/recovery split rate")
     has_split_counts = _check_schema_group(split_count_keys, "safety/recovery split count")
+
+    # M3 safety internalization core (5 fields) and target divergence (4 fields) schema checks.
+    # Presence is checked by key membership because unavailable / empty-safe-set rates are legitimately None.
+    m3_core_keys = (
+        "safety_diag_available",
+        "raw_unsafe_prob_mass",
+        "autonomous_safe_selection_rate",
+        "safety_nonempty_decision_count",
+        "safety_empty_decision_count",
+    )
+    m3_div_keys = (
+        "m3_target_divergence_count",
+        "m3_target_divergence_rate",
+        "recovery_excluded_prob_mass",
+        "recovery_excluded_prob_mass_on_divergent",
+    )
+
+    def _check_key_presence_group(keys: tuple[str, ...], group_name: str) -> bool:
+        full_count = 0
+        none_count = 0
+        partial_eps: list[str] = []
+        for idx, rec in enumerate(episode_records):
+            present = [k for k in keys if k in rec]
+            if len(present) == len(keys):
+                full_count += 1
+            elif len(present) == 0:
+                none_count += 1
+            else:
+                missing = [k for k in keys if k not in rec]
+                partial_eps.append(f"{_ep_tag(idx, rec)} missing={missing}")
+        if partial_eps:
+            raise ValueError(
+                f"Incomplete {group_name} schema in episode_records: " + "; ".join(partial_eps)
+            )
+        if full_count == len(episode_records):
+            return True
+        if none_count == len(episode_records):
+            return False
+        raise ValueError(
+            f"Mixed {group_name} schema in episode_records: "
+            f"{full_count}/{len(episode_records)} episodes have keys and "
+            f"{none_count}/{len(episode_records)} do not."
+        )
+
+    def _is_nonneg_int_val(val: Any) -> bool:
+        return isinstance(val, int) and (not isinstance(val, bool)) and val >= 0
+
+    def _is_unit_prob(val: Any) -> bool:
+        if val is None or isinstance(val, bool):
+            return False
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(f) and (-1e-6 <= f <= 1.0 + 1e-6)
+
+    has_m3_core = _check_key_presence_group(m3_core_keys, "M3 safety internalization")
+    has_m3_div = _check_key_presence_group(m3_div_keys, "M3 target divergence")
+    if has_m3_div and not has_m3_core:
+        raise ValueError(
+            "M3 target divergence keys present without M3 safety internalization core keys."
+        )
+
+    m3_diag_available_agg: bool | None
+    m3_nonempty_total: int | None
+    m3_empty_total: int | None
+    m3_pooled_raw_unsafe: float | None
+    m3_pooled_auto_safe: float | None
+    m3_ep_raw_unsafe: list[float] = []
+    m3_ep_auto_safe: list[float] = []
+
+    if has_m3_core:
+        ne_sum = 0
+        em_sum = 0
+        du_weighted_sum = 0.0
+        as_weighted_sum = 0.0
+        any_diag_avail = False
+        for idx, rec in enumerate(episode_records):
+            avail = rec["safety_diag_available"]
+            if not isinstance(avail, bool):
+                raise ValueError(
+                    f"Invalid safety_diag_available={avail!r} in episode {_ep_tag(idx, rec)}."
+                )
+            ne_cnt = rec["safety_nonempty_decision_count"]
+            em_cnt = rec["safety_empty_decision_count"]
+            if not _is_nonneg_int_val(ne_cnt) or not _is_nonneg_int_val(em_cnt):
+                raise ValueError(
+                    f"Invalid M3 decision counts in episode {_ep_tag(idx, rec)}: "
+                    f"nonempty={ne_cnt!r}, empty={em_cnt!r}."
+                )
+            du_val = rec["raw_unsafe_prob_mass"]
+            as_val = rec["autonomous_safe_selection_rate"]
+            if not avail:
+                if ne_cnt != 0 or em_cnt != 0 or du_val is not None or as_val is not None:
+                    raise ValueError(
+                        f"Inconsistent unavailable M3 diagnostics in episode {_ep_tag(idx, rec)}: "
+                        f"avail=False with nonempty={ne_cnt}, empty={em_cnt}, "
+                        f"raw_unsafe={du_val!r}, auto_safe={as_val!r}."
+                    )
+            else:
+                any_diag_avail = True
+                if ne_cnt == 0:
+                    if du_val is not None or as_val is not None:
+                        raise ValueError(
+                            f"Non-None M3 rate with zero nonempty decisions in episode {_ep_tag(idx, rec)}: "
+                            f"raw_unsafe={du_val!r}, auto_safe={as_val!r}."
+                        )
+                else:
+                    if not _is_unit_prob(du_val) or not _is_unit_prob(as_val):
+                        raise ValueError(
+                            f"Invalid M3 rates for positive nonempty={ne_cnt} in episode {_ep_tag(idx, rec)}: "
+                            f"raw_unsafe={du_val!r}, auto_safe={as_val!r}."
+                        )
+                    du_f = float(du_val)
+                    as_f = float(as_val)
+                    m3_ep_raw_unsafe.append(du_f)
+                    m3_ep_auto_safe.append(as_f)
+                    du_weighted_sum += du_f * float(ne_cnt)
+                    as_weighted_sum += as_f * float(ne_cnt)
+            ne_sum += int(ne_cnt)
+            em_sum += int(em_cnt)
+        m3_diag_available_agg = bool(any_diag_avail)
+        m3_nonempty_total = int(ne_sum)
+        m3_empty_total = int(em_sum)
+        if ne_sum > 0:
+            m3_pooled_raw_unsafe = float(du_weighted_sum / float(ne_sum))
+            m3_pooled_auto_safe = float(as_weighted_sum / float(ne_sum))
+        else:
+            m3_pooled_raw_unsafe = None
+            m3_pooled_auto_safe = None
+    else:
+        m3_diag_available_agg = None
+        m3_nonempty_total = None
+        m3_empty_total = None
+        m3_pooled_raw_unsafe = None
+        m3_pooled_auto_safe = None
+
+    m3_div_total: int | None
+    m3_pooled_div_rate: float | None
+    m3_pooled_rec_excl_mass: float | None
+    m3_pooled_rec_excl_mass_on_div: float | None
+    m3_ep_div_rate: list[float] = []
+    m3_ep_rec_excl_mass: list[float] = []
+    m3_ep_rec_excl_mass_on_div: list[float] = []
+
+    if has_m3_div:
+        assert m3_nonempty_total is not None
+        div_sum = 0
+        mr_weighted_sum = 0.0
+        mr_div_weighted_sum = 0.0
+        for idx, rec in enumerate(episode_records):
+            ne_cnt = int(rec["safety_nonempty_decision_count"])
+            div_cnt = rec["m3_target_divergence_count"]
+            if not _is_nonneg_int_val(div_cnt) or int(div_cnt) > ne_cnt:
+                raise ValueError(
+                    f"Invalid m3_target_divergence_count={div_cnt!r} vs nonempty={ne_cnt} "
+                    f"in episode {_ep_tag(idx, rec)}."
+                )
+            div_i = int(div_cnt)
+            div_rate = rec["m3_target_divergence_rate"]
+            mr_val = rec["recovery_excluded_prob_mass"]
+            mr_div_val = rec["recovery_excluded_prob_mass_on_divergent"]
+            if ne_cnt == 0:
+                if div_rate is not None or mr_val is not None or mr_div_val is not None:
+                    raise ValueError(
+                        f"Non-None M3 divergence metric with zero nonempty decisions in episode {_ep_tag(idx, rec)}."
+                    )
+            else:
+                if not _is_unit_prob(div_rate) or not _is_unit_prob(mr_val):
+                    raise ValueError(
+                        f"Invalid M3 divergence rates in episode {_ep_tag(idx, rec)}: "
+                        f"div_rate={div_rate!r}, mr={mr_val!r}."
+                    )
+                expected_div_rate = float(div_i) / float(ne_cnt)
+                if abs(float(div_rate) - expected_div_rate) > 1e-6:
+                    raise ValueError(
+                        f"Inconsistent m3_target_divergence_rate={float(div_rate):.8f} != "
+                        f"{div_i}/{ne_cnt} in episode {_ep_tag(idx, rec)}."
+                    )
+                m3_ep_div_rate.append(float(div_rate))
+                m3_ep_rec_excl_mass.append(float(mr_val))
+                mr_weighted_sum += float(mr_val) * float(ne_cnt)
+                if div_i == 0:
+                    if mr_div_val is not None:
+                        raise ValueError(
+                            f"Non-None recovery_excluded_prob_mass_on_divergent with div_cnt=0 "
+                            f"in episode {_ep_tag(idx, rec)}."
+                        )
+                    if float(mr_val) > 1e-6:
+                        raise ValueError(
+                            f"Positive recovery_excluded_prob_mass={float(mr_val):.6f} with div_cnt=0 "
+                            f"in episode {_ep_tag(idx, rec)}."
+                        )
+                else:
+                    if not _is_unit_prob(mr_div_val):
+                        raise ValueError(
+                            f"Invalid recovery_excluded_prob_mass_on_divergent={mr_div_val!r} "
+                            f"with div_cnt={div_i} in episode {_ep_tag(idx, rec)}."
+                        )
+                    if abs(float(mr_val) * float(ne_cnt) - float(mr_div_val) * float(div_i)) > 1e-4:
+                        raise ValueError(
+                            f"Inconsistent recovery_excluded_prob_mass={float(mr_val):.6f} * {ne_cnt} "
+                            f"!= on_divergent={float(mr_div_val):.6f} * {div_i} "
+                            f"in episode {_ep_tag(idx, rec)}."
+                        )
+                    m3_ep_rec_excl_mass_on_div.append(float(mr_div_val))
+                    mr_div_weighted_sum += float(mr_div_val) * float(div_i)
+            div_sum += div_i
+        m3_div_total = int(div_sum)
+        if m3_nonempty_total > 0:
+            m3_pooled_div_rate = float(div_sum) / float(m3_nonempty_total)
+            m3_pooled_rec_excl_mass = float(mr_weighted_sum / float(m3_nonempty_total))
+        else:
+            m3_pooled_div_rate = None
+            m3_pooled_rec_excl_mass = None
+        if div_sum > 0:
+            m3_pooled_rec_excl_mass_on_div = float(mr_div_weighted_sum / float(div_sum))
+        else:
+            m3_pooled_rec_excl_mass_on_div = None
+    else:
+        m3_div_total = None
+        m3_pooled_div_rate = None
+        m3_pooled_rec_excl_mass = None
+        m3_pooled_rec_excl_mass_on_div = None
+
+    # Main vs drain explicit phase-boundary fields (backward-compatible with legacy JSONs).
+    phase_boundary_keys = (
+        "drain_enabled",
+        "main_total_substeps",
+        "drain_substeps",
+        "main_total_collisions",
+        "main_cyclist_collisions",
+        "drain_only_collisions",
+        "main_gridlock",
+        "drain_gridlock",
+        "main_cyclist_passing_rate",
+    )
+    has_phase_boundary = _check_key_presence_group(phase_boundary_keys, "main/drain phase boundary")
+    if has_phase_boundary:
+        main_gridlock_rate = [100.0 if r["main_gridlock"] else 0.0 for r in episode_records]
+        drain_gridlock_rate = [100.0 if r["drain_gridlock"] else 0.0 for r in episode_records]
+        main_cyc_pass_rate = [100.0 * float(r["main_cyclist_passing_rate"]) for r in episode_records]
+        main_total_substeps_total: int | None = int(
+            sum(int(r["main_total_substeps"]) for r in episode_records)
+        )
+        drain_substeps_total: int | None = int(
+            sum(int(r["drain_substeps"]) for r in episode_records)
+        )
+        main_total_collisions_total: int | None = int(
+            sum(int(r["main_total_collisions"]) for r in episode_records)
+        )
+        main_cyclist_collisions_total: int | None = int(
+            sum(int(r["main_cyclist_collisions"]) for r in episode_records)
+        )
+        drain_only_collisions_total: int | None = int(
+            sum(int(r["drain_only_collisions"]) for r in episode_records)
+        )
+    else:
+        main_gridlock_rate = []
+        drain_gridlock_rate = []
+        main_cyc_pass_rate = []
+        main_total_substeps_total = None
+        drain_substeps_total = None
+        main_total_collisions_total = None
+        main_cyclist_collisions_total = None
+        drain_only_collisions_total = None
+
+    legacy_ttc_thresholds = {
+        round(float(r["legacy_ttc_threshold_s"]), 6)
+        for r in episode_records
+        if "legacy_ttc_threshold_s" in r and r["legacy_ttc_threshold_s"] is not None
+    }
+    legacy_ttc_threshold_agg: float | None = (
+        next(iter(legacy_ttc_thresholds)) if len(legacy_ttc_thresholds) == 1 else None
+    )
 
     if has_split_rates:
         safety_interv_rate = [
@@ -608,6 +895,29 @@ def aggregate_metrics(episode_records: Sequence[dict[str, Any]]) -> dict[str, An
         "pooled_deterministic_action_changed_rate_pct": pooled_det_changed_pct,
         "pooled_admissible_action_changed_rate_pct": pooled_adm_changed_pct,
         "pooled_admissible_among_changed_pct": pooled_adm_among_changed_pct,
+        "safety_diag_available": m3_diag_available_agg,
+        "safety_nonempty_decision_count": m3_nonempty_total,
+        "safety_empty_decision_count": m3_empty_total,
+        "raw_unsafe_prob_mass": _stats(m3_ep_raw_unsafe),
+        "autonomous_safe_selection_rate": _stats(m3_ep_auto_safe),
+        "pooled_raw_unsafe_prob_mass": m3_pooled_raw_unsafe,
+        "pooled_autonomous_safe_selection_rate": m3_pooled_auto_safe,
+        "m3_target_divergence_count": m3_div_total,
+        "m3_target_divergence_rate": _stats(m3_ep_div_rate),
+        "pooled_m3_target_divergence_rate": m3_pooled_div_rate,
+        "recovery_excluded_prob_mass": _stats(m3_ep_rec_excl_mass),
+        "pooled_recovery_excluded_prob_mass": m3_pooled_rec_excl_mass,
+        "recovery_excluded_prob_mass_on_divergent": _stats(m3_ep_rec_excl_mass_on_div),
+        "pooled_recovery_excluded_prob_mass_on_divergent": m3_pooled_rec_excl_mass_on_div,
+        "legacy_ttc_threshold_s": legacy_ttc_threshold_agg,
+        "main_total_substeps_total": main_total_substeps_total,
+        "drain_substeps_total": drain_substeps_total,
+        "main_total_collisions_total": main_total_collisions_total,
+        "main_cyclist_collisions_total": main_cyclist_collisions_total,
+        "drain_only_collisions_total": drain_only_collisions_total,
+        "main_gridlock_rate_pct": _stats(main_gridlock_rate),
+        "drain_gridlock_rate_pct": _stats(drain_gridlock_rate),
+        "main_cyclist_passing_rate_pct": _stats(main_cyc_pass_rate),
         "av_passing_rate_pct": _stats(av_passing_rate),
         "av_passing_rate_non_timeout_pct": _stats(non_timeout_av_pass),
         "cyclist_passing_rate_pct": _stats(cyclist_passing_rate),
@@ -812,6 +1122,209 @@ def _build_policy_for_env(
     return policy
 
 
+def _attach_shield_m3_and_phase_fields(
+    record: dict[str, Any],
+    sh_stats: Mapping[str, Any],
+    *,
+    has_shield_stats: bool,
+    ep_metrics_main: Mapping[str, Any],
+    ep_metrics_final: Mapping[str, Any],
+    drain_cyclists: bool,
+    legacy_ttc_threshold_s: float,
+) -> None:
+    """Populate shield split counts, M3 internalization/divergence diagnostics, and main/drain fields."""
+    record["shield_intervention_rate"] = float(sh_stats.get("shield_intervention_rate", 0.0))
+    record["safety_intervention_rate"] = float(sh_stats.get("safety_intervention_rate", 0.0))
+    record["recovery_override_rate"] = float(sh_stats.get("recovery_override_rate", 0.0))
+    record["nominal_action_blocked_rate"] = float(
+        sh_stats.get("nominal_action_blocked_rate", record["shield_intervention_rate"])
+    )
+    record["deterministic_action_changed_rate"] = float(
+        sh_stats.get("deterministic_action_changed_rate", 0.0)
+    )
+    record["safety_action_changed_rate"] = float(sh_stats.get("safety_action_changed_rate", 0.0))
+    record["recovery_action_changed_rate"] = float(sh_stats.get("recovery_action_changed_rate", 0.0))
+    record["admissible_action_changed_rate"] = float(
+        sh_stats.get("admissible_action_changed_rate", 0.0)
+    )
+    record["active_decision_count"] = int(sh_stats.get("active_decision_count", 0))
+    record["nominal_blocked_count"] = int(sh_stats.get("nominal_blocked_count", 0))
+    record["safety_blocked_count"] = int(sh_stats.get("safety_blocked_count", 0))
+    record["recovery_blocked_count"] = int(sh_stats.get("recovery_blocked_count", 0))
+    record["decision_changed_count"] = int(sh_stats.get("decision_changed_count", 0))
+    record["safety_changed_count"] = int(sh_stats.get("safety_changed_count", 0))
+    record["recovery_changed_count"] = int(sh_stats.get("recovery_changed_count", 0))
+    record["admissible_changed_count"] = int(sh_stats.get("admissible_changed_count", 0))
+    record["visible_shield_rate"] = float(sh_stats.get("visible_shield_rate", 0.0))
+    record["belief_shield_rate"] = float(sh_stats.get("belief_shield_rate", 0.0))
+
+    if has_shield_stats:
+        record["safety_diag_available"] = bool(sh_stats.get("safety_diag_available", False))
+        record["raw_unsafe_prob_mass"] = (
+            None
+            if sh_stats.get("raw_unsafe_prob_mass") is None
+            else float(sh_stats["raw_unsafe_prob_mass"])
+        )
+        record["autonomous_safe_selection_rate"] = (
+            None
+            if sh_stats.get("autonomous_safe_selection_rate") is None
+            else float(sh_stats["autonomous_safe_selection_rate"])
+        )
+        record["safety_nonempty_decision_count"] = int(
+            sh_stats.get("safety_nonempty_decision_count", 0)
+        )
+        record["safety_empty_decision_count"] = int(sh_stats.get("safety_empty_decision_count", 0))
+        record["m3_target_divergence_count"] = int(sh_stats.get("m3_target_divergence_count", 0))
+        record["m3_target_divergence_rate"] = (
+            None
+            if sh_stats.get("m3_target_divergence_rate") is None
+            else float(sh_stats["m3_target_divergence_rate"])
+        )
+        record["recovery_excluded_prob_mass"] = (
+            None
+            if sh_stats.get("recovery_excluded_prob_mass") is None
+            else float(sh_stats["recovery_excluded_prob_mass"])
+        )
+        record["recovery_excluded_prob_mass_on_divergent"] = (
+            None
+            if sh_stats.get("recovery_excluded_prob_mass_on_divergent") is None
+            else float(sh_stats["recovery_excluded_prob_mass_on_divergent"])
+        )
+    else:
+        record["safety_diag_available"] = False
+        record["raw_unsafe_prob_mass"] = None
+        record["autonomous_safe_selection_rate"] = None
+        record["safety_nonempty_decision_count"] = 0
+        record["safety_empty_decision_count"] = 0
+        record["m3_target_divergence_count"] = 0
+        record["m3_target_divergence_rate"] = None
+        record["recovery_excluded_prob_mass"] = None
+        record["recovery_excluded_prob_mass_on_divergent"] = None
+
+    main_sub = int(ep_metrics_main.get("total_substeps", 0))
+    final_sub = int(ep_metrics_final.get("total_substeps", 0))
+    main_col = int(ep_metrics_main.get("total_collisions", 0))
+    final_col = int(ep_metrics_final.get("total_collisions", 0))
+    main_gl = bool(ep_metrics_main.get("gridlock", False))
+    final_gl = bool(ep_metrics_final.get("gridlock", False))
+    record["drain_enabled"] = bool(drain_cyclists)
+    record["main_total_substeps"] = main_sub
+    record["drain_substeps"] = max(0, final_sub - main_sub)
+    record["main_total_collisions"] = main_col
+    record["main_cyclist_collisions"] = int(ep_metrics_main.get("cyclist_collisions", 0))
+    record["drain_only_collisions"] = max(0, final_col - main_col)
+    record["main_gridlock"] = main_gl
+    record["drain_gridlock"] = bool(final_gl and not main_gl)
+    record["main_cyclist_passing_rate"] = float(ep_metrics_main.get("cyclist_passing_rate", 0.0))
+    record["legacy_ttc_threshold_s"] = float(legacy_ttc_threshold_s)
+
+
+def _create_phase1_observer(cfg: Mapping[str, Any]) -> Any:
+    """Instantiate a strictly read-only Phase 1 side-channel observer for ``cfg``."""
+    from marl_decision.envs.conflicts import extract_conflicts, parse_net_topology
+    from marl_decision.envs.route_generator import RouteGenerator
+    from scripts.analysis.phase1_sidechannel_audit import Phase1SideChannelObserver
+
+    net_raw = cfg.get("sim", {}).get("net_file")
+    if not net_raw:
+        raise ValueError("Phase 1 side-channel requires sim.net_file in env_config.")
+    net_path = Path(str(net_raw))
+    if not net_path.is_absolute():
+        net_path = (REPO_ROOT / net_path).resolve()
+    if not net_path.is_file():
+        raise FileNotFoundError(f"SUMO network file not found for Phase 1 observer: {net_path}")
+    topology = parse_net_topology(net_path)
+    route_gen = RouteGenerator.from_env_config(dict(cfg), repo_root=REPO_ROOT)
+    extraction = extract_conflicts(
+        topology,
+        [r.edges for r in route_gen.passenger_routes],
+        [r.edges for r in route_gen.bicycle_routes],
+        tls_phase_buckets=("g/G",),
+    )
+    cyc_vclass = str(cfg.get("observation", {}).get("cyclist_vclass", "bicycle"))
+    return Phase1SideChannelObserver(
+        topology=topology,
+        extraction=extraction,
+        cyclist_vclass=cyc_vclass,
+    )
+
+
+def _build_phase1_episode_dict(
+    ev_report: Any,
+    exp_obs: Sequence[Any],
+    ep_integrity: Any,
+    observer: Any,
+) -> dict[str, Any]:
+    """Build compact JSON-safe per-episode Phase 1 event-metric payload."""
+    from marl_decision.envs.conflicts import summarize_exposure_and_missed_selection
+    from scripts.analysis.phase1_sidechannel_audit import _json_sanitize
+
+    return _json_sanitize(
+        {
+            "events": ev_report.to_dict(include_event_windows=False),
+            "exposure": summarize_exposure_and_missed_selection(
+                exp_obs,
+                distance_window_m=observer.exposure_distance_m,
+                tls_buckets=observer.exposure_tls_buckets,
+            ).to_dict(),
+            "integrity": ep_integrity.to_dict(),
+            "non_directed_spatial_pet": observer.last_non_directed_spatial_pet,
+            "tls_stop_line_crossings": observer.last_tls_stop_line_crossings,
+            "actuator_compliance": observer.last_actuator_compliance,
+        }
+    )
+
+
+def _aggregate_phase1_bundles(bundles: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate ordered per-episode Phase 1 side-channel bundles into a single JSON-safe summary."""
+    from marl_decision.envs.conflicts import summarize_exposure_and_missed_selection
+    from marl_decision.envs.events import aggregate_episode_reports
+    from scripts.analysis.phase1_sidechannel_audit import (
+        AUDIT_SCHEMA_VERSION,
+        SnapshotIntegrityTracker,
+        _aggregate_actuator_compliance_summaries,
+        _aggregate_non_directed_spatial_pet,
+        _aggregate_tls_crossing_summaries,
+        _json_sanitize,
+    )
+
+    if not bundles:
+        return {}
+    meta = bundles[0]["meta"]
+    episode_reports = [b["ev_report"] for b in bundles]
+    all_exposure_obs: list[Any] = []
+    total_integrity = SnapshotIntegrityTracker()
+    for b in bundles:
+        all_exposure_obs.extend(b["exp_obs"])
+        total_integrity.merge_from(b["integrity"])
+    return _json_sanitize(
+        {
+            "schema_version": AUDIT_SCHEMA_VERSION,
+            "events": aggregate_episode_reports(episode_reports, include_event_windows=False),
+            "exposure": summarize_exposure_and_missed_selection(
+                all_exposure_obs,
+                distance_window_m=float(meta["exposure_distance_m"]),
+                tls_buckets=meta["exposure_tls_buckets"],
+            ).to_dict(),
+            "integrity": total_integrity.to_dict(),
+            "non_directed_spatial_pet": _aggregate_non_directed_spatial_pet(
+                [b["non_directed_spatial_pet"] for b in bundles],
+                risk_threshold_s=float(meta["pet_risk_threshold_s"]),
+            ),
+            "tls_stop_line_crossings": _aggregate_tls_crossing_summaries(
+                [b["tls_stop_line_crossings"] for b in bundles]
+            ),
+            "actuator_compliance": _aggregate_actuator_compliance_summaries(
+                [b["actuator_compliance"] for b in bundles],
+                kinematic_tol_mps=float(meta["kinematic_tol_mps"]),
+                tracking_tol_mps=float(meta["tracking_tol_mps"]),
+                default_max_decel_mps2=float(meta["default_max_decel_mps2"]),
+                default_max_accel_mps2=float(meta["default_max_accel_mps2"]),
+            ),
+        }
+    )
+
+
 def _eval_worker_run_chunk(
     worker_id: int,
     result_queue: Any,
@@ -825,11 +1338,13 @@ def _eval_worker_run_chunk(
     shield_motor_vehicle_gating: bool | None,
     use_shield_override: bool | None,
     allow_slot_order_change: bool = False,
+    phase1_events: bool = False,
 ) -> None:
     """Isolated spawn worker evaluating a slice of episode seeds with its own libsumo instance."""
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     env: AVCyclistParallelEnv | None = None
+    observer: Any = None
     try:
         if policy_name == "checkpoint":
             import torch
@@ -842,6 +1357,9 @@ def _eval_worker_run_chunk(
             backend=cfg.get("sim", {}).get("backend"),
             control_mode=control_mode,
         )
+        if phase1_events:
+            observer = _create_phase1_observer(cfg)
+            observer.attach(env)
         policy = _build_policy_for_env(
             env,
             policy_name=policy_name,
@@ -853,52 +1371,89 @@ def _eval_worker_run_chunk(
             allow_slot_order_change=allow_slot_order_change,
         )
         num_avs = len(env.possible_agents)
+        legacy_ttc_thr = float(getattr(env.reward_config, "ttc_threshold", 3.0))
+        run_id_str = f"eval_{policy_name}_s{int(base_seed)}"
 
         for ep_idx in episode_indices:
             ep_seed = int(base_seed + ep_idx)
+            ep_id_str = f"ep_{ep_idx + 1}_seed_{ep_seed}"
+            if observer is not None:
+                observer.begin_episode(
+                    run_id=run_id_str,
+                    env_id="eval_env",
+                    episode_id=ep_id_str,
+                    possible_agents=env.possible_agents,
+                    control_mode=getattr(env, "control_mode", "rl"),
+                    sim_step_length=float(getattr(env, "sim_step_length", 0.1)),
+                    enforce_red_light_stop=bool(getattr(env, "enforce_red_light_stop", True)),
+                    smooth_red_light=bool(getattr(env, "smooth_red_light", False)),
+                    yield_decel=float(getattr(env, "yield_decel", -3.5)),
+                )
             policy.reset(seed=ep_seed)
             obs, infos = env.reset(seed=ep_seed)
+            if observer is not None:
+                observer.sync_expected_cyclists(env)
 
             ep_returns: dict[str, float] = {a: 0.0 for a in env.possible_agents}
             rl_steps = 0
             infer_total_s = 0.0
-            ep_metrics: dict[str, Any] | None = None
+            ep_metrics_main: dict[str, Any] | None = None
 
             while env.agents:
+                d_step = rl_steps
+                if observer is not None:
+                    observer.record_decision_exposure(
+                        decision_step=d_step,
+                        env=env,
+                        infos=infos,
+                    )
                 t0 = time.perf_counter()
                 actions = policy.select_actions(obs, infos)
                 infer_total_s += time.perf_counter() - t0
+                if observer is not None:
+                    observer.begin_decision_step(d_step, list(env.agents))
                 obs, rewards, terminations, truncations, infos = env.step(actions)
+                if observer is not None:
+                    observer.end_decision_step()
                 rl_steps += 1
                 for aid, r in rewards.items():
                     ep_returns[aid] = ep_returns.get(aid, 0.0) + float(r)
                 for agent_info in infos.values():
                     if "episode_metrics" in agent_info:
-                        ep_metrics = dict(agent_info["episode_metrics"])
+                        ep_metrics_main = dict(agent_info["episode_metrics"])
                         break
                 if all(terminations.get(a, False) or truncations.get(a, False) for a in rewards):
                     break
 
+            if ep_metrics_main is None:
+                ep_metrics_main = env.get_episode_metrics().to_dict()
+
+            av_timeout_flag = bool(ep_metrics_main.get("av_timeout", False))
+            main_gridlock_flag = bool(ep_metrics_main.get("gridlock", False))
+            speed_cmd_failures = int(getattr(env, "_speed_cmd_failures", 0))
+
             if drain_cyclists:
+                if observer is not None:
+                    observer.enter_drain_phase()
                 ep_metrics = env.drain_remaining_cyclists().to_dict()
-            elif ep_metrics is None:
-                ep_metrics = env.get_episode_metrics().to_dict()
+            else:
+                ep_metrics = dict(ep_metrics_main)
 
             mean_av_ret = float(np.mean(list(ep_returns.values()))) if ep_returns else 0.0
             av_spawned_count = int(ep_metrics.get("av_spawned", 0))
             av_spawn_rate = float(av_spawned_count) / float(num_avs) if num_avs > 0 else 0.0
             mean_infer_ms = (1000.0 * infer_total_s / float(rl_steps)) if rl_steps > 0 else 0.0
-            sh_stats = (
-                policy.get_episode_shield_stats()
-                if hasattr(policy, "get_episode_shield_stats")
-                else {}
-            )
+            has_sh_stats = hasattr(policy, "get_episode_shield_stats")
+            sh_stats = policy.get_episode_shield_stats() if has_sh_stats else {}
             record: dict[str, Any] = dict(ep_metrics)
             if getattr(env, "m2", None) and hasattr(policy, "shield"):
-                record["m2"] = dict(config=asdict(env.m2), actuator=dict(env.m2_stats),
-                                    occ_stationary_ttc_speed_mps=env.occ_stationary_ttc_speed_mps,
-                                    projection=dict(policy.shield.m2.counts),
-                                    raw_preview_status=dict(policy.shield.m2.statuses))
+                record["m2"] = dict(
+                    config=asdict(env.m2),
+                    actuator=dict(env.m2_stats),
+                    occ_stationary_ttc_speed_mps=env.occ_stationary_ttc_speed_mps,
+                    projection=dict(policy.shield.m2.counts),
+                    raw_preview_status=dict(policy.shield.m2.statuses),
+                )
             record["episode"] = ep_idx + 1
             record["seed"] = ep_seed
             record["rl_steps"] = rl_steps
@@ -906,46 +1461,59 @@ def _eval_worker_run_chunk(
             record["av_spawn_rate"] = av_spawn_rate
             record["mean_av_return"] = mean_av_ret
             record["mean_inference_ms"] = mean_infer_ms
-            record["shield_intervention_rate"] = float(
-                sh_stats.get("shield_intervention_rate", 0.0)
+            _attach_shield_m3_and_phase_fields(
+                record,
+                sh_stats,
+                has_shield_stats=has_sh_stats,
+                ep_metrics_main=ep_metrics_main,
+                ep_metrics_final=ep_metrics,
+                drain_cyclists=drain_cyclists,
+                legacy_ttc_threshold_s=legacy_ttc_thr,
             )
-            record["safety_intervention_rate"] = float(
-                sh_stats.get("safety_intervention_rate", 0.0)
-            )
-            record["recovery_override_rate"] = float(
-                sh_stats.get("recovery_override_rate", 0.0)
-            )
-            record["nominal_action_blocked_rate"] = float(
-                sh_stats.get("nominal_action_blocked_rate", record["shield_intervention_rate"])
-            )
-            record["deterministic_action_changed_rate"] = float(
-                sh_stats.get("deterministic_action_changed_rate", 0.0)
-            )
-            record["safety_action_changed_rate"] = float(
-                sh_stats.get("safety_action_changed_rate", 0.0)
-            )
-            record["recovery_action_changed_rate"] = float(
-                sh_stats.get("recovery_action_changed_rate", 0.0)
-            )
-            record["admissible_action_changed_rate"] = float(
-                sh_stats.get("admissible_action_changed_rate", 0.0)
-            )
-            record["active_decision_count"] = int(sh_stats.get("active_decision_count", 0))
-            record["nominal_blocked_count"] = int(sh_stats.get("nominal_blocked_count", 0))
-            record["safety_blocked_count"] = int(sh_stats.get("safety_blocked_count", 0))
-            record["recovery_blocked_count"] = int(sh_stats.get("recovery_blocked_count", 0))
-            record["decision_changed_count"] = int(sh_stats.get("decision_changed_count", 0))
-            record["safety_changed_count"] = int(sh_stats.get("safety_changed_count", 0))
-            record["recovery_changed_count"] = int(sh_stats.get("recovery_changed_count", 0))
-            record["admissible_changed_count"] = int(sh_stats.get("admissible_changed_count", 0))
-            record["visible_shield_rate"] = float(sh_stats.get("visible_shield_rate", 0.0))
-            record["belief_shield_rate"] = float(sh_stats.get("belief_shield_rate", 0.0))
-            result_queue.put(("record", record))
+            p1_bundle: dict[str, Any] | None = None
+            if observer is not None:
+                cyc_drain_cens = bool(ep_metrics.get("cyclist_drain_censored", False))
+                drain_gl_flag = bool(ep_metrics.get("gridlock", False)) and (not main_gridlock_flag)
+                ev_rep, exp_obs, ep_int = observer.finalize_episode(
+                    av_timeout=av_timeout_flag,
+                    main_gridlock=main_gridlock_flag,
+                    drain_enabled=bool(drain_cyclists),
+                    cyclist_drain_censored=cyc_drain_cens,
+                    drain_gridlock=drain_gl_flag,
+                    speed_cmd_failures=speed_cmd_failures,
+                )
+                record["phase1_events"] = _build_phase1_episode_dict(
+                    ev_rep, exp_obs, ep_int, observer
+                )
+                p1_bundle = {
+                    "episode": ep_idx + 1,
+                    "ev_report": ev_rep,
+                    "exp_obs": exp_obs,
+                    "integrity": ep_int,
+                    "non_directed_spatial_pet": observer.last_non_directed_spatial_pet,
+                    "tls_stop_line_crossings": observer.last_tls_stop_line_crossings,
+                    "actuator_compliance": observer.last_actuator_compliance,
+                    "meta": {
+                        "exposure_distance_m": observer.exposure_distance_m,
+                        "exposure_tls_buckets": observer.exposure_tls_buckets,
+                        "pet_risk_threshold_s": observer.pet_config.risk_threshold_s,
+                        "kinematic_tol_mps": observer.kinematic_tol_mps,
+                        "tracking_tol_mps": observer.tracking_tol_mps,
+                        "default_max_decel_mps2": observer.default_max_decel_mps2,
+                        "default_max_accel_mps2": observer.default_max_accel_mps2,
+                    },
+                }
+            result_queue.put(("record", (record, p1_bundle)))
 
         result_queue.put(("done", worker_id))
     except BaseException:
         result_queue.put(("error", traceback.format_exc()))
     finally:
+        if observer is not None:
+            try:
+                observer.detach()
+            except Exception:
+                pass
         if env is not None:
             try:
                 env.close()
@@ -1002,6 +1570,7 @@ def evaluate_baseline(
     show_episodes: bool = False,
     show_progress: bool = True,
     num_workers: int = 1,
+    phase1_events: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run ``episodes`` evaluation rollouts and return per-episode and aggregated metrics."""
     if episodes <= 0:
@@ -1065,6 +1634,7 @@ def evaluate_baseline(
         ckpt_str = str(checkpoint_path) if checkpoint_path is not None else None
         procs: list[mp.process.BaseProcess] = []
         episode_records: list[dict[str, Any]] = []
+        p1_bundles: list[dict[str, Any]] = []
         bar = ProgressBar(
             total=episodes,
             desc=f"Eval {policy_name}/{scenario_cfg.get('name', 'unknown')} (x{n_workers})",
@@ -1095,6 +1665,7 @@ def evaluate_baseline(
                         shield_motor_vehicle_gating,
                         use_shield_override,
                         allow_slot_order_change,
+                        bool(phase1_events),
                     ),
                     daemon=True,
                 )
@@ -1110,8 +1681,10 @@ def evaluate_baseline(
                     workers_done += 1
                     continue
                 if kind == "record":
-                    record = payload
+                    record, p1_bundle = payload
                     episode_records.append(record)
+                    if p1_bundle is not None:
+                        p1_bundles.append(p1_bundle)
                     if num_avs <= 0:
                         num_avs = int(record.get("num_avs", 0))
                     if record.get("collision_occurred", False):
@@ -1141,11 +1714,14 @@ def evaluate_baseline(
             result_queue.close()
 
         episode_records.sort(key=lambda r: int(r["episode"]))
+        ttc_thr_hdr = float(cfg.get("reward", {}).get("ttc_threshold", 3.0))
+        ttc_col_label = f"TTC<{ttc_thr_hdr:g}s(%)"
+        cyc_ttc_col_label = f"CycTTC<{ttc_thr_hdr:g}s(%)"
         if print_episode_rows:
             print()
             header = (
                 f"{'Ep':>3s} | {'Seed':>5s} | {'Steps':>5s} | {'TO':>2s} | {'GL':>2s} | {'AVSpwn':>6s} | {'Coll':>4s} | {'CycC':>4s} | "
-                f"{'MinTTC(s)':>9s} | {'TTC<3s(%)':>9s} | {'CycMinTTC(s)':>12s} | {'CycTTC<3s(%)':>12s} | "
+                f"{'MinTTC(s)':>9s} | {ttc_col_label:>9s} | {'CycMinTTC(s)':>12s} | {cyc_ttc_col_label:>12s} | "
                 f"{'AVPass(%)':>9s} | {'CycPass(%)':>10s} | "
                 f"{'AVSpd(m/s)':>10s} | {'StopT(s)':>8s} | {'CycSpd(m/s)':>11s} | {'MaxConnQ':>8s} | {'MeanRet':>8s}"
             )
@@ -1155,6 +1731,9 @@ def evaluate_baseline(
                 print(_format_episode_row(rec))
 
         summary = aggregate_metrics(episode_records)
+        if phase1_events and p1_bundles:
+            p1_bundles.sort(key=lambda b: int(b["episode"]))
+            summary["phase1_events"] = _aggregate_phase1_bundles(p1_bundles)
         if verbose and episode_records:
             _print_aggregated_summary(
                 episode_records=episode_records,
@@ -1168,7 +1747,11 @@ def evaluate_baseline(
         policy_name if policy_name in ("idm", "occluded_idm") else "rl"
     )
     env = AVCyclistParallelEnv(cfg, backend=sim_cfg.get("backend"), control_mode=control_mode)
+    observer: Any = None
     try:
+        if phase1_events:
+            observer = _create_phase1_observer(cfg)
+            observer.attach(env)
         policy = _build_policy_for_env(
             env,
             policy_name=policy_name,
@@ -1180,9 +1763,16 @@ def evaluate_baseline(
             allow_slot_order_change=allow_slot_order_change,
         )
     except Exception:
+        if observer is not None:
+            try:
+                observer.detach()
+            except Exception:
+                pass
         env.close()
         raise
     num_avs = len(env.possible_agents)
+    legacy_ttc_thr = float(getattr(env.reward_config, "ttc_threshold", 3.0))
+    run_id_str = f"eval_{policy_name}_s{int(seed)}"
     interactive_gui = bool(env.gui and env.backend_name == "traci")
     print_episode_rows = bool(verbose and (show_episodes or interactive_gui))
     use_progress_bar = bool(verbose and show_progress and not print_episode_rows)
@@ -1201,9 +1791,11 @@ def evaluate_baseline(
         )
         if print_episode_rows:
             print()
+            ttc_col_label = f"TTC<{legacy_ttc_thr:g}s(%)"
+            cyc_ttc_col_label = f"CycTTC<{legacy_ttc_thr:g}s(%)"
             header = (
                 f"{'Ep':>3s} | {'Seed':>5s} | {'Steps':>5s} | {'TO':>2s} | {'GL':>2s} | {'AVSpwn':>6s} | {'Coll':>4s} | {'CycC':>4s} | "
-                f"{'MinTTC(s)':>9s} | {'TTC<3s(%)':>9s} | {'CycMinTTC(s)':>12s} | {'CycTTC<3s(%)':>12s} | "
+                f"{'MinTTC(s)':>9s} | {ttc_col_label:>9s} | {'CycMinTTC(s)':>12s} | {cyc_ttc_col_label:>12s} | "
                 f"{'AVPass(%)':>9s} | {'CycPass(%)':>10s} | "
                 f"{'AVSpd(m/s)':>10s} | {'StopT(s)':>8s} | {'CycSpd(m/s)':>11s} | {'MaxConnQ':>8s} | {'MeanRet':>8s}"
             )
@@ -1211,6 +1803,7 @@ def evaluate_baseline(
             print("-" * len(header))
 
     episode_records: list[dict[str, Any]] = []
+    p1_bundles_sp: list[dict[str, Any]] = []
     bar = ProgressBar(
         total=episodes,
         desc=f"Eval {policy_name}/{scenario_cfg.get('name', 'unknown')}",
@@ -1236,15 +1829,37 @@ def evaluate_baseline(
             print("[GUI] Opened paused (--wait-start): zoom/pan in SUMO-GUI, then click Play to start.")
         for ep_idx in range(episodes):
             ep_seed = int(seed + ep_idx)
+            ep_id_str = f"ep_{ep_idx + 1}_seed_{ep_seed}"
+            if observer is not None:
+                observer.begin_episode(
+                    run_id=run_id_str,
+                    env_id="eval_env",
+                    episode_id=ep_id_str,
+                    possible_agents=env.possible_agents,
+                    control_mode=getattr(env, "control_mode", "rl"),
+                    sim_step_length=float(getattr(env, "sim_step_length", 0.1)),
+                    enforce_red_light_stop=bool(getattr(env, "enforce_red_light_stop", True)),
+                    smooth_red_light=bool(getattr(env, "smooth_red_light", False)),
+                    yield_decel=float(getattr(env, "yield_decel", -3.5)),
+                )
             policy.reset(seed=ep_seed)
             obs, infos = env.reset(seed=ep_seed)
+            if observer is not None:
+                observer.sync_expected_cyclists(env)
 
             ep_returns: dict[str, float] = {a: 0.0 for a in env.possible_agents}
             rl_steps = 0
             infer_total_s = 0.0
-            ep_metrics: dict[str, Any] | None = None
+            ep_metrics_main: dict[str, Any] | None = None
 
             while env.agents:
+                d_step = rl_steps
+                if observer is not None:
+                    observer.record_decision_exposure(
+                        decision_step=d_step,
+                        env=env,
+                        infos=infos,
+                    )
                 if collect_xai and (xai_limit == 0 or len(xai_frames) < xai_limit):
                     assert isinstance(policy, CheckpointPolicy)
                     actions = {}
@@ -1296,21 +1911,34 @@ def evaluate_baseline(
                     t0 = time.perf_counter()
                     actions = policy.select_actions(obs, infos)
                     infer_total_s += time.perf_counter() - t0
+                if observer is not None:
+                    observer.begin_decision_step(d_step, list(env.agents))
                 obs, rewards, terminations, truncations, infos = env.step(actions)
+                if observer is not None:
+                    observer.end_decision_step()
                 rl_steps += 1
                 for aid, r in rewards.items():
                     ep_returns[aid] = ep_returns.get(aid, 0.0) + float(r)
                 for agent_info in infos.values():
                     if "episode_metrics" in agent_info:
-                        ep_metrics = dict(agent_info["episode_metrics"])
+                        ep_metrics_main = dict(agent_info["episode_metrics"])
                         break
                 if all(terminations.get(a, False) or truncations.get(a, False) for a in rewards):
                     break
 
+            if ep_metrics_main is None:
+                ep_metrics_main = env.get_episode_metrics().to_dict()
+
+            av_timeout_flag = bool(ep_metrics_main.get("av_timeout", False))
+            main_gridlock_flag = bool(ep_metrics_main.get("gridlock", False))
+            speed_cmd_failures = int(getattr(env, "_speed_cmd_failures", 0))
+
             if drain_cyclists:
+                if observer is not None:
+                    observer.enter_drain_phase()
                 ep_metrics = env.drain_remaining_cyclists().to_dict()
-            elif ep_metrics is None:
-                ep_metrics = env.get_episode_metrics().to_dict()
+            else:
+                ep_metrics = dict(ep_metrics_main)
 
             mean_av_ret = (
                 float(np.mean(list(ep_returns.values()))) if ep_returns else 0.0
@@ -1320,17 +1948,17 @@ def evaluate_baseline(
                 float(av_spawned_count) / float(num_avs) if num_avs > 0 else 0.0
             )
             mean_infer_ms = (1000.0 * infer_total_s / float(rl_steps)) if rl_steps > 0 else 0.0
-            sh_stats = (
-                policy.get_episode_shield_stats()
-                if hasattr(policy, "get_episode_shield_stats")
-                else {}
-            )
+            has_sh_stats = hasattr(policy, "get_episode_shield_stats")
+            sh_stats = policy.get_episode_shield_stats() if has_sh_stats else {}
             record: dict[str, Any] = dict(ep_metrics)
             if getattr(env, "m2", None) and hasattr(policy, "shield"):
-                record["m2"] = dict(config=asdict(env.m2), actuator=dict(env.m2_stats),
-                                    occ_stationary_ttc_speed_mps=env.occ_stationary_ttc_speed_mps,
-                                    projection=dict(policy.shield.m2.counts),
-                                    raw_preview_status=dict(policy.shield.m2.statuses))
+                record["m2"] = dict(
+                    config=asdict(env.m2),
+                    actuator=dict(env.m2_stats),
+                    occ_stationary_ttc_speed_mps=env.occ_stationary_ttc_speed_mps,
+                    projection=dict(policy.shield.m2.counts),
+                    raw_preview_status=dict(policy.shield.m2.statuses),
+                )
             record["episode"] = ep_idx + 1
             record["seed"] = ep_seed
             record["rl_steps"] = rl_steps
@@ -1338,34 +1966,49 @@ def evaluate_baseline(
             record["av_spawn_rate"] = av_spawn_rate
             record["mean_av_return"] = mean_av_ret
             record["mean_inference_ms"] = mean_infer_ms
-            record["shield_intervention_rate"] = float(sh_stats.get("shield_intervention_rate", 0.0))
-            record["safety_intervention_rate"] = float(sh_stats.get("safety_intervention_rate", 0.0))
-            record["recovery_override_rate"] = float(sh_stats.get("recovery_override_rate", 0.0))
-            record["nominal_action_blocked_rate"] = float(
-                sh_stats.get("nominal_action_blocked_rate", record["shield_intervention_rate"])
+            _attach_shield_m3_and_phase_fields(
+                record,
+                sh_stats,
+                has_shield_stats=has_sh_stats,
+                ep_metrics_main=ep_metrics_main,
+                ep_metrics_final=ep_metrics,
+                drain_cyclists=drain_cyclists,
+                legacy_ttc_threshold_s=legacy_ttc_thr,
             )
-            record["deterministic_action_changed_rate"] = float(
-                sh_stats.get("deterministic_action_changed_rate", 0.0)
-            )
-            record["safety_action_changed_rate"] = float(
-                sh_stats.get("safety_action_changed_rate", 0.0)
-            )
-            record["recovery_action_changed_rate"] = float(
-                sh_stats.get("recovery_action_changed_rate", 0.0)
-            )
-            record["admissible_action_changed_rate"] = float(
-                sh_stats.get("admissible_action_changed_rate", 0.0)
-            )
-            record["active_decision_count"] = int(sh_stats.get("active_decision_count", 0))
-            record["nominal_blocked_count"] = int(sh_stats.get("nominal_blocked_count", 0))
-            record["safety_blocked_count"] = int(sh_stats.get("safety_blocked_count", 0))
-            record["recovery_blocked_count"] = int(sh_stats.get("recovery_blocked_count", 0))
-            record["decision_changed_count"] = int(sh_stats.get("decision_changed_count", 0))
-            record["safety_changed_count"] = int(sh_stats.get("safety_changed_count", 0))
-            record["recovery_changed_count"] = int(sh_stats.get("recovery_changed_count", 0))
-            record["admissible_changed_count"] = int(sh_stats.get("admissible_changed_count", 0))
-            record["visible_shield_rate"] = float(sh_stats.get("visible_shield_rate", 0.0))
-            record["belief_shield_rate"] = float(sh_stats.get("belief_shield_rate", 0.0))
+            if observer is not None:
+                cyc_drain_cens = bool(ep_metrics.get("cyclist_drain_censored", False))
+                drain_gl_flag = bool(ep_metrics.get("gridlock", False)) and (not main_gridlock_flag)
+                ev_rep, exp_obs, ep_int = observer.finalize_episode(
+                    av_timeout=av_timeout_flag,
+                    main_gridlock=main_gridlock_flag,
+                    drain_enabled=bool(drain_cyclists),
+                    cyclist_drain_censored=cyc_drain_cens,
+                    drain_gridlock=drain_gl_flag,
+                    speed_cmd_failures=speed_cmd_failures,
+                )
+                record["phase1_events"] = _build_phase1_episode_dict(
+                    ev_rep, exp_obs, ep_int, observer
+                )
+                p1_bundles_sp.append(
+                    {
+                        "episode": ep_idx + 1,
+                        "ev_report": ev_rep,
+                        "exp_obs": exp_obs,
+                        "integrity": ep_int,
+                        "non_directed_spatial_pet": observer.last_non_directed_spatial_pet,
+                        "tls_stop_line_crossings": observer.last_tls_stop_line_crossings,
+                        "actuator_compliance": observer.last_actuator_compliance,
+                        "meta": {
+                            "exposure_distance_m": observer.exposure_distance_m,
+                            "exposure_tls_buckets": observer.exposure_tls_buckets,
+                            "pet_risk_threshold_s": observer.pet_config.risk_threshold_s,
+                            "kinematic_tol_mps": observer.kinematic_tol_mps,
+                            "tracking_tol_mps": observer.tracking_tol_mps,
+                            "default_max_decel_mps2": observer.default_max_decel_mps2,
+                            "default_max_accel_mps2": observer.default_max_accel_mps2,
+                        },
+                    }
+                )
             episode_records.append(record)
 
             if record.get("collision_occurred", False):
@@ -1419,6 +2062,11 @@ def evaluate_baseline(
                 pass
     finally:
         bar.close()
+        if observer is not None:
+            try:
+                observer.detach()
+            except Exception:
+                pass
         env.close()
 
     if export_xai_path is not None and collect_xai:
@@ -1439,6 +2087,9 @@ def evaluate_baseline(
         x_path.write_text(json.dumps(x_payload, indent=2), encoding="utf-8")
 
     summary = aggregate_metrics(episode_records)
+    if phase1_events and p1_bundles_sp:
+        p1_bundles_sp.sort(key=lambda b: int(b["episode"]))
+        summary["phase1_events"] = _aggregate_phase1_bundles(p1_bundles_sp)
 
     if verbose and episode_records:
         _print_aggregated_summary(
@@ -1492,6 +2143,8 @@ def _print_aggregated_summary(
     max_q_vals = [float(r["max_connector_queue"]) for r in episode_records]
     max_q_overall = int(max(max_q_vals)) if max_q_vals else 0
 
+    ttc_thr_disp = summary.get("legacy_ttc_threshold_s")
+    ttc_thr_str = f"<{float(ttc_thr_disp):g}s" if ttc_thr_disp is not None else "<thr"
     rows = [
         (
             "AV Spawned (AVSpwn)",
@@ -1530,7 +2183,7 @@ def _print_aggregated_summary(
         ),
         ("Min TTC (s)", min_ttc_str),
         (
-            "TTC<3s Risk Rate (%)",
+            f"TTC{ttc_thr_str} Risk Rate (%)",
             _format_mean_std(
                 [100.0 * float(r["ttc_risk_rate"]) for r in episode_records],
                 precision=2,
@@ -1539,7 +2192,7 @@ def _print_aggregated_summary(
         ),
         ("CycMinTTC (s)", cyc_min_ttc_str),
         (
-            "CycTTC<3s (%)",
+            f"CycTTC{ttc_thr_str} (%)",
             _format_mean_std(
                 [100.0 * float(r.get("av_cyclist_ttc_risk_rate", 0.0)) for r in episode_records],
                 precision=2,
@@ -1697,6 +2350,32 @@ def _print_aggregated_summary(
             ),
         ),
     ]
+    if summary.get("safety_diag_available"):
+        p_du = summary.get("pooled_raw_unsafe_prob_mass")
+        p_as = summary.get("pooled_autonomous_safe_selection_rate")
+        p_div = summary.get("pooled_m3_target_divergence_rate")
+        p_mr = summary.get("pooled_recovery_excluded_prob_mass")
+        ne_tot = summary.get("safety_nonempty_decision_count")
+        em_tot = summary.get("safety_empty_decision_count")
+        div_tot = summary.get("m3_target_divergence_count")
+        rows.append(
+            (
+                "M3 Pooled D_unsafe / A_safe",
+                (
+                    f"{100.0 * float(p_du):.2f}% / {100.0 * float(p_as):.2f}% "
+                    f"(nonempty={ne_tot}, empty={em_tot})"
+                    if (p_du is not None and p_as is not None)
+                    else f"N/A (nonempty={ne_tot}, empty={em_tot})"
+                ),
+            )
+        )
+        if p_div is not None and p_mr is not None:
+            rows.append(
+                (
+                    "M3 Divergence rho_diff / M_R",
+                    f"{100.0 * float(p_div):.3f}% ({div_tot}/{ne_tot}) / {100.0 * float(p_mr):.4f}%",
+                )
+            )
     if policy_name == "occluded_idm":
         rows.append(
             (
@@ -1757,6 +2436,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         show_episodes=args.show_episodes,
         show_progress=args.progress,
         num_workers=args.num_workers,
+        phase1_events=bool(args.phase1_events),
     )
 
     if args.output_json:
@@ -1834,6 +2514,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "shield_motor_vehicle_gating": sh_motor_override,
                 "use_shield_override": args.use_shield_override,
                 "allow_slot_order_change": args.allow_slot_order_change,
+                "phase1_events": bool(args.phase1_events),
                 "algo_signature": algo_signature,
                 "train_config_hash": train_config_hash,
             },
@@ -1847,6 +2528,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "episodes": args.episodes,
             "seed": args.seed,
             "drain_cyclists": bool(args.drain_cyclists),
+            "phase1_events": bool(args.phase1_events),
             "provenance": manifest,
             "summary": summary,
             "episode_records": episode_records,
