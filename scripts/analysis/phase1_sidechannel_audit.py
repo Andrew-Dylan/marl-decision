@@ -888,10 +888,38 @@ class _PendingSpeedCommand:
     decision_step: int
 
 
+RED_LIGHT_SUBSTEP_CLASSES = (
+    "strict_red",
+    "yellow_to_red_boundary",
+    "other_to_red_transition",
+    "unknown_prev_signal",
+)
+
+
+def _classify_red_light_crossing_substep(prev_char: str | None) -> str:
+    """Classify a red-light stop-line crossing by pre-substep signal state.
+
+    Preserves the total ``red_light_crossings`` count (``curr_char in {'r', 'R'}``)
+    while distinguishing genuine red-to-red entries from ``y -> r`` substep boundaries.
+    """
+    if prev_char is None:
+        return "unknown_prev_signal"
+    if prev_char in ("r", "R"):
+        return "strict_red"
+    if prev_char in ("y", "Y"):
+        return "yellow_to_red_boundary"
+    return "other_to_red_transition"
+
+
+def _empty_red_substep_class_counts() -> dict[str, int]:
+    return {k: 0 for k in RED_LIGHT_SUBSTEP_CLASSES}
+
+
 def _empty_tls_crossing_bucket() -> dict[str, Any]:
     return {
         "opportunities": 0,
         "red_light_crossings": 0,
+        "red_light_crossings_by_substep_class": _empty_red_substep_class_counts(),
         "by_signal_char": {},
         "by_transition_kind": {},
         "by_tl_id": {},
@@ -902,10 +930,15 @@ def _empty_tls_crossing_bucket() -> dict[str, Any]:
 def _summarize_tls_crossing_bucket(bucket: Mapping[str, Any]) -> dict[str, Any]:
     opp = int(bucket["opportunities"])
     red = int(bucket["red_light_crossings"])
+    raw_sub = bucket.get("red_light_crossings_by_substep_class") or {}
+    sub_cls = {k: int(raw_sub.get(k, 0)) for k in RED_LIGHT_SUBSTEP_CLASSES}
     return {
         "opportunities": opp,
         "red_light_crossings": red,
         "red_light_crossing_rate": validate_ratio("tls_red_light_crossing_rate", red, opp),
+        "strict_red_light_crossings": sub_cls["strict_red"],
+        "yellow_to_red_boundary_crossings": sub_cls["yellow_to_red_boundary"],
+        "red_light_crossings_by_substep_class": sub_cls,
         "by_signal_char": {k: int(v) for k, v in sorted(bucket["by_signal_char"].items())},
         "by_transition_kind": {
             k: int(v) for k, v in sorted(bucket["by_transition_kind"].items())
@@ -914,6 +947,10 @@ def _summarize_tls_crossing_bucket(bucket: Mapping[str, Any]) -> dict[str, Any]:
             tl_id: {
                 "opportunities": int(tb["opportunities"]),
                 "red_light_crossings": int(tb["red_light_crossings"]),
+                "red_light_crossings_by_substep_class": {
+                    k: int((tb.get("red_light_crossings_by_substep_class") or {}).get(k, 0))
+                    for k in RED_LIGHT_SUBSTEP_CLASSES
+                },
                 "by_signal_char": {
                     ck: int(cv) for ck, cv in sorted(tb["by_signal_char"].items())
                 },
@@ -935,7 +972,14 @@ def _aggregate_tls_crossing_summaries(
             if not isinstance(b, Mapping):
                 continue
             merged["opportunities"] += int(b.get("opportunities", 0))
-            merged["red_light_crossings"] += int(b.get("red_light_crossings", 0))
+            ep_red = int(b.get("red_light_crossings", 0))
+            merged["red_light_crossings"] += ep_red
+            b_sub = b.get("red_light_crossings_by_substep_class")
+            if isinstance(b_sub, Mapping):
+                for sk in RED_LIGHT_SUBSTEP_CLASSES:
+                    merged["red_light_crossings_by_substep_class"][sk] += int(b_sub.get(sk, 0))
+            elif ep_red > 0:
+                merged["red_light_crossings_by_substep_class"]["unknown_prev_signal"] += ep_red
             merged["prev_curr_signal_diff_count"] += int(
                 b.get("prev_curr_signal_diff_count", 0)
             )
@@ -948,10 +992,22 @@ def _aggregate_tls_crossing_summaries(
             for tl_id, tb in (b.get("by_tl_id") or {}).items():
                 dst = merged["by_tl_id"].setdefault(
                     tl_id,
-                    {"opportunities": 0, "red_light_crossings": 0, "by_signal_char": {}},
+                    {
+                        "opportunities": 0,
+                        "red_light_crossings": 0,
+                        "red_light_crossings_by_substep_class": _empty_red_substep_class_counts(),
+                        "by_signal_char": {},
+                    },
                 )
                 dst["opportunities"] += int(tb.get("opportunities", 0))
-                dst["red_light_crossings"] += int(tb.get("red_light_crossings", 0))
+                tb_red = int(tb.get("red_light_crossings", 0))
+                dst["red_light_crossings"] += tb_red
+                tb_sub = tb.get("red_light_crossings_by_substep_class")
+                if isinstance(tb_sub, Mapping):
+                    for sk in RED_LIGHT_SUBSTEP_CLASSES:
+                        dst["red_light_crossings_by_substep_class"][sk] += int(tb_sub.get(sk, 0))
+                elif tb_red > 0:
+                    dst["red_light_crossings_by_substep_class"]["unknown_prev_signal"] += tb_red
                 for ck, cv in (tb.get("by_signal_char") or {}).items():
                     dst["by_signal_char"][ck] = dst["by_signal_char"].get(ck, 0) + int(cv)
         out[ph] = _summarize_tls_crossing_bucket(merged)
@@ -2511,7 +2567,12 @@ class Phase1SideChannelObserver:
         )
         tl_bucket = tb_phase["by_tl_id"].setdefault(
             tl_id,
-            {"opportunities": 0, "red_light_crossings": 0, "by_signal_char": {}},
+            {
+                "opportunities": 0,
+                "red_light_crossings": 0,
+                "red_light_crossings_by_substep_class": _empty_red_substep_class_counts(),
+                "by_signal_char": {},
+            },
         )
         tl_bucket["opportunities"] += 1
         tl_bucket["by_signal_char"][sig_char] = tl_bucket["by_signal_char"].get(sig_char, 0) + 1
@@ -2519,9 +2580,12 @@ class Phase1SideChannelObserver:
             tb_phase["prev_curr_signal_diff_count"] += 1
 
         if sig_char in ("r", "R"):
+            red_sub_cls = _classify_red_light_crossing_substep(prev_char)
             self._red_light_crossings[phase] += 1
             tb_phase["red_light_crossings"] += 1
+            tb_phase["red_light_crossings_by_substep_class"][red_sub_cls] += 1
             tl_bucket["red_light_crossings"] += 1
+            tl_bucket["red_light_crossings_by_substep_class"][red_sub_cls] += 1
             self._event_windows.append(
                 EventWindowRecord(
                     run_id=self._run_id,
@@ -2546,6 +2610,7 @@ class Phase1SideChannelObserver:
                         "tls_link_index": link_idx,
                         "tls_char": sig_char,
                         "prev_tls_char": prev_char,
+                        "substep_class": red_sub_cls,
                     },
                 )
             )

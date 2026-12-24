@@ -6,12 +6,198 @@ import math
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
+from marl_decision.envs.conflicts import JunctionRequestLink, NetTopology
 from marl_decision.envs.observation import VehicleState
 
 if TYPE_CHECKING:
     from marl_decision.envs.av_cyclist_env import AVCyclistParallelEnv
 
 FOLLOW_COMFORT_DECEL = 1.8
+
+
+def _has_any_tls_indicator(topo: NetTopology, link: JunctionRequestLink) -> bool:
+    jtype = str(topo.junction_types.get(link.junction_id, link.junction_type))
+    return (
+        link.tl_id is not None
+        or link.tls_link_index is not None
+        or jtype.startswith("traffic_light")
+    )
+
+
+def _is_confirmed_tls_connection(topo: NetTopology, link: JunctionRequestLink) -> bool:
+    """Confirm a downstream connection explicitly carries valid TLS metadata."""
+    if not link.connection_matched:
+        return False
+    if link.tl_id is None or link.tls_link_index is None:
+        return False
+    jtype = str(topo.junction_types.get(link.junction_id, link.junction_type))
+    if not jtype.startswith("traffic_light"):
+        return False
+    tl_logic = topo.tls_logics.get(link.tl_id)
+    if tl_logic is None or not tl_logic.phases:
+        return False
+    link_idx = int(link.tls_link_index)
+    return all(0 <= link_idx < len(p.state) for p in tl_logic.phases)
+
+
+def _is_conflict_free_non_tls_junction(topo: NetTopology, junction_id: str) -> bool:
+    """Confirm from complete static topology that every request on ``junction_id`` is non-TLS and conflict-free."""
+    if not topo.junction_request_complete.get(junction_id, False):
+        return False
+    junc_links = topo.junction_requests.get(junction_id)
+    if not junc_links:
+        return False
+    int_lanes = topo.junction_int_lanes.get(junction_id)
+    if not int_lanes or len(int_lanes) != len(junc_links):
+        return False
+    jtype = str(topo.junction_types.get(junction_id, junc_links[0].junction_type))
+    if jtype.startswith("traffic_light"):
+        return False
+    outgoing_targets: set[tuple[str, int]] = set()
+    for req in junc_links:
+        if not (req.request_explicit and req.conflict_bitstrings_valid and req.connection_matched):
+            return False
+        if req.tl_id is not None or req.tls_link_index is not None:
+            return False
+        if req.foe_request_indices or req.response_request_indices or req.cont:
+            return False
+        target = (req.to_edge, int(req.to_lane))
+        if target in outgoing_targets:
+            return False
+        outgoing_targets.add(target)
+    return True
+
+
+def _resolve_internal_route_pair(
+    link: JunctionRequestLink, route: tuple[str, ...], route_index: int
+) -> int | None:
+    if not route or isinstance(route_index, bool) or not isinstance(route_index, int):
+        return None
+    if not (0 <= route_index < len(route)):
+        return None
+    hits: list[int] = []
+    if (
+        route_index + 1 < len(route)
+        and route[route_index] == link.from_edge
+        and route[route_index + 1] == link.to_edge
+    ):
+        hits.append(route_index)
+    if (
+        route_index > 0
+        and route[route_index - 1] == link.from_edge
+        and route[route_index] == link.to_edge
+    ):
+        hits.append(route_index - 1)
+    return hits[0] if len(hits) == 1 else None
+
+
+def _downstream_signal_from_conflict_free_connector(
+    topo: NetTopology, veh: VehicleState
+) -> tuple[JunctionRequestLink, int, float, float] | None:
+    """Confirm ``veh`` is on a conflict-free non-TLS internal connector upstream of a live signal.
+
+    Returns ``(link, route_pair_idx, rem_internal_m, static_tls_dist_m)`` only when
+    static topology unambiguously proves both conflict-freedom and downstream lane-level
+    signal alignment; returns ``None`` on any missing or uncertain topology so callers
+    fall back conservatively to in-junction suppression.
+    """
+    lane_id = str(veh.lane_id or "")
+    if not lane_id.startswith(":"):
+        return None
+    if not veh.tls_state:
+        return None
+    tls_dist = float(veh.tls_dist)
+    if not math.isfinite(tls_dist):
+        return None
+
+    link = topo.get_request_by_via(lane_id)
+    if link is None or lane_id not in link.via_chain:
+        return None
+    if not _is_conflict_free_non_tls_junction(topo, link.junction_id):
+        return None
+
+    lane_spec_cur = topo.lanes.get(lane_id)
+    if lane_spec_cur is None or not math.isfinite(float(lane_spec_cur.length)) or float(lane_spec_cur.length) <= 0.0:
+        return None
+    lane_len = float(lane_spec_cur.length)
+    lane_pos = float(veh.lane_pos)
+    if not math.isfinite(lane_pos) or lane_pos < -1e-3 or lane_pos > lane_len + 1e-3:
+        return None
+
+    chain_idx = link.via_chain.index(lane_id)
+    rem_internal = max(0.0, lane_len - max(0.0, lane_pos))
+    for nxt_via in link.via_chain[chain_idx + 1 :]:
+        v_spec = topo.lanes.get(nxt_via)
+        if v_spec is None or not math.isfinite(float(v_spec.length)) or float(v_spec.length) < 0.0:
+            return None
+        rem_internal += float(v_spec.length)
+
+    if tls_dist <= rem_internal + 1e-6:
+        return None
+
+    route = tuple(str(e) for e in veh.route) if veh.route else ()
+    pair_idx = _resolve_internal_route_pair(link, route, veh.route_index)
+    if pair_idx is None:
+        return None
+
+    d = rem_internal
+    cur_lane_idx = int(link.to_lane)
+    edge_idx = pair_idx + 1
+    while edge_idx < len(route):
+        cur_edge = route[edge_idx]
+        lane_spec = topo.lanes.get(f"{cur_edge}_{cur_lane_idx}")
+        if (
+            lane_spec is None
+            or lane_spec.edge_id != cur_edge
+            or int(lane_spec.index) != cur_lane_idx
+            or not math.isfinite(float(lane_spec.length))
+            or float(lane_spec.length) <= 0.0
+        ):
+            return None
+        d += float(lane_spec.length)
+        if edge_idx + 1 >= len(route):
+            return None
+
+        nxt_edge = route[edge_idx + 1]
+        # Require explicit lane-level connection from the current lane; never borrow another lane.
+        exact_hit = topo.conn_lane_to_request.get((cur_edge, cur_lane_idx, nxt_edge))
+        if exact_hit is None:
+            return None
+        cl = topo.get_request_link(*exact_hit)
+        if (
+            cl is None
+            or not cl.connection_matched
+            or cl.from_edge != cur_edge
+            or int(cl.from_lane) != cur_lane_idx
+            or cl.to_edge != nxt_edge
+        ):
+            return None
+
+        if _is_confirmed_tls_connection(topo, cl):
+            if cl.junction_id == link.junction_id:
+                return None
+            if d <= rem_internal + 1e-6:
+                return None
+            tol = max(0.5, 0.05 * d)
+            if abs(tls_dist - d) > tol:
+                return None
+            return (link, pair_idx, rem_internal, d)
+        if _has_any_tls_indicator(topo, cl):
+            # Junction or connection has partial/missing TLS metadata -> fail closed.
+            return None
+
+        # Intermediate non-TLS junction: only traverse if unambiguously complete & conflict-free.
+        if not _is_conflict_free_non_tls_junction(topo, cl.junction_id):
+            return None
+        for via in cl.via_chain:
+            v_spec = topo.lanes.get(via)
+            if v_spec is None or not math.isfinite(float(v_spec.length)) or float(v_spec.length) < 0.0:
+                return None
+            d += float(v_spec.length)
+        cur_lane_idx = int(cl.to_lane)
+        edge_idx += 1
+
+    return None
 
 
 def stopping_distance(speed: float, brake: float, dt: float, delay: float = 0.0) -> float:
@@ -132,15 +318,36 @@ class Actuator:
     enforce_red_light_stop: bool
     # None preserves historical commands exactly, including unrealizable targets.
     bounds: tuple[float, float] | None = None
+    # Static topology attached only under M2; None preserves legacy in-junction behavior.
+    topology: NetTopology | None = None
 
     @classmethod
-    def from_env(cls, env: AVCyclistParallelEnv, bounds: tuple[float, float] | None = None) -> Actuator:
+    def from_env(
+        cls,
+        env: AVCyclistParallelEnv,
+        bounds: tuple[float, float] | None = None,
+        topology: NetTopology | None = None,
+    ) -> Actuator:
         return cls(
             env.sim_step_length, env.mild_accel_delta, env.accel_delta, env.strong_accel_delta,
             env.mild_decel_delta, env.decel_delta, env.yield_decel, env.smooth_accel_alpha,
             env.smooth_yield_alpha, env.max_jerk_mps3, env.brake_release_jerk_mps3,
-            env.smooth_red_light, env.enforce_red_light_stop, bounds,
+            env.smooth_red_light, env.enforce_red_light_stop, bounds, topology,
         )
+
+    def suppresses_signal_stop(self, veh: VehicleState) -> bool:
+        """Whether ``veh.is_in_junction`` should suppress downstream signal stopping.
+
+        Legacy actuators (``bounds is None``) and missing/uncertain topology always
+        fall back conservatively to ``veh.is_in_junction``. Under M2 with static
+        topology, confirmed conflict-free non-signalized internal connectors that
+        lead directly to a downstream signal stop line retain stopping protection.
+        """
+        if not veh.is_in_junction:
+            return False
+        if self.bounds is None or self.topology is None:
+            return True
+        return _downstream_signal_from_conflict_free_connector(self.topology, veh) is None
 
     def yellow_dilemma(self, veh: VehicleState) -> bool:
         """Inside the distance required by the configured yield command plus margin."""
@@ -171,7 +378,7 @@ class Actuator:
         """Trigger the signal stop, allowing yellow dilemma-zone clearance."""
         if not self.enforce_red_light_stop:
             return False
-        if veh.is_in_junction or veh.tls_is_green_or_none:
+        if self.suppresses_signal_stop(veh) or veh.tls_is_green_or_none:
             return False
 
         speed = max(0.0, float(veh.speed))
@@ -407,7 +614,7 @@ class Actuator:
         signal_guard = stop_for_red or (
             self.smooth_red_light
             and self.enforce_red_light_stop
-            and not veh.is_in_junction
+            and not self.suppresses_signal_stop(veh)
             and veh.tls_state in ("r", "R")
             and 0.0 <= float(veh.tls_dist) <= 45.0
         )
@@ -467,7 +674,7 @@ class Actuator:
                 hard_cap, source, other = motor.hard, motor.source, motor.other_id
         elif motor_cap is not None and motor_cap < hard_cap:
             hard_cap, source = float(motor_cap), "motor"
-        if self.enforce_red_light_stop and not veh.is_in_junction and (
+        if self.enforce_red_light_stop and not self.suppresses_signal_stop(veh) and (
             stop_for_red or veh.tls_state in ("r", "R")
         ):
             stop_cap = stopping_cap(veh.tls_dist - self.stop_margin, brake, dt)

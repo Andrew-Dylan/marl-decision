@@ -170,6 +170,9 @@ class JunctionRequestLink:
     length: float
     allows_passenger: bool
     allows_bicycle: bool
+    request_explicit: bool = False
+    conflict_bitstrings_valid: bool = False
+    connection_matched: bool = False
 
     def allows_vclass(self, vclass: str, lane_lookup: Mapping[str, LaneSpec]) -> bool:
         lane = lane_lookup.get(self.via_lane)
@@ -209,6 +212,7 @@ class NetTopology:
     edge_lengths: dict[str, float]
     lane_lengths: dict[str, float]
     diagnostics: tuple[ConflictDiagnostic, ...]
+    junction_request_complete: dict[str, bool] = field(default_factory=dict)
 
     def get_request_link(
         self, junction_id: str, request_index: int
@@ -1307,6 +1311,16 @@ def _decode_sumo_bitstring(bits: str, num_links: int) -> frozenset[int]:
     return frozenset(k for k in range(n) if bits[len(bits) - 1 - k] == "1")
 
 
+def _is_valid_sumo_bitstring(bits: str | None, num_links: int) -> bool:
+    """Confirm an explicit binary ``<request>`` bitstring of exact ``num_links`` width."""
+    return (
+        bits is not None
+        and num_links > 0
+        and len(bits) == num_links
+        and all(ch in ("0", "1") for ch in bits)
+    )
+
+
 def _parse_optional_int(raw: str | None) -> int | None:
     if raw is None or raw == "":
         return None
@@ -1786,6 +1800,7 @@ def _parse_net_root(root: ET.Element) -> NetTopology:
     junction_types: dict[str, str] = {}
     junction_int_lanes: dict[str, tuple[str, ...]] = {}
     junction_requests: dict[str, tuple[JunctionRequestLink, ...]] = {}
+    junction_request_complete: dict[str, bool] = {}
     via_to_request: dict[str, tuple[str, int]] = {}
     via_to_junction: dict[str, str] = {}
     conn_lane_to_request: dict[tuple[str, int, str], tuple[str, int]] = {}
@@ -1819,11 +1834,13 @@ def _parse_net_root(root: ET.Element) -> NetTopology:
             )
 
         num_links = len(int_lanes)
+        junc_req_parse_ok = num_links > 0 and len(reqs) == num_links
         req_by_idx: dict[int, ET.Element] = {}
         for pos, req_el in enumerate(reqs):
             raw_ridx = req_el.attrib.get("index")
             ridx = _parse_optional_int(raw_ridx) if raw_ridx is not None else pos
             if ridx is None or ridx < 0 or ridx >= num_links:
+                junc_req_parse_ok = False
                 diagnostics.append(
                     ConflictDiagnostic(
                         code="invalid_request_index",
@@ -1834,6 +1851,7 @@ def _parse_net_root(root: ET.Element) -> NetTopology:
                 )
                 continue
             if ridx in req_by_idx:
+                junc_req_parse_ok = False
                 diagnostics.append(
                     ConflictDiagnostic(
                         code="duplicate_request_index",
@@ -1853,10 +1871,19 @@ def _parse_net_root(root: ET.Element) -> NetTopology:
                 resp_bits = ""
                 foes_bits = ""
                 cont = False
+                request_explicit = False
+                conflict_bitstrings_valid = False
             else:
-                resp_bits = str(req_el.attrib.get("response", ""))
-                foes_bits = str(req_el.attrib.get("foes", ""))
+                raw_resp = req_el.attrib.get("response")
+                raw_foes = req_el.attrib.get("foes")
+                resp_bits = "" if raw_resp is None else str(raw_resp)
+                foes_bits = "" if raw_foes is None else str(raw_foes)
                 cont = str(req_el.attrib.get("cont", "0")) in ("1", "true", "True")
+                request_explicit = True
+                conflict_bitstrings_valid = (
+                    _is_valid_sumo_bitstring(raw_resp, num_links)
+                    and _is_valid_sumo_bitstring(raw_foes, num_links)
+                )
                 if resp_bits and len(resp_bits) != num_links:
                     diagnostics.append(
                         ConflictDiagnostic(
@@ -1881,6 +1908,7 @@ def _parse_net_root(root: ET.Element) -> NetTopology:
             foe_set = _decode_sumo_bitstring(foes_bits, num_links)
 
             matched = via_to_conns.get(via_lane, [])
+            connection_matched = bool(matched)
             if matched:
                 # Prefer a connection that carries explicit TLS metadata, deterministic tiebreak.
                 matched_sorted = sorted(
@@ -1947,10 +1975,26 @@ def _parse_net_root(root: ET.Element) -> NetTopology:
                 length=chain_len,
                 allows_passenger=allows_pass,
                 allows_bicycle=allows_bike,
+                request_explicit=request_explicit,
+                conflict_bitstrings_valid=conflict_bitstrings_valid,
+                connection_matched=connection_matched,
             )
             links_list.append(req_link)
 
         junction_requests[jid] = tuple(links_list)
+        junction_request_complete[jid] = bool(
+            junc_req_parse_ok
+            and len(req_by_idx) == num_links
+            and len(links_list) == num_links
+            and all(
+                rl.request_explicit
+                and rl.conflict_bitstrings_valid
+                and rl.connection_matched
+                and rl.via_lane in lanes
+                and all(vm in lanes for vm in rl.via_chain)
+                for rl in links_list
+            )
+        )
         for req_link in links_list:
             for v_member in req_link.via_chain:
                 via_to_request[v_member] = (jid, req_link.request_index)
@@ -1992,6 +2036,7 @@ def _parse_net_root(root: ET.Element) -> NetTopology:
         edge_lengths=edge_lengths,
         lane_lengths=lane_lengths,
         diagnostics=tuple(diagnostics),
+        junction_request_complete=junction_request_complete,
     )
 
 

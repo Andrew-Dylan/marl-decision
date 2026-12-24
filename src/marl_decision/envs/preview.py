@@ -6,7 +6,13 @@ import math
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from marl_decision.envs.actuator import Actuator, MotorLimits, SpeedCommand, stopping_distance
+from marl_decision.envs.actuator import (
+    Actuator,
+    MotorLimits,
+    SpeedCommand,
+    _downstream_signal_from_conflict_free_connector,
+    stopping_distance,
+)
 from marl_decision.envs.conflicts import JunctionRequestLink, NetTopology
 from marl_decision.envs.observation import SimSnapshot, VehicleState
 from marl_decision.envs.row_features import _ego_internal_pair_index, _evaluate_cyclist_row, _find_ego_next_site
@@ -474,6 +480,52 @@ def parallel_through_links(a: JunctionRequestLink, b: JunctionRequestLink) -> bo
     )
 
 
+def _advance_preview_ego(actuator: Actuator, ego: VehicleState, speed: float) -> VehicleState:
+    """Advance ``ego`` by one substep, preserving connector-to-approach continuity under M2."""
+    ds = actuator.dt * speed
+    next_tls_dist = max(0.0, ego.tls_dist - ds)
+    if not ego.is_in_junction or actuator.bounds is None or actuator.topology is None:
+        return replace(ego, speed=speed, tls_dist=next_tls_dist)
+    info = _downstream_signal_from_conflict_free_connector(actuator.topology, ego)
+    if info is None:
+        return replace(ego, speed=speed, tls_dist=next_tls_dist)
+    link, pair_idx, _rem_internal, _d_tls = info
+    topo = actuator.topology
+    chain_idx = link.via_chain.index(ego.lane_id)
+    rem = ds
+    pos = max(0.0, float(ego.lane_pos))
+    for via in link.via_chain[chain_idx:]:
+        vlen = float(topo.lane_lengths[via])
+        if pos + rem < vlen - 1e-9:
+            return replace(
+                ego,
+                speed=speed,
+                tls_dist=next_tls_dist,
+                lane_id=via,
+                lane_pos=pos + rem,
+                lane_length=vlen,
+            )
+        rem -= max(0.0, vlen - pos)
+        pos = 0.0
+    to_lane_id = f"{link.to_edge}_{link.to_lane}"
+    to_lane_spec = topo.lanes.get(to_lane_id)
+    if to_lane_spec is None or not math.isfinite(float(to_lane_spec.length)) or float(to_lane_spec.length) <= 0.0:
+        return replace(ego, speed=speed, tls_dist=next_tls_dist)
+    to_len = float(to_lane_spec.length)
+    return replace(
+        ego,
+        speed=speed,
+        tls_dist=next_tls_dist,
+        is_in_junction=False,
+        road_id=link.to_edge,
+        lane_id=to_lane_id,
+        lane_index=int(link.to_lane),
+        lane_pos=min(rem, to_len),
+        lane_length=to_len,
+        route_index=pair_idx + 1,
+    )
+
+
 def preview_commands(actuator: Actuator, ego: VehicleState, action: str, previous: float | None,
                      lane_cap: float, motor_cap: float | MotorLimits | None, repeat: int) -> tuple[SpeedCommand, ...]:
     """Advance stop distances. External vehicles are frozen until the next live snapshot."""
@@ -485,7 +537,7 @@ def preview_commands(actuator: Actuator, ego: VehicleState, action: str, previou
         if i + 1 < repeat and isinstance(motor_cap, MotorLimits):
             motor_cap = motor_cap.advanced(cmd.speed * dt)
         previous = (cmd.speed - ego.speed) / dt
-        ego = replace(ego, speed=cmd.speed, tls_dist=max(0.0, ego.tls_dist - dt * cmd.speed))
+        ego = _advance_preview_ego(actuator, ego, cmd.speed)
     return tuple(commands)
 
 

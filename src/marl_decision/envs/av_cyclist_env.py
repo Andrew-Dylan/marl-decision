@@ -368,7 +368,12 @@ class AVCyclistParallelEnv(ParallelEnv):
 
     @property
     def actuator(self) -> Actuator:
-        return Actuator.from_env(self, self.m2.bounds if self.m2 else None)
+        topo = (
+            self._row_context.topology
+            if (self.m2 is not None and self._row_context is not None)
+            else None
+        )
+        return Actuator.from_env(self, self.m2.bounds if self.m2 else None, topology=topo)
 
     @property
     def _needs_row_context(self) -> bool:
