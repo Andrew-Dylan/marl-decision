@@ -197,8 +197,10 @@ class RecoveryTests(unittest.TestCase):
         pet = build_pet_summary([]).to_dict()
         exp_raw = summarize_exposure_and_missed_selection([], distance_window_m=35.0, tls_buckets=("g/G",)).to_dict()
         act_main = dict(evaluated_commands=0, command_kinematically_infeasible_count=0,
-                        actual_speed_tracked_commands=0, actual_speed_exceeds_command_count=0)
+                        actual_speed_tracked_commands=0, actual_speed_exceeds_command_count=0,
+                        max_actual_over_cmd_mps=0.0)
         tls_main = dict(
+            opportunities=2,
             red_light_crossings=0,
             red_light_crossings_by_substep_class=dict(
                 strict_red=0, yellow_to_red_boundary=0,
@@ -207,9 +209,15 @@ class RecoveryTests(unittest.TestCase):
         )
         smooth = {k: dict(pooled=dict(abs_jerk_mean=0.0, abs_jerk_p99=0.0))
                   for k in ("global", "potential_interaction_35m", "interaction")}
-        summary = {k: dict(mean=0) for k in (
+        summary = {k: dict(mean=0.0, count=2) for k in (
             "av_mean_stop_time_s", "av_in_junction_stop_time_s", "av_cyclist_max_drac_mps2",
-            "av_passing_rate_pct", "cyclist_passing_rate_pct", "cyclist_collision_rate_pct")}
+            "cyclist_collision_rate_pct")}
+        for k in ("av_passing_rate_pct", "cyclist_passing_rate_pct",
+                  "main_cyclist_passing_rate_pct"):
+            summary[k] = dict(mean=100.0, count=2)
+        summary["main_total_collisions_total"] = 0
+        summary["main_cyclist_collisions_total"] = 0
+        summary["drain_only_collisions_total"] = 0
         summary["phase1_events"] = dict(
             events=dict(external_selection_summary=dict(smoothness_main=smooth, pet_summary=pet)),
             exposure=copy.deepcopy(exp_raw),
@@ -221,9 +229,14 @@ class RecoveryTests(unittest.TestCase):
                 seed=s, num_avs=15, safety_diag_available=False,
                 safety_nonempty_decision_count=0, safety_empty_decision_count=0,
                 m3_target_divergence_count=0, decision_changed_count=0, safety_blocked_count=0,
+                main_total_collisions=0, main_cyclist_collisions=0, drain_only_collisions=0,
+                total_collisions=0, cyclist_collisions=0, cyclist_collision_occurred=False,
+                av_passing_rate=1.0, cyclist_passing_rate=1.0, main_cyclist_passing_rate=1.0,
+                av_mean_stop_time=0.0, av_in_junction_stop_time=0.0, av_cyclist_max_drac=0.0,
                 phase1_events=dict(
                     events=dict(failure_samples=[]),
-                    tls_stop_line_crossings=dict(main=dict(red_light_crossings=0)),
+                    tls_stop_line_crossings=dict(main=dict(opportunities=1, red_light_crossings=0)),
+                    actuator_compliance=dict(main=copy.deepcopy(act_main)),
                     exposure=copy.deepcopy(exp_raw),
                 ),
             )
@@ -341,3 +354,178 @@ class RecoveryTests(unittest.TestCase):
         bad_exp["summary"]["phase1_events"]["exposure"]["approaching"]["overall"]["missed_instances"] = 1
         with self.assertRaisesRegex(ValueError, "exposure"):
             self.result.validate(bad_exp, self.mechanism)
+
+    def test_reject_codex_contract_anomalies_and_block_resume(self):
+        self.publish()
+
+        def assert_rejected(label, mutator, pattern, *, check_resume=False):
+            with self.subTest(label=label):
+                tampered = copy.deepcopy(self.official)
+                mutator(tampered)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    self.result.validate(tampered, self.mechanism)
+                if check_resume:
+                    write(self.result.path("official.json"), tampered)
+                    write(self.result.path("done.json"), self.result.marker())
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        self.result.complete()
+
+        # Restore clean sealed report after each resume check.
+        def reset_sealed():
+            write(self.result.path("official.json"), self.official)
+            write(self.result.path("done.json"), self.result.marker())
+
+        # Anomaly 1: TLS opportunities missing, exceeded, mismatched, or negative class count.
+        assert_rejected(
+            "missing_ep_tls_opportunities",
+            lambda d: d["episode_records"][0]["phase1_events"]["tls_stop_line_crossings"]["main"].pop("opportunities"),
+            "opportunities",
+            check_resume=True,
+        )
+        reset_sealed()
+        assert_rejected(
+            "ep_red_exceeds_opportunities",
+            lambda d: d["episode_records"][0]["phase1_events"]["tls_stop_line_crossings"]["main"].update(
+                opportunities=0, red_light_crossings=1
+            ),
+            "exceeds opportunities",
+        )
+        assert_rejected(
+            "summary_tls_opportunities_mismatch",
+            lambda d: d["summary"]["phase1_events"]["tls_stop_line_crossings"]["main"].update(opportunities=9),
+            "opportunities sum mismatch",
+        )
+        assert_rejected(
+            "negative_substep_class",
+            lambda d: d["summary"]["phase1_events"]["tls_stop_line_crossings"]["main"][
+                "red_light_crossings_by_substep_class"
+            ].update(strict_red=1, yellow_to_red_boundary=-1),
+            "Invalid integer",
+        )
+
+        # Anomaly 2: Actuator numerator > denominator and episode/summary mismatch.
+        def set_exceeds_gt_tracked(d):
+            for blk in (
+                d["summary"]["phase1_events"]["actuator_compliance"]["main"],
+                d["episode_records"][0]["phase1_events"]["actuator_compliance"]["main"],
+            ):
+                blk["actual_speed_tracked_commands"] = 5
+                blk["actual_speed_exceeds_command_count"] = 6
+
+        assert_rejected(
+            "exceeds_gt_tracked_both",
+            set_exceeds_gt_tracked,
+            "exceeds tracked commands",
+            check_resume=True,
+        )
+        reset_sealed()
+        assert_rejected(
+            "infeasible_gt_evaluated",
+            lambda d: d["episode_records"][0]["phase1_events"]["actuator_compliance"]["main"].update(
+                evaluated_commands=4, command_kinematically_infeasible_count=5
+            ),
+            "exceeds evaluated commands",
+        )
+        assert_rejected(
+            "missing_ep_actuator",
+            lambda d: d["episode_records"][1]["phase1_events"].pop("actuator_compliance"),
+            "actuator",
+        )
+        assert_rejected(
+            "summary_actuator_sum_mismatch",
+            lambda d: d["summary"]["phase1_events"]["actuator_compliance"]["main"].update(evaluated_commands=3),
+            "actuator evaluated_commands mismatch",
+        )
+        assert_rejected(
+            "summary_actuator_max_mismatch",
+            lambda d: d["summary"]["phase1_events"]["actuator_compliance"]["main"].update(max_actual_over_cmd_mps=0.5),
+            "max_actual_over_cmd_mps mismatch",
+        )
+
+        # Anomaly 3: Missing core collision field and outcome bounds / summary aggregation mismatch.
+        assert_rejected(
+            "missing_ep_main_cyclist_collisions",
+            lambda d: d["episode_records"][0].pop("main_cyclist_collisions"),
+            "main_cyclist_collisions",
+            check_resume=True,
+        )
+        reset_sealed()
+        assert_rejected(
+            "main_cyc_gt_main_total",
+            lambda d: d["episode_records"][0].update(main_cyclist_collisions=2, main_total_collisions=1, total_collisions=1),
+            "main collision bounds",
+        )
+        assert_rejected(
+            "main_plus_drain_ne_total",
+            lambda d: d["episode_records"][0].update(main_total_collisions=1, drain_only_collisions=1, total_collisions=1),
+            "main \\+ drain",
+        )
+        assert_rejected(
+            "cyc_occ_mismatch",
+            lambda d: d["episode_records"][0].update(cyclist_collision_occurred=True),
+            "cyclist_collision_occurred",
+        )
+        assert_rejected(
+            "passing_rate_gt_1",
+            lambda d: d["episode_records"][0].update(av_passing_rate=1.05),
+            "Out-of-range rate",
+        )
+        assert_rejected(
+            "stop_time_nan",
+            lambda d: d["episode_records"][0].update(av_mean_stop_time=float("nan")),
+            "Invalid numeric",
+        )
+        assert_rejected(
+            "summary_main_cyc_total_mismatch",
+            lambda d: d["summary"].update(main_cyclist_collisions_total=1),
+            "main_cyclist_collisions_total mismatch",
+        )
+        assert_rejected(
+            "summary_stop_time_mean_mismatch",
+            lambda d: d["summary"]["av_mean_stop_time_s"].update(mean=0.25),
+            "Summary mean mismatch: av_mean_stop_time_s",
+        )
+        assert_rejected(
+            "summary_cyc_coll_rate_mismatch",
+            lambda d: d["summary"]["cyclist_collision_rate_pct"].update(mean=50.0),
+            "Summary mean mismatch: cyclist_collision_rate_pct",
+        )
+        assert_rejected(
+            "summary_count_mismatch",
+            lambda d: d["summary"]["av_passing_rate_pct"].update(count=1),
+            "Summary count mismatch",
+        )
+        assert_rejected(
+            "negative_pooled_abs_jerk_p99",
+            lambda d: d["summary"]["phase1_events"]["events"]["external_selection_summary"][
+                "smoothness_main"
+            ]["global"]["pooled"].update(abs_jerk_p99=-1),
+            "Invalid numeric",
+        )
+        assert_rejected(
+            "negative_pooled_abs_jerk_mean",
+            lambda d: d["summary"]["phase1_events"]["events"]["external_selection_summary"][
+                "smoothness_main"
+            ]["interaction"]["pooled"].update(abs_jerk_mean=-0.1),
+            "Invalid numeric",
+        )
+
+        def set_drain_cyc_gt_drain_total(d):
+            d["episode_records"][0].update(
+                main_total_collisions=1,
+                main_cyclist_collisions=0,
+                drain_only_collisions=0,
+                total_collisions=1,
+                cyclist_collisions=1,
+                cyclist_collision_occurred=True,
+            )
+            d["summary"]["main_total_collisions_total"] = 1
+            d["summary"]["cyclist_collision_rate_pct"]["mean"] = 50.0
+
+        assert_rejected(
+            "drain_cyc_exceeds_drain_total",
+            set_drain_cyc_gt_drain_total,
+            "drain cyclist collisions exceed",
+        )
+        # Confirmed sealed state still intact at the end.
+        self.assertTrue(self.result.complete())

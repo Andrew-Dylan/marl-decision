@@ -30,7 +30,7 @@ PYTHONPATH=src:. python -m unittest discover -s tests -p test_phase43_eval.py
 
 - `plan.yaml` 与 `plan.py` 配置并展开矩阵，检查权重、训练和评估身份。
 - `run.py` 调度独立进程。每个进程内仅运行一个原生入口，记录独立日志。
-- `observer.py` 在一次原生调用范围内临时包装策略工厂、动作选择和 Phase 1 逐局输出。M2 读取本批 `last`，启用 Legacy 盾时额外观察一次已有 logits 输出。退出时恢复全部回调。这些适配依赖冻结版本的内部接口。
+- `observer.py` 在一次原生调用范围内临时包装策略工厂、Phase 1 逐局输出与动作选择；启用安全盾时共接入 4 处运行时回调（`_build_policy_for_env`、`_build_phase1_episode_dict`、`policy.select_actions` 与 `policy.policy.logits_from_features`）。其中 M2 读取本批 `last` 并通过 `raw_argmax_tap` 直接捕获已有 `logits_from_features` 输出的精确 `raw_argmax`（`out[1]`，规避 `float32` Softmax 并列偏差），Legacy 盾通过 `legacy_rows` 捕获一次已有 logits/掩码输出。退出时恢复全部回调。这些适配依赖冻结版本的内部接口。
 - `analyze.py` 从逐局计数构建分层表。实际曝光、主回合 PET 直接使用官方数据，分拓扑 PET 复用项目的事件汇总器。官方数据始终是论文主指标来源。机制表只提供对照和分层。
 - `results.py` 完整检查两份报告并最后原子发布 `*.done.json`。只有标记、摘要、逐局内容和当前计划一致才跳过。中断的轮次保留 `*.pending/`。发现缺件、旧版无标记报告或校验失败时整批预检停止，先保留现场、查看同名日志和原始记录。不能据文件存在推断成功。
 
