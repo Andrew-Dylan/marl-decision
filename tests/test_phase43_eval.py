@@ -3,6 +3,7 @@
 import contextlib
 import copy
 import io
+import json
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -529,3 +530,47 @@ class RecoveryTests(unittest.TestCase):
         )
         # Confirmed sealed state still intact at the end.
         self.assertTrue(self.result.complete())
+
+    def test_read_allows_legacy_episode_pos_inf_sentinels_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "legacy.json"
+            p.write_text(json.dumps({
+                "episode_records": [{
+                    "min_ttc": float("inf"),
+                    "ttc_risk_steps": 0,
+                    "av_cyclist_min_ttc": float("inf"),
+                    "av_cyclist_ttc_risk_steps": 0,
+                    "av_cyclist_min_pet": float("inf"),
+                    "av_cyclist_pet_events": 0,
+                    "av_mean_stop_time": 1.0,
+                }],
+                "summary": {"ok": 1.0},
+            }))
+            loaded = read(p)
+            self.assertEqual(loaded["episode_records"][0]["min_ttc"], float("inf"))
+            self.assertEqual(loaded["episode_records"][0]["av_cyclist_min_ttc"], float("inf"))
+            self.assertEqual(loaded["episode_records"][0]["av_cyclist_min_pet"], float("inf"))
+
+            for payload in (
+                {"episode_records": [{"av_cyclist_min_pet": float("nan"), "av_cyclist_pet_events": 0}]},
+                {"episode_records": [{"av_cyclist_min_pet": float("-inf"), "av_cyclist_pet_events": 0}]},
+                {"episode_records": [{"av_cyclist_min_pet": float("inf"), "av_cyclist_pet_events": 1}]},
+                {"episode_records": [{"av_cyclist_min_pet": float("inf")}]},
+                {"episode_records": [{"av_cyclist_min_pet": float("inf"), "av_cyclist_pet_events": False}]},
+                {"episode_records": [{"min_ttc": float("inf"), "ttc_risk_steps": 1}]},
+                {"episode_records": [{"av_cyclist_min_ttc": float("inf"), "av_cyclist_ttc_risk_steps": 1}]},
+                {"episode_records": [{"av_mean_stop_time": float("inf")}]},
+                {"episode_records": [], "summary": {"av_cyclist_min_pet_s": float("inf")}},
+            ):
+                p.write_text(json.dumps(payload))
+                with self.assertRaisesRegex(ValueError, "nonfinite JSON value"):
+                    read(p)
+
+            for raw_json in (
+                '{"summary": {"ok": 1e999}}',
+                '{"summary": {"ok": -1e999}}',
+                '{"episode_records": [{"av_cyclist_min_pet": 1e999, "av_cyclist_pet_events": 0}]}',
+            ):
+                p.write_text(raw_json)
+                with self.assertRaisesRegex(ValueError, "nonfinite JSON value"):
+                    read(p)

@@ -67,10 +67,50 @@ def _validate_actuator_block(block, scope):
     return counts, max_over
 
 
+_LEGACY_POS_INF_ZERO_GUARDS = {
+    "min_ttc": "ttc_risk_steps",
+    "av_cyclist_min_ttc": "av_cyclist_ttc_risk_steps",
+    "av_cyclist_min_pet": "av_cyclist_pet_events",
+}
+
+
 def read(path):
-    def invalid(value):
+    inf_count = 0
+
+    def parse_constant(value):
+        nonlocal inf_count
+        if value == "Infinity":
+            inf_count += 1
+            return float("inf")
         raise ValueError(f"{path}: nonfinite JSON value {value}")
-    return json.loads(path.read_text(), parse_constant=invalid)
+
+    def parse_float(text):
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError(f"{path}: nonfinite JSON value {text}")
+        return value
+
+    data = json.loads(
+        path.read_text(),
+        parse_constant=parse_constant,
+        parse_float=parse_float,
+    )
+    if inf_count:
+        allowed = 0
+        records = data.get("episode_records") if isinstance(data, dict) else None
+        if isinstance(records, list):
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                for field, count_key in _LEGACY_POS_INF_ZERO_GUARDS.items():
+                    val = rec.get(field)
+                    if isinstance(val, float) and math.isinf(val) and val > 0:
+                        cnt = rec.get(count_key)
+                        if type(cnt) is int and cnt == 0:
+                            allowed += 1
+        if allowed != inf_count:
+            raise ValueError(f"{path}: nonfinite JSON value Infinity")
+    return data
 
 
 def write(path, data):
